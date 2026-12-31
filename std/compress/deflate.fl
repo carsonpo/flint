@@ -1,0 +1,4826 @@
+// std/compress/deflate.fl — Production zero-`Unsafe` RFC 1950/1951/1952
+// DEFLATE + Zlib + Gzip encoder & decoder + SWAR Adler-32 + Slicing-by-8 CRC-32.
+//
+// Zero `provide { Unsafe }` blocks, zero `@trusted` functions.
+// Verified with `flint explain --assumptions` and `flint explain --perf`.
+
+// ---- Error Codes ----
+
+fn DEFLATE_OK() -> u32 { 0 }
+fn DEFLATE_ERR_DAMAGED() -> u32 { 1 }
+fn DEFLATE_ERR_SHORT() -> u32 { 2 }
+fn DEFLATE_ERR_CHECKSUM() -> u32 { 3 }
+fn DEFLATE_ERR_BAD_HEADER() -> u32 { 4 }
+fn DEFLATE_ERR_OUTPUT_TOO_SMALL() -> u32 { 5 }
+
+struct DeflateStatus {
+  ok: bool,
+  err: u32,
+  written: usize,
+  consumed: usize,
+  checksum: u32,
+}
+
+linear struct DeflateBuf {
+  ok: bool,
+  err: u32,
+  buf: Buf<u8>,
+}
+
+fn deflate_buf_free(move b: DeflateBuf) with { Alloc } {
+  b.buf.free()
+  consume(move b)
+}
+
+// ============================================================================
+// SECTION 1: FAST CHECKSUMS (SWAR Adler-32 + Slicing-by-8 IEEE CRC-32)
+// ============================================================================
+
+@noinline
+fn adler32_chunk_x64(adler_in: u32, xs: Slice<u8>) -> u32 {
+  let mut s1: u64 = adler_in & 65535
+  let mut s2: u64 = (adler_in >> 16) & 65535
+  let xs_len = xs.len
+  let mask: u64 = 0x00ff00ff00ff00ff
+  let ones: u64 = 0x0001000100010001
+  let mut i: usize = 0
+  while i + 128 <= xs_len {
+    let w0 = xs.load_u64_le(i)
+    let mut acc_ev = w0 & mask
+    let mut acc_od = (w0 >> 8) & mask
+    let mut run_ev = acc_ev
+    let mut run_od = acc_od
+
+    let w1 = xs.load_u64_le(i + 8)
+    acc_ev = acc_ev + (w1 & mask)
+    acc_od = acc_od + ((w1 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w2 = xs.load_u64_le(i + 16)
+    acc_ev = acc_ev + (w2 & mask)
+    acc_od = acc_od + ((w2 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w3 = xs.load_u64_le(i + 24)
+    acc_ev = acc_ev + (w3 & mask)
+    acc_od = acc_od + ((w3 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w4 = xs.load_u64_le(i + 32)
+    acc_ev = acc_ev + (w4 & mask)
+    acc_od = acc_od + ((w4 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w5 = xs.load_u64_le(i + 40)
+    acc_ev = acc_ev + (w5 & mask)
+    acc_od = acc_od + ((w5 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w6 = xs.load_u64_le(i + 48)
+    acc_ev = acc_ev + (w6 & mask)
+    acc_od = acc_od + ((w6 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w7 = xs.load_u64_le(i + 56)
+    acc_ev = acc_ev + (w7 & mask)
+    acc_od = acc_od + ((w7 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w8 = xs.load_u64_le(i + 64)
+    acc_ev = acc_ev + (w8 & mask)
+    acc_od = acc_od + ((w8 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w9 = xs.load_u64_le(i + 72)
+    acc_ev = acc_ev + (w9 & mask)
+    acc_od = acc_od + ((w9 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w10 = xs.load_u64_le(i + 80)
+    acc_ev = acc_ev + (w10 & mask)
+    acc_od = acc_od + ((w10 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w11 = xs.load_u64_le(i + 88)
+    acc_ev = acc_ev + (w11 & mask)
+    acc_od = acc_od + ((w11 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w12 = xs.load_u64_le(i + 96)
+    acc_ev = acc_ev + (w12 & mask)
+    acc_od = acc_od + ((w12 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w13 = xs.load_u64_le(i + 104)
+    acc_ev = acc_ev + (w13 & mask)
+    acc_od = acc_od + ((w13 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w14 = xs.load_u64_le(i + 112)
+    acc_ev = acc_ev + (w14 & mask)
+    acc_od = acc_od + ((w14 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let w15 = xs.load_u64_le(i + 120)
+    acc_ev = acc_ev + (w15 & mask)
+    acc_od = acc_od + ((w15 >> 8) & mask)
+    run_ev = run_ev + acc_ev
+    run_od = run_od + acc_od
+
+    let m32: u64 = 0x0000ffff0000ffff
+    run_ev = (run_ev & m32) + ((run_ev >> 16) & m32)
+    run_ev = run_ev + (run_od & m32)
+    run_ev = run_ev + ((run_od >> 16) & m32)
+    let rsum = (run_ev & 0xffffffff) + (run_ev >> 32)
+    let sum_bytes = ((acc_ev + acc_od) * ones) >> 48
+    let w_ev = (acc_ev * 0x0000000200040006) >> 48
+    let w_od = (acc_od * 0x0001000300050007) >> 48
+    s2 = s2 + (s1 << 7) + (rsum << 3) - w_ev - w_od
+    s1 = s1 + sum_bytes
+    i = i + 128
+  }
+  while i < xs_len {
+    s1 = s1 + xs[i]
+    s2 = s2 + s1
+    i = i + 1
+  }
+  s1 = s1 % 65521
+  s2 = s2 % 65521
+  ((s2 << 16) | s1)
+}
+
+@noinline
+fn adler32_chunk_arm64(adler_in: u32, xs: Slice<u8>) -> u32 {
+  let mut s1: u64 = adler_in & 65535
+  let mut s2: u64 = (adler_in >> 16) & 65535
+  let xs_len = xs.len
+  let mask: u64 = 0x00ff00ff00ff00ff
+  let ones: u64 = 0x0001000100010001
+  let m32: u64 = 0x0000ffff0000ffff
+  let mut i: usize = 0
+  while i + 128 <= xs_len {
+    let wa0 = xs.load_u64_le(i)
+    let wb0 = xs.load_u64_le(i + 64)
+    let mut acc_ev_a = wa0 & mask
+    let mut acc_od_a = (wa0 >> 8) & mask
+    let mut run_ev_a = acc_ev_a
+    let mut run_od_a = acc_od_a
+    let mut acc_ev_b = wb0 & mask
+    let mut acc_od_b = (wb0 >> 8) & mask
+    let mut run_ev_b = acc_ev_b
+    let mut run_od_b = acc_od_b
+
+    let wa1 = xs.load_u64_le(i + 8)
+    let wb1 = xs.load_u64_le(i + 72)
+    acc_ev_a = acc_ev_a + (wa1 & mask)
+    acc_od_a = acc_od_a + ((wa1 >> 8) & mask)
+    run_ev_a = run_ev_a + acc_ev_a
+    run_od_a = run_od_a + acc_od_a
+    acc_ev_b = acc_ev_b + (wb1 & mask)
+    acc_od_b = acc_od_b + ((wb1 >> 8) & mask)
+    run_ev_b = run_ev_b + acc_ev_b
+    run_od_b = run_od_b + acc_od_b
+
+    let wa2 = xs.load_u64_le(i + 16)
+    let wb2 = xs.load_u64_le(i + 80)
+    acc_ev_a = acc_ev_a + (wa2 & mask)
+    acc_od_a = acc_od_a + ((wa2 >> 8) & mask)
+    run_ev_a = run_ev_a + acc_ev_a
+    run_od_a = run_od_a + acc_od_a
+    acc_ev_b = acc_ev_b + (wb2 & mask)
+    acc_od_b = acc_od_b + ((wb2 >> 8) & mask)
+    run_ev_b = run_ev_b + acc_ev_b
+    run_od_b = run_od_b + acc_od_b
+
+    let wa3 = xs.load_u64_le(i + 24)
+    let wb3 = xs.load_u64_le(i + 88)
+    acc_ev_a = acc_ev_a + (wa3 & mask)
+    acc_od_a = acc_od_a + ((wa3 >> 8) & mask)
+    run_ev_a = run_ev_a + acc_ev_a
+    run_od_a = run_od_a + acc_od_a
+    acc_ev_b = acc_ev_b + (wb3 & mask)
+    acc_od_b = acc_od_b + ((wb3 >> 8) & mask)
+    run_ev_b = run_ev_b + acc_ev_b
+    run_od_b = run_od_b + acc_od_b
+
+    let wa4 = xs.load_u64_le(i + 32)
+    let wb4 = xs.load_u64_le(i + 96)
+    acc_ev_a = acc_ev_a + (wa4 & mask)
+    acc_od_a = acc_od_a + ((wa4 >> 8) & mask)
+    run_ev_a = run_ev_a + acc_ev_a
+    run_od_a = run_od_a + acc_od_a
+    acc_ev_b = acc_ev_b + (wb4 & mask)
+    acc_od_b = acc_od_b + ((wb4 >> 8) & mask)
+    run_ev_b = run_ev_b + acc_ev_b
+    run_od_b = run_od_b + acc_od_b
+
+    let wa5 = xs.load_u64_le(i + 40)
+    let wb5 = xs.load_u64_le(i + 104)
+    acc_ev_a = acc_ev_a + (wa5 & mask)
+    acc_od_a = acc_od_a + ((wa5 >> 8) & mask)
+    run_ev_a = run_ev_a + acc_ev_a
+    run_od_a = run_od_a + acc_od_a
+    acc_ev_b = acc_ev_b + (wb5 & mask)
+    acc_od_b = acc_od_b + ((wb5 >> 8) & mask)
+    run_ev_b = run_ev_b + acc_ev_b
+    run_od_b = run_od_b + acc_od_b
+
+    let wa6 = xs.load_u64_le(i + 48)
+    let wb6 = xs.load_u64_le(i + 112)
+    acc_ev_a = acc_ev_a + (wa6 & mask)
+    acc_od_a = acc_od_a + ((wa6 >> 8) & mask)
+    run_ev_a = run_ev_a + acc_ev_a
+    run_od_a = run_od_a + acc_od_a
+    acc_ev_b = acc_ev_b + (wb6 & mask)
+    acc_od_b = acc_od_b + ((wb6 >> 8) & mask)
+    run_ev_b = run_ev_b + acc_ev_b
+    run_od_b = run_od_b + acc_od_b
+
+    let wa7 = xs.load_u64_le(i + 56)
+    let wb7 = xs.load_u64_le(i + 120)
+    acc_ev_a = acc_ev_a + (wa7 & mask)
+    acc_od_a = acc_od_a + ((wa7 >> 8) & mask)
+    run_ev_a = run_ev_a + acc_ev_a
+    run_od_a = run_od_a + acc_od_a
+    acc_ev_b = acc_ev_b + (wb7 & mask)
+    acc_od_b = acc_od_b + ((wb7 >> 8) & mask)
+    run_ev_b = run_ev_b + acc_ev_b
+    run_od_b = run_od_b + acc_od_b
+
+    let sum_a = ((acc_ev_a + acc_od_a) * ones) >> 48
+    let acc_ev = acc_ev_a + acc_ev_b
+    let acc_od = acc_od_a + acc_od_b
+    let run_both = (run_ev_a + run_ev_b) + (run_od_a + run_od_b)
+    let r32 = (run_both & m32) + ((run_both >> 16) & m32)
+    let rsum = (r32 & 0xffffffff) + (r32 >> 32)
+    let sum_bytes = ((acc_ev + acc_od) * ones) >> 48
+    let w_ev = (acc_ev * 0x0000000200040006) >> 48
+    let w_od = (acc_od * 0x0001000300050007) >> 48
+    s2 = s2 + (s1 << 7) + (sum_a << 6) + (rsum << 3) - w_ev - w_od
+    s1 = s1 + sum_bytes
+    i = i + 128
+  }
+  while i < xs_len {
+    s1 = s1 + xs[i]
+    s2 = s2 + s1
+    i = i + 1
+  }
+  s1 = s1 % 65521
+  s2 = s2 % 65521
+  ((s2 << 16) | s1)
+}
+
+@inline
+fn adler32_update(adler_in: u32, xs: Slice<u8>, start: usize, end_in: usize) -> u32 {
+  let mut a = adler_in
+  let limit = select(end_in < xs.len, end_in, xs.len)
+  let mut pos = start
+  while pos < limit {
+    let mut e = pos + 524288
+    if e > limit {
+      e = limit
+    }
+    if pos <= e && e <= xs.len {
+      if Target.is_x86_64() {
+        a = adler32_chunk_x64(a, xs[pos..e])
+      } else {
+        a = adler32_chunk_arm64(a, xs[pos..e])
+      }
+    }
+    pos = e
+  }
+  a
+}
+
+fn adler32(xs: Slice<u8>) -> u32 {
+  adler32_update(1, xs, 0, xs.len)
+}
+
+// ---- Slicing-by-8 IEEE 802.3 CRC-32 (polynomial 0xedb88320) ----
+
+@noinline
+fn crc32_fill_table(inout tab: Buf<u32>) {
+  if tab.len == 0 {
+    return
+  }
+  let tmask = tab.len - 1
+  let mut i: usize = 0
+  while i < 256 {
+    let mut c: u32 = i
+    for _k in 0..8 {
+      let odd = (c & 1) != 0
+      c = select(odd, (c >> 1) ^ 0xedb88320, c >> 1)
+    }
+    tab[i & tmask] = c
+    i = i + 1
+  }
+  let mut t: usize = 1
+  while t < 8 {
+    let prev_base = (t - 1) << 8
+    let cur_base = t << 8
+    let mut j: usize = 0
+    while j < 256 {
+      let prev = tab[(prev_base + j) & tmask]
+      let p0: usize = prev & 255
+      tab[(cur_base + j) & tmask] = tab[p0 & tmask] ^ (prev >> 8)
+      j = j + 1
+    }
+    t = t + 1
+  }
+}
+
+@noinline
+fn crc32_update_table(crc_in: u32, xs: Slice<u8>, tab: Slice<u32>) -> u32 {
+  if tab.len == 0 {
+    return crc_in
+  }
+  let tmask = tab.len - 1
+  let xs_len = xs.len
+  let mut c: u32 = crc_in ^ 0xffffffff
+  let mut i: usize = 0
+  while i + 8 <= xs_len {
+    let w = xs.load_u64_le(i)
+    let lo: u32 = (w & 0xffffffff) ^ c
+    let hi: u32 = (w >> 32) & 0xffffffff
+    let b0: usize = lo & 255
+    let b1: usize = (lo >> 8) & 255
+    let b2: usize = (lo >> 16) & 255
+    let b3: usize = (lo >> 24) & 255
+    let b4: usize = hi & 255
+    let b5: usize = (hi >> 8) & 255
+    let b6: usize = (hi >> 16) & 255
+    let b7: usize = (hi >> 24) & 255
+    c = tab[(1792 + b0) & tmask]
+      ^ tab[(1536 + b1) & tmask]
+      ^ tab[(1280 + b2) & tmask]
+      ^ tab[(1024 + b3) & tmask]
+      ^ tab[(768 + b4) & tmask]
+      ^ tab[(512 + b5) & tmask]
+      ^ tab[(256 + b6) & tmask]
+      ^ tab[b7 & tmask]
+    i = i + 8
+  }
+  while i < xs_len {
+    let b: u32 = xs[i]
+    let idx: usize = (c ^ b) & 255
+    c = tab[idx & tmask] ^ (c >> 8)
+    i = i + 1
+  }
+  c ^ 0xffffffff
+}
+
+@noinline
+fn crc32_update_slice_s8(crc_in: u32, xs: Slice<u8>) -> u32 {
+  let mut t0: [256]u32 = [0; 256]
+  let mut t1: [256]u32 = [0; 256]
+  let mut t2: [256]u32 = [0; 256]
+  let mut t3: [256]u32 = [0; 256]
+  let mut t4: [256]u32 = [0; 256]
+  let mut t5: [256]u32 = [0; 256]
+  let mut t6: [256]u32 = [0; 256]
+  let mut t7: [256]u32 = [0; 256]
+  for i in 0..256 {
+    let mut c: u32 = i
+    for _k in 0..8 {
+      let odd = (c & 1) != 0
+      c = select(odd, (c >> 1) ^ 0xedb88320, c >> 1)
+    }
+    t0[i] = c
+  }
+  for j in 0..256 {
+    let c0 = t0[j]
+    let i0: usize = c0 & 255
+    let c1 = t0[i0 & 255] ^ (c0 >> 8)
+    let i1: usize = c1 & 255
+    let c2 = t0[i1 & 255] ^ (c1 >> 8)
+    let i2: usize = c2 & 255
+    let c3 = t0[i2 & 255] ^ (c2 >> 8)
+    let i3: usize = c3 & 255
+    let c4 = t0[i3 & 255] ^ (c3 >> 8)
+    let i4: usize = c4 & 255
+    let c5 = t0[i4 & 255] ^ (c4 >> 8)
+    let i5: usize = c5 & 255
+    let c6 = t0[i5 & 255] ^ (c5 >> 8)
+    let i6: usize = c6 & 255
+    let c7 = t0[i6 & 255] ^ (c6 >> 8)
+    t1[j] = c1
+    t2[j] = c2
+    t3[j] = c3
+    t4[j] = c4
+    t5[j] = c5
+    t6[j] = c6
+    t7[j] = c7
+  }
+  let xs_len = xs.len
+  let mut c: u32 = crc_in ^ 0xffffffff
+  let mut i: usize = 0
+  while i + 8 <= xs_len {
+    let w = xs.load_u64_le(i)
+    let lo: u32 = (w & 0xffffffff) ^ c
+    let hi: u32 = (w >> 32) & 0xffffffff
+    let b0: usize = lo & 255
+    let b1: usize = (lo >> 8) & 255
+    let b2: usize = (lo >> 16) & 255
+    let b3: usize = (lo >> 24) & 255
+    let b4: usize = hi & 255
+    let b5: usize = (hi >> 8) & 255
+    let b6: usize = (hi >> 16) & 255
+    let b7: usize = (hi >> 24) & 255
+    c = t7[b0 & 255]
+      ^ t6[b1 & 255]
+      ^ t5[b2 & 255]
+      ^ t4[b3 & 255]
+      ^ t3[b4 & 255]
+      ^ t2[b5 & 255]
+      ^ t1[b6 & 255]
+      ^ t0[b7 & 255]
+    i = i + 8
+  }
+  while i < xs_len {
+    let b: u32 = xs[i]
+    let idx: usize = (c ^ b) & 255
+    c = t0[idx & 255] ^ (c >> 8)
+    i = i + 1
+  }
+  c ^ 0xffffffff
+}
+
+@noinline
+fn crc32_update(crc_in: u32, xs: Slice<u8>) -> u32 {
+  if xs.len >= 512 {
+    return crc32_update_slice_s8(crc_in, xs)
+  }
+  let mut c: u32 = crc_in ^ 0xffffffff
+  for i in 0..xs.len {
+    let b: u32 = xs[i]
+    c = c ^ b
+    for _k in 0..8 {
+      let odd = (c & 1) != 0
+      c = select(odd, (c >> 1) ^ 0xedb88320, c >> 1)
+    }
+  }
+  c ^ 0xffffffff
+}
+
+fn crc32(xs: Slice<u8>) -> u32 {
+  crc32_update(0, xs)
+}
+
+// ============================================================================
+// SECTION 2: SHARED RFC 1951 TABLES & HELPERS
+// ============================================================================
+
+@inline
+fn bit_reverse(code: u32, bits: u32) -> u32 {
+  let mut x = ((code & 0x5555) << 1) | ((code >> 1) & 0x5555)
+  x = ((x & 0x3333) << 2) | ((x >> 2) & 0x3333)
+  x = ((x & 0x0f0f) << 4) | ((x >> 4) & 0x0f0f)
+  x = ((x & 0x00ff) << 8) | ((x >> 8) & 0x00ff)
+  x >> (16 - bits)
+}
+
+@inline
+fn len_base(idx: u32) -> u32 {
+  if idx < 8 { return 3 + idx }
+  if idx < 12 { return 11 + ((idx - 8) << 1) }
+  if idx < 16 { return 19 + ((idx - 12) << 2) }
+  if idx < 20 { return 35 + ((idx - 16) << 3) }
+  if idx < 24 { return 67 + ((idx - 20) << 4) }
+  if idx < 28 { return 131 + ((idx - 24) << 5) }
+  258
+}
+
+@inline
+fn len_extra(idx: u32) -> u32 {
+  if idx < 8 { return 0 }
+  if idx < 28 { return (idx - 4) >> 2 }
+  0
+}
+
+@inline
+fn dist_base(sym: u32) -> u32 {
+  if sym < 4 { return 1 + sym }
+  let ex = (sym - 2) >> 1
+  1 + ((2 + (sym & 1)) << ex)
+}
+
+@inline
+fn dist_extra(sym: u32) -> u32 {
+  if sym < 4 { return 0 }
+  (sym - 2) >> 1
+}
+
+@noinline
+fn ensure_dst_room(inout dst: Buf<u8>, op: usize, need: usize) with { Alloc } {
+  let req = op + need
+  if req <= dst.len {
+    return
+  }
+  let mut new_len = dst.len * 2
+  if new_len < 65536 {
+    new_len = 65536
+  }
+  while new_len < req {
+    new_len = new_len * 2
+  }
+  dst.resize(new_len, 0)
+}
+
+// ============================================================================
+// SECTION 3: HIGH-PERFORMANCE INFLATE (DEFLATE / ZLIB / GZIP DECODER)
+// ============================================================================
+
+linear struct InflateScratch {
+  lens: Buf<u32>,
+  cl_lens: Buf<u32>,
+  cl_tab: Buf<u32>,
+  code_buf: Buf<u32>,
+  tot: Buf<u8>,
+  stp: Buf<u64>,
+  dtab: Buf<u64>,
+  crc_tab: Buf<u32>,
+}
+
+fn inflate_scratch_new() -> InflateScratch with { Alloc } {
+  let lens = BufU32::zeros(512)
+  let cl_lens = BufU32::zeros(64)
+  let cl_tab = BufU32::zeros(128)
+  let mut code_buf = BufU32::zeros(4096)
+  if code_buf.len > 0 {
+    let cmask = code_buf.len - 1
+    let mut ri: usize = 0
+    while ri < 256 {
+      code_buf[(2048 + ri) & cmask] = bit_reverse(ri, 8)
+      ri = ri + 1
+    }
+  }
+  let tot = BufU8::zeros(4096)
+  let stp = BufU64::zeros(4096)
+  let dtab = BufU64::zeros(1024)
+  let mut crc_tab = BufU32::zeros(2048)
+  crc32_fill_table(inout crc_tab)
+  InflateScratch {
+    lens: lens,
+    cl_lens: cl_lens,
+    cl_tab: cl_tab,
+    code_buf: code_buf,
+    tot: tot,
+    stp: stp,
+    dtab: dtab,
+    crc_tab: crc_tab,
+  }
+}
+
+fn inflate_scratch_free(move s: InflateScratch) with { Alloc } {
+  s.lens.free()
+  s.cl_lens.free()
+  s.cl_tab.free()
+  s.code_buf.free()
+  s.tot.free()
+  s.stp.free()
+  s.dtab.free()
+  s.crc_tab.free()
+  consume(move s)
+}
+
+@noinline
+fn fill_code_words(inout code_buf: Buf<u32>, cap: usize, used_off: usize, first_off: usize, words_off: usize) {
+  if code_buf.len == 0 {
+    return
+  }
+  let cmask = code_buf.len - 1
+  let mut len: usize = 1
+  while len <= cap {
+    let lo: usize = code_buf[(first_off + len) & cmask]
+    let hi: usize = code_buf[(first_off + len + 1) & cmask]
+    if lo < hi {
+      let mut fwd: u32 = code_buf[(used_off + len - 1) & cmask] >> (15 - len)
+      let mut k: usize = lo
+      if len <= 8 {
+        let sh: u32 = 8 - len
+        while k < hi {
+          code_buf[(words_off + k) & cmask] = code_buf[(2048 + (fwd & 255)) & cmask] >> sh
+          fwd = fwd + 1
+          k = k + 1
+        }
+      } else {
+        let sh: u32 = 16 - len
+        while k < hi {
+          let r_lo = code_buf[(2048 + (fwd & 255)) & cmask] << 8
+          let r_hi = code_buf[(2048 + ((fwd >> 8) & 255)) & cmask]
+          code_buf[(words_off + k) & cmask] = (r_lo | r_hi) >> sh
+          fwd = fwd + 1
+          k = k + 1
+        }
+      }
+    }
+    len = len + 1
+  }
+}
+
+@noinline
+fn build_canonical_code(
+  lens: Slice<u32>,
+  num_syms: usize,
+  root_bits: u32,
+  is_dist: bool,
+  inout code_buf: Buf<u32>,
+) -> bool {
+  if code_buf.len == 0 || code_buf.len < 4096 {
+    return false
+  }
+  let cmask = code_buf.len - 1
+  let mut bl_count: [16]u32 = [0; 16]
+  let lim = select(num_syms < lens.len, num_syms, lens.len)
+  let mut s: usize = 0
+  while s < lim {
+    if s < lens.len {
+      let l = lens[s]
+      if l > 15 {
+        return false
+      }
+      if l > 0 {
+        let li: usize = l & 15
+        bl_count[li] = bl_count[li] + 1
+      }
+    }
+    s = s + 1
+  }
+
+  let used_off: usize = select(is_dist, 48, 0)
+  let first_off: usize = select(is_dist, 64, 16)
+  let sorted_off: usize = select(is_dist, 896, 128)
+  let words_off: usize = select(is_dist, 960, 512)
+  let max_slot: usize = select(is_dist, 1025, 1024)
+
+  code_buf[used_off & cmask] = 0
+  code_buf[first_off & cmask] = 0
+  code_buf[(first_off + 1) & cmask] = 0
+
+  let mut offsets: [16]u32 = [0; 16]
+  let mut acc_used: u32 = 0
+  let mut acc_sym: u32 = 0
+  let mut max_len: u32 = 0
+  for len in 1..16 {
+    let c = bl_count[len]
+    if c != 0 {
+      max_len = len
+    }
+    acc_used = acc_used + (c << (15 - len))
+    if acc_used > 32768 {
+      return false
+    }
+    code_buf[(used_off + len) & cmask] = acc_used
+    offsets[len] = acc_sym
+    acc_sym = acc_sym + c
+    code_buf[(first_off + len + 1) & cmask] = acc_sym
+  }
+  code_buf[max_slot & cmask] = max_len
+
+  if max_len == 0 {
+    return true
+  }
+
+  s = 0
+  while s < lim {
+    if s < lens.len {
+      let l = lens[s]
+      if l > 0 && l <= 15 {
+        let li: usize = l & 15
+        let idx: usize = offsets[li]
+        code_buf[(sorted_off + idx) & cmask] = s
+        offsets[li] = idx + 1
+      }
+    }
+    s = s + 1
+  }
+
+  let cap: usize = select(max_len < root_bits, max_len, root_bits)
+  fill_code_words(inout code_buf, cap, used_off, first_off, words_off)
+  true
+}
+
+@noinline
+fn double_copy_u8(inout tab: Buf<u8>, size: usize) {
+  let n = tab.len
+  if n == 0 || size + size > n {
+    return
+  }
+  if size >= 64 {
+    let mut si: usize = 0
+    let mut di: usize = size
+    while si < size {
+      let sm = si & 0x7fff
+      let dm = di & 0x7fff
+      if dm + 64 <= n {
+        if sm + 64 <= n {
+          u8x16::load(tab, sm).store(tab, dm)
+          u8x16::load(tab, sm + 16).store(tab, dm + 16)
+          u8x16::load(tab, sm + 32).store(tab, dm + 32)
+          u8x16::load(tab, sm + 48).store(tab, dm + 48)
+          si = sm + 64
+          di = dm + 64
+          continue
+        }
+      }
+      break
+    }
+  } else if size >= 16 {
+    let mut si: usize = 0
+    let mut di: usize = size
+    while si < size {
+      let sm = si & 0x7fff
+      let dm = di & 0x7fff
+      if dm + 16 <= n {
+        if sm + 16 <= n {
+          u8x16::load(tab, sm).store(tab, dm)
+          si = sm + 16
+          di = dm + 16
+          continue
+        }
+      }
+      break
+    }
+  } else {
+    let tmask = n - 1
+    let mut si: usize = 0
+    let mut di: usize = size
+    while si < size {
+      tab[di & tmask] = tab[si & tmask]
+      si = si + 1
+      di = di + 1
+    }
+  }
+}
+
+@noinline
+fn double_copy_u64(inout tab: Buf<u64>, size: usize) {
+  let n = tab.len
+  if n == 0 || size + size > n {
+    return
+  }
+  if size >= 16 {
+    let mut si: usize = 0
+    let mut di: usize = size
+    while si < size {
+      let sm = si & 0x7fff
+      let dm = di & 0x7fff
+      if dm + 16 <= n {
+        if sm + 16 <= n {
+          let a0 = tab[sm]
+          let a1 = tab[sm + 1]
+          let a2 = tab[sm + 2]
+          let a3 = tab[sm + 3]
+          tab[dm] = a0
+          tab[dm + 1] = a1
+          tab[dm + 2] = a2
+          tab[dm + 3] = a3
+          let a4 = tab[sm + 4]
+          let a5 = tab[sm + 5]
+          let a6 = tab[sm + 6]
+          let a7 = tab[sm + 7]
+          tab[dm + 4] = a4
+          tab[dm + 5] = a5
+          tab[dm + 6] = a6
+          tab[dm + 7] = a7
+          let b0 = tab[sm + 8]
+          let b1 = tab[sm + 9]
+          let b2 = tab[sm + 10]
+          let b3 = tab[sm + 11]
+          tab[dm + 8] = b0
+          tab[dm + 9] = b1
+          tab[dm + 10] = b2
+          tab[dm + 11] = b3
+          let b4 = tab[sm + 12]
+          let b5 = tab[sm + 13]
+          let b6 = tab[sm + 14]
+          let b7 = tab[sm + 15]
+          tab[dm + 12] = b4
+          tab[dm + 13] = b5
+          tab[dm + 14] = b6
+          tab[dm + 15] = b7
+          si = sm + 16
+          di = dm + 16
+          continue
+        }
+      }
+      break
+    }
+  } else {
+    let tmask = n - 1
+    let mut si: usize = 0
+    let mut di: usize = size
+    while si < size {
+      tab[di & tmask] = tab[si & tmask]
+      si = si + 1
+      di = di + 1
+    }
+  }
+}
+
+@noinline
+fn fill_dist_table(code_buf: Slice<u32>, d_bits: usize, inout dtab: Buf<u64>) {
+  if dtab.len == 0 || code_buf.len == 0 {
+    return
+  }
+  let dmask = dtab.len - 1
+  let cmask = code_buf.len - 1
+  dtab[0 & dmask] = 128 << 56
+  let dml: usize = code_buf[1025 & cmask]
+  let mut size: usize = 1
+  let mut len: usize = 1
+  while len <= d_bits {
+    double_copy_u64(inout dtab, size)
+    size = size << 1
+    if len <= dml {
+      let lo: usize = code_buf[(64 + len) & cmask]
+      let hi: usize = code_buf[(64 + len + 1) & cmask]
+      let len64: u64 = len
+      let mut k: usize = lo
+      while k < hi {
+        let sym: u32 = code_buf[(896 + k) & cmask]
+        if sym < 30 {
+          let rev: usize = code_buf[(960 + k) & cmask]
+          let db: u64 = dist_base(sym)
+          let dex: u64 = dist_extra(sym)
+          let dmask_ex: u64 = (1 << dex) - 1
+          dtab[rev & dmask] = ((len64 + dex) << 56) | (len64 << 40) | (db << 24) | dmask_ex
+        }
+        k = k + 1
+      }
+    }
+    len = len + 1
+  }
+}
+
+@noinline
+fn collect_short_dists(inout code_buf: Buf<u32>, m_bits: usize) -> usize {
+  if code_buf.len == 0 {
+    return 0
+  }
+  let cmask = code_buf.len - 1
+  let mut sd_n: usize = 0
+  let dml: usize = code_buf[1025 & cmask]
+  if dml > 0 {
+    let dcap: usize = select(dml < m_bits, dml, m_bits)
+    let mut dw: usize = 1
+    while dw <= dcap {
+      code_buf[(1040 + dw) & cmask] = sd_n
+      let lo: usize = code_buf[(64 + dw) & cmask]
+      let hi: usize = code_buf[(64 + dw + 1) & cmask]
+      let mut k: usize = lo
+      while k < hi {
+        let sym: u32 = code_buf[(896 + k) & cmask]
+        if sym < 30 && sd_n < 32 {
+          let db = dist_base(sym)
+          let dex = dist_extra(sym)
+          code_buf[(1056 + sd_n) & cmask] = code_buf[(960 + k) & cmask]
+          code_buf[(1088 + sd_n) & cmask] = dex
+          code_buf[(1120 + sd_n) & cmask] = (1 << dex) - 1
+          code_buf[(1152 + sd_n) & cmask] = db
+          sd_n = sd_n + 1
+        }
+        k = k + 1
+      }
+      code_buf[(1040 + dw + 1) & cmask] = sd_n
+      dw = dw + 1
+    }
+    let mut fw: usize = dcap + 1
+    while fw < 15 {
+      code_buf[(1040 + fw) & cmask] = sd_n
+      fw = fw + 1
+    }
+  }
+  sd_n
+}
+
+// --- ARM64 SoA table builders (take `inout sc: InflateScratch`, 0 MVS aliasing) ---
+
+@noinline
+fn fuse_lit_pairs_soa_sc(inout sc: InflateScratch, len: usize, min_lit: usize) {
+  if sc.tot.len == 0 || sc.stp.len == 0 || sc.code_buf.len == 0 {
+    return
+  }
+  let tmask = sc.tot.len - 1
+  let smask = sc.stp.len - 1
+  let cmask = sc.code_buf.len - 1
+  let hi_w = len - min_lit
+  let tv: u8 = len
+  let lit2_hdr: u64 = (64 << 48) | (2 << 42) | (2 << 40) | (63 << 32)
+  let mut w1: usize = min_lit
+  while w1 <= hi_w {
+    let w2 = len - w1
+    let a0: usize = sc.code_buf[(1184 + w1) & cmask]
+    let a1: usize = sc.code_buf[(1184 + w1 + 1) & cmask]
+    let b0: usize = sc.code_buf[(1184 + w2) & cmask]
+    let b1: usize = sc.code_buf[(1184 + w2 + 1) & cmask]
+    if a0 < a1 && b0 < b1 {
+      let mut j: usize = b0
+      while j < b1 {
+        let r2: usize = sc.code_buf[(1280 + j) & cmask] << w1
+        let c2: u64 = sc.code_buf[(1536 + j) & cmask] << 8
+        let mut i: usize = a0
+        while i < a1 {
+          let raw = r2 | sc.code_buf[(1280 + i) & cmask]
+          let c1: u64 = sc.code_buf[(1536 + i) & cmask]
+          sc.tot[raw & tmask] = tv
+          sc.stp[raw & smask] = lit2_hdr | c2 | c1
+          i = i + 1
+        }
+        j = j + 1
+      }
+    }
+    w1 = w1 + 1
+  }
+}
+
+@noinline
+fn fuse_short_matches_soa_sc(inout sc: InflateScratch, len: usize, sm_n: usize) {
+  if sc.tot.len == 0 || sc.stp.len == 0 || sc.code_buf.len == 0 {
+    return
+  }
+  let tmask = sc.tot.len - 1
+  let smask = sc.stp.len - 1
+  let cmask = sc.code_buf.len - 1
+  let len64: u64 = len
+  let len_sh: u64 = len64 << 32
+  let mut mi: usize = 0
+  while mi < sm_n {
+    let lw: usize = sc.code_buf[(1216 + mi) & cmask]
+    let lex: usize = sc.code_buf[(1232 + mi) & cmask]
+    let after_len = lw + lex
+    if after_len < len {
+      let dw = len - after_len
+      let d0: usize = sc.code_buf[(1040 + dw) & cmask]
+      let d1: usize = sc.code_buf[(1040 + dw + 1) & cmask]
+      if d0 < d1 {
+        let lrev: usize = sc.code_buf[(1200 + mi) & cmask]
+        let lb: usize = sc.code_buf[(1248 + mi) & cmask]
+        let mut d_lo: usize = d0
+        while d_lo < d1 && sc.code_buf[(1152 + d_lo) & cmask] < lb {
+          d_lo = d_lo + 1
+        }
+        if d_lo < d1 {
+          let num_e: usize = 1 << lex
+          let mut e: usize = 0
+          while e < num_e {
+            let mlen = lb + e
+            if mlen > 16 {
+              break
+            }
+            while d_lo < d1 && sc.code_buf[(1152 + d_lo) & cmask] < mlen {
+              d_lo = d_lo + 1
+            }
+            if d_lo >= d1 {
+              break
+            }
+            let base_rev = lrev | (e << lw)
+            let mlen64: u64 = mlen
+            let m_hdr: u64 = (mlen64 << 42) | len_sh
+            let mut di: usize = d_lo
+            while di < d1 {
+              let raw = base_rev | (sc.code_buf[(1056 + di) & cmask] << after_len)
+              let dex: u32 = sc.code_buf[(1088 + di) & cmask]
+              let db: u64 = sc.code_buf[(1152 + di) & cmask]
+              let dm: u64 = sc.code_buf[(1120 + di) & cmask]
+              let tv: u8 = len + dex
+              sc.tot[raw & tmask] = tv
+              sc.stp[raw & smask] = (db << 48) | m_hdr | dm
+              di = di + 1
+            }
+            e = e + 1
+          }
+        }
+      }
+    }
+    mi = mi + 1
+  }
+}
+
+@noinline
+fn fill_main_table_soa_sc(inout sc: InflateScratch, m_bits: usize) {
+  if sc.tot.len == 0 || sc.stp.len == 0 || sc.code_buf.len == 0 {
+    return
+  }
+  let tmask = sc.tot.len - 1
+  let smask = sc.stp.len - 1
+  let cmask = sc.code_buf.len - 1
+  sc.tot[0 & tmask] = 128
+  sc.stp[0 & smask] = 0
+
+  let sd_n = collect_short_dists(inout sc.code_buf, m_bits)
+  let mut sl_n: usize = 0
+  let mut min_lit: usize = m_bits + 1
+  let mut sm_n: usize = 0
+  let lml: usize = sc.code_buf[1024 & cmask]
+  let lit1_hdr: u64 = (64 << 48) | (1 << 42) | (1 << 40) | (63 << 32)
+  let mut size: usize = 1
+  let mut len: usize = 1
+  while len <= m_bits {
+    double_copy_u8(inout sc.tot, size)
+    double_copy_u64(inout sc.stp, size)
+    size = size << 1
+
+    let len64: u64 = len
+    let tv_lit: u8 = len
+    sc.code_buf[(1184 + len) & cmask] = sl_n
+    if len <= lml {
+      let lo: usize = sc.code_buf[(16 + len) & cmask]
+      let hi: usize = sc.code_buf[(16 + len + 1) & cmask]
+      let mut k: usize = lo
+      while k < hi {
+        let sym: u32 = sc.code_buf[(128 + k) & cmask]
+        if sym >= 256 {
+          break
+        }
+        if len < min_lit {
+          min_lit = len
+        }
+        let rev: usize = sc.code_buf[(512 + k) & cmask]
+        if len + min_lit <= m_bits && sl_n < 256 {
+          sc.code_buf[(1280 + sl_n) & cmask] = rev
+          sc.code_buf[(1536 + sl_n) & cmask] = sym
+          sl_n = sl_n + 1
+        }
+        let sym64: u64 = sym
+        sc.tot[rev & tmask] = tv_lit
+        sc.stp[rev & smask] = lit1_hdr | sym64
+        k = k + 1
+      }
+      while k < hi {
+        let sym: u32 = sc.code_buf[(128 + k) & cmask]
+        if sym >= 257 && sym <= 285 {
+          let rev: usize = sc.code_buf[(512 + k) & cmask]
+          let li = sym - 257
+          let lb: u64 = len_base(li)
+          let lex: u64 = len_extra(li)
+          let lex_mask: u64 = (1 << lex) - 1
+          let tv_m: u8 = 128 + len + lex
+          sc.tot[rev & tmask] = tv_m
+          sc.stp[rev & smask] = (lb << 48) | (len64 << 32) | lex_mask
+          if sd_n > 0 && lb <= 16 && len + lex < m_bits && sm_n < 16 {
+            sc.code_buf[(1200 + sm_n) & cmask] = rev
+            sc.code_buf[(1216 + sm_n) & cmask] = len
+            sc.code_buf[(1232 + sm_n) & cmask] = lex
+            sc.code_buf[(1248 + sm_n) & cmask] = lb
+            sm_n = sm_n + 1
+          }
+        }
+        k = k + 1
+      }
+    }
+    sc.code_buf[(1184 + len + 1) & cmask] = sl_n
+
+    if min_lit * 2 <= len {
+      fuse_lit_pairs_soa_sc(inout sc, len, min_lit)
+    }
+    if sm_n > 0 {
+      fuse_short_matches_soa_sc(inout sc, len, sm_n)
+    }
+    len = len + 1
+  }
+}
+
+// --- x86-64 Packed table builders (take `inout sc: InflateScratch`) ---
+
+@noinline
+fn fuse_lit_pairs_packed_sc(inout sc: InflateScratch, len: usize, min_lit: usize) {
+  if sc.stp.len == 0 || sc.code_buf.len == 0 {
+    return
+  }
+  let tmask = sc.stp.len - 1
+  let cmask = sc.code_buf.len - 1
+  let hi_w = len - min_lit
+  let len64: u64 = len
+  let lit2_hdr: u64 = (len64 << 56) | (2 << 50) | (2 << 48) | (63 << 40) | (64 << 24)
+  let mut w1: usize = min_lit
+  while w1 <= hi_w {
+    let w2 = len - w1
+    let a0: usize = sc.code_buf[(1184 + w1) & cmask]
+    let a1: usize = sc.code_buf[(1184 + w1 + 1) & cmask]
+    let b0: usize = sc.code_buf[(1184 + w2) & cmask]
+    let b1: usize = sc.code_buf[(1184 + w2 + 1) & cmask]
+    if a0 < a1 && b0 < b1 {
+      let mut j: usize = b0
+      while j < b1 {
+        let r2: usize = sc.code_buf[(1280 + j) & cmask] << w1
+        let c2: u64 = sc.code_buf[(1536 + j) & cmask] << 8
+        let mut i: usize = a0
+        while i < a1 {
+          let at = (r2 | sc.code_buf[(1280 + i) & cmask]) & tmask
+          let c1: u64 = sc.code_buf[(1536 + i) & cmask]
+          sc.stp[at] = lit2_hdr | c2 | c1
+          i = i + 1
+        }
+        j = j + 1
+      }
+    }
+    w1 = w1 + 1
+  }
+}
+
+@noinline
+fn fuse_short_matches_packed_sc(inout sc: InflateScratch, len: usize, sm_n: usize) {
+  if sc.stp.len == 0 || sc.code_buf.len == 0 {
+    return
+  }
+  let tmask = sc.stp.len - 1
+  let cmask = sc.code_buf.len - 1
+  let len64: u64 = len
+  let len_sh: u64 = len64 << 40
+  let mut mi: usize = 0
+  while mi < sm_n {
+    let lw: usize = sc.code_buf[(1216 + mi) & cmask]
+    let lex: usize = sc.code_buf[(1232 + mi) & cmask]
+    let after_len = lw + lex
+    if after_len < len {
+      let dw = len - after_len
+      let d0: usize = sc.code_buf[(1040 + dw) & cmask]
+      let d1: usize = sc.code_buf[(1040 + dw + 1) & cmask]
+      if d0 < d1 {
+        let lrev: usize = sc.code_buf[(1200 + mi) & cmask]
+        let lb: usize = sc.code_buf[(1248 + mi) & cmask]
+        let mut d_lo: usize = d0
+        while d_lo < d1 && sc.code_buf[(1152 + d_lo) & cmask] < lb {
+          d_lo = d_lo + 1
+        }
+        if d_lo < d1 {
+          let num_e: usize = 1 << lex
+          let mut e: usize = 0
+          while e < num_e {
+            let mlen = lb + e
+            if mlen > 16 {
+              break
+            }
+            while d_lo < d1 && sc.code_buf[(1152 + d_lo) & cmask] < mlen {
+              d_lo = d_lo + 1
+            }
+            if d_lo >= d1 {
+              break
+            }
+            let base_rev = lrev | (e << lw)
+            let mlen64: u64 = mlen
+            let m_hdr: u64 = (mlen64 << 50) | len_sh
+            let mut di: usize = d_lo
+            while di < d1 {
+              let at = (base_rev | (sc.code_buf[(1056 + di) & cmask] << after_len)) & tmask
+              let dex: u64 = sc.code_buf[(1088 + di) & cmask]
+              let db: u64 = sc.code_buf[(1152 + di) & cmask]
+              let dm: u64 = sc.code_buf[(1120 + di) & cmask]
+              let top: u64 = ((len64 + dex) << 56) | m_hdr
+              sc.stp[at] = top | (db << 24) | dm
+              di = di + 1
+            }
+            e = e + 1
+          }
+        }
+      }
+    }
+    mi = mi + 1
+  }
+}
+
+@noinline
+fn fill_main_table_packed_sc(inout sc: InflateScratch, m_bits: usize) {
+  if sc.stp.len == 0 || sc.code_buf.len == 0 {
+    return
+  }
+  let tmask = sc.stp.len - 1
+  let cmask = sc.code_buf.len - 1
+  let away_shift: u64 = (63 << 40) | (64 << 24)
+  sc.stp[0 & tmask] = 128 << 56
+
+  let sd_n = collect_short_dists(inout sc.code_buf, m_bits)
+  let mut sl_n: usize = 0
+  let mut min_lit: usize = m_bits + 1
+  let mut sm_n: usize = 0
+  let lml: usize = sc.code_buf[1024 & cmask]
+  let mut size: usize = 1
+  let mut len: usize = 1
+  while len <= m_bits {
+    double_copy_u64(inout sc.stp, size)
+    size = size << 1
+
+    let len64: u64 = len
+    sc.code_buf[(1184 + len) & cmask] = sl_n
+    if len <= lml {
+      let lo: usize = sc.code_buf[(16 + len) & cmask]
+      let hi: usize = sc.code_buf[(16 + len + 1) & cmask]
+      let mut k: usize = lo
+      let lit_hdr: u64 = (len64 << 56) | (1 << 50) | (1 << 48) | away_shift
+      while k < hi {
+        let sym: u32 = sc.code_buf[(128 + k) & cmask]
+        if sym >= 256 {
+          break
+        }
+        if len < min_lit {
+          min_lit = len
+        }
+        let rev: usize = sc.code_buf[(512 + k) & cmask]
+        if len + min_lit <= m_bits && sl_n < 256 {
+          sc.code_buf[(1280 + sl_n) & cmask] = rev
+          sc.code_buf[(1536 + sl_n) & cmask] = sym
+          sl_n = sl_n + 1
+        }
+        let sym64: u64 = sym
+        sc.stp[rev & tmask] = lit_hdr | sym64
+        k = k + 1
+      }
+      while k < hi {
+        let sym: u32 = sc.code_buf[(128 + k) & cmask]
+        if sym >= 257 && sym <= 285 {
+          let rev: usize = sc.code_buf[(512 + k) & cmask]
+          let li = sym - 257
+          let lb: u64 = len_base(li)
+          let lex: u64 = len_extra(li)
+          let lex_mask: u64 = (1 << lex) - 1
+          sc.stp[rev & tmask] = ((128 + len64 + lex) << 56) | (len64 << 40) | (lb << 24) | lex_mask
+          if sd_n > 0 && lb <= 16 && len + lex < m_bits && sm_n < 16 {
+            sc.code_buf[(1200 + sm_n) & cmask] = rev
+            sc.code_buf[(1216 + sm_n) & cmask] = len
+            sc.code_buf[(1232 + sm_n) & cmask] = lex
+            sc.code_buf[(1248 + sm_n) & cmask] = lb
+            sm_n = sm_n + 1
+          }
+        }
+        k = k + 1
+      }
+    }
+    sc.code_buf[(1184 + len + 1) & cmask] = sl_n
+
+    if min_lit * 2 <= len {
+      fuse_lit_pairs_packed_sc(inout sc, len, min_lit)
+    }
+    if sm_n > 0 {
+      fuse_short_matches_packed_sc(inout sc, len, sm_n)
+    }
+    len = len + 1
+  }
+}
+
+struct BitState {
+  ip: usize,
+  bitbuf: u64,
+  bitsleft: u64,
+  done: bool,
+  err: u32,
+}
+
+@inline
+fn refill_bits(src: Slice<u8>, inout bs: BitState) {
+  let mut ip = bs.ip
+  let mut bb = bs.bitbuf
+  let mut bl = bs.bitsleft
+  while bl < 56 && ip < src.len {
+    let b: u64 = src[ip]
+    bb = bb | (b << bl)
+    bl = bl + 8
+    ip = ip + 1
+  }
+  bs.ip = ip
+  bs.bitbuf = bb
+  bs.bitsleft = bl
+}
+
+@inline
+fn read_bits(src: Slice<u8>, inout bs: BitState, n: u64) -> u32 {
+  if bs.bitsleft < n {
+    refill_bits(src, inout bs)
+  }
+  if bs.bitsleft < n {
+    bs.err = DEFLATE_ERR_SHORT()
+    return 0
+  }
+  let mask: u64 = (1 << n) - 1
+  let v: u32 = (bs.bitbuf & mask)
+  bs.bitbuf = bs.bitbuf >> n
+  bs.bitsleft = bs.bitsleft - n
+  v
+}
+
+@inline
+fn code_find(code_buf: Slice<u32>, is_dist: bool, word: u64) -> u32 {
+  if code_buf.len == 0 {
+    return 0
+  }
+  let cmask = code_buf.len - 1
+  let used_off: usize = select(is_dist, 48, 0)
+  let first_off: usize = select(is_dist, 64, 16)
+  let sorted_off: usize = select(is_dist, 896, 128)
+  let c: u32 = bit_reverse(word & 32767, 15)
+  if c >= code_buf[(used_off + 15) & cmask] {
+    return 0
+  }
+  let mut len: usize = 15
+  while len > 1 && c < code_buf[(used_off + len - 1) & cmask] {
+    len = len - 1
+  }
+  let rank: usize = (c - code_buf[(used_off + len - 1) & cmask]) >> (15 - len)
+  let fidx: usize = code_buf[(first_off + len) & cmask] + rank
+  let sym: u32 = code_buf[(sorted_off + fidx) & cmask]
+  let len32: u32 = len
+  len32 | (sym << 8)
+}
+
+@noinline
+fn setup_fixed_codes_sc(inout sc: InflateScratch) {
+  for i in 0..32 {
+    if i < sc.lens.len {
+      sc.lens[i] = 5
+    }
+  }
+  let _ = build_canonical_code(sc.lens.as_slice(), 32, 12, true, inout sc.code_buf)
+  for i in 0..288 {
+    if i < sc.lens.len {
+      if i < 144 {
+        sc.lens[i] = 8
+      } else if i < 256 {
+        sc.lens[i] = 9
+      } else if i < 280 {
+        sc.lens[i] = 7
+      } else {
+        sc.lens[i] = 8
+      }
+    }
+  }
+  let _ = build_canonical_code(sc.lens.as_slice(), 288, 12, false, inout sc.code_buf)
+}
+
+@noinline
+fn decode_code_lengths(
+  src: Slice<u8>,
+  inout bs: BitState,
+  cl_tab: Slice<u32>,
+  total: usize,
+  inout lens: Buf<u32>,
+) -> bool {
+  if cl_tab.len == 0 || lens.len == 0 {
+    return false
+  }
+  let clmask = cl_tab.len - 1
+  let lsmask = lens.len - 1
+  let src_len = src.len
+  let mut ip = bs.ip
+  let mut bb = bs.bitbuf
+  let mut bl = bs.bitsleft
+  let mut idx: usize = 0
+  let mut prev: u32 = 0
+  while idx < total {
+    if bl < 15 {
+      let ip_m = ip & 0x7fffffff
+      if ip_m + 8 <= src_len {
+        let w = src.load_u64_le(ip_m)
+        bb = bb | (w << bl)
+        ip = ip_m + ((bl ^ 63) >> 3)
+        bl = bl | 56
+      } else {
+        while bl < 56 && ip < src_len {
+          let b: u64 = src[ip]
+          bb = bb | (b << bl)
+          bl = bl + 8
+          ip = ip + 1
+        }
+      }
+    }
+    let entry = cl_tab[bb & clmask]
+    let blen: u64 = entry >> 8
+    let sym: u32 = entry & 255
+    if blen == 0 || blen > bl {
+      bs.err = select(blen == 0, DEFLATE_ERR_DAMAGED(), DEFLATE_ERR_SHORT())
+      return false
+    }
+    bb = bb >> blen
+    bl = bl - blen
+
+    if sym < 16 {
+      lens[idx & lsmask] = sym
+      prev = sym
+      idx = idx + 1
+    } else if sym == 16 {
+      if idx == 0 || bl < 2 {
+        bs.err = select(idx == 0, DEFLATE_ERR_DAMAGED(), DEFLATE_ERR_SHORT())
+        return false
+      }
+      let rep: usize = (bb & 3) + 3
+      bb = bb >> 2
+      bl = bl - 2
+      if idx + rep > total {
+        bs.err = DEFLATE_ERR_DAMAGED()
+        return false
+      }
+      let mut r: usize = 0
+      while r < rep {
+        lens[idx & lsmask] = prev
+        idx = idx + 1
+        r = r + 1
+      }
+    } else if sym == 17 {
+      if bl < 3 {
+        bs.err = DEFLATE_ERR_SHORT()
+        return false
+      }
+      let rep: usize = (bb & 7) + 3
+      bb = bb >> 3
+      bl = bl - 3
+      if idx + rep > total {
+        bs.err = DEFLATE_ERR_DAMAGED()
+        return false
+      }
+      prev = 0
+      let mut r: usize = 0
+      while r < rep {
+        lens[idx & lsmask] = 0
+        idx = idx + 1
+        r = r + 1
+      }
+    } else {
+      if bl < 7 {
+        bs.err = DEFLATE_ERR_SHORT()
+        return false
+      }
+      let rep: usize = (bb & 127) + 11
+      bb = bb >> 7
+      bl = bl - 7
+      if idx + rep > total {
+        bs.err = DEFLATE_ERR_DAMAGED()
+        return false
+      }
+      prev = 0
+      let mut r: usize = 0
+      while r < rep {
+        lens[idx & lsmask] = 0
+        idx = idx + 1
+        r = r + 1
+      }
+    }
+  }
+  if bl < 64 {
+    bb = bb & ((1 << bl) - 1)
+  }
+  bs.ip = ip
+  bs.bitbuf = bb
+  bs.bitsleft = bl
+  true
+}
+
+@noinline
+fn read_dynamic_header_sc(
+  src: Slice<u8>,
+  inout bs: BitState,
+  inout sc: InflateScratch,
+) -> usize {
+  let hlit: usize = read_bits(src, inout bs, 5) + 257
+  let hdist: usize = read_bits(src, inout bs, 5) + 1
+  let hclen: usize = read_bits(src, inout bs, 4) + 4
+  if bs.err != 0 {
+    return 0
+  }
+  if hlit > 286 || hdist > 30 {
+    bs.err = DEFLATE_ERR_DAMAGED()
+    return 0
+  }
+
+  let mut order: [19]usize = [0; 19]
+  order[0] = 16
+  order[1] = 17
+  order[2] = 18
+  order[3] = 0
+  order[4] = 8
+  order[5] = 7
+  order[6] = 9
+  order[7] = 6
+  order[8] = 10
+  order[9] = 5
+  order[10] = 11
+  order[11] = 4
+  order[12] = 12
+  order[13] = 3
+  order[14] = 13
+  order[15] = 2
+  order[16] = 14
+  order[17] = 1
+  order[18] = 15
+
+  for i in 0..19 {
+    if i < sc.cl_lens.len {
+      sc.cl_lens[i] = 0
+    }
+  }
+  let mut k: usize = 0
+  while k < hclen && k < 19 {
+    let idx = order[k]
+    if idx < sc.cl_lens.len {
+      sc.cl_lens[idx] = read_bits(src, inout bs, 3)
+      if bs.err != 0 {
+        return 0
+      }
+    }
+    k = k + 1
+  }
+
+  if !build_canonical_code(sc.cl_lens.as_slice(), 19, 7, false, inout sc.code_buf) {
+    bs.err = DEFLATE_ERR_DAMAGED()
+    return 0
+  }
+  if sc.cl_tab.len == 0 || sc.code_buf.len == 0 || sc.lens.len == 0 {
+    bs.err = DEFLATE_ERR_DAMAGED()
+    return 0
+  }
+  let clmask = sc.cl_tab.len - 1
+  let cmask = sc.code_buf.len - 1
+  let lsmask = sc.lens.len - 1
+  sc.cl_tab[0 & clmask] = 0
+  let cml: usize = sc.code_buf[1024 & cmask]
+  let mut size: usize = 1
+  let mut len: usize = 1
+  while len <= 7 {
+    let mut wi: usize = 0
+    while wi < size {
+      sc.cl_tab[(size + wi) & clmask] = sc.cl_tab[wi & clmask]
+      wi = wi + 1
+    }
+    size = size << 1
+    if len <= cml {
+      let lo: usize = sc.code_buf[(16 + len) & cmask]
+      let hi: usize = sc.code_buf[(16 + len + 1) & cmask]
+      let mut ci: usize = lo
+      while ci < hi {
+        let sym: u32 = sc.code_buf[(128 + ci) & cmask]
+        let rev: usize = sc.code_buf[(512 + ci) & cmask]
+        let len32: u32 = len
+        sc.cl_tab[rev & clmask] = (len32 << 8) | sym
+        ci = ci + 1
+      }
+    }
+    len = len + 1
+  }
+
+  if !decode_code_lengths(src, inout bs, sc.cl_tab.as_slice(), hlit + hdist, inout sc.lens) {
+    return 0
+  }
+
+  let eob_len: u32 = sc.lens[256 & lsmask]
+  if eob_len == 0 {
+    bs.err = DEFLATE_ERR_DAMAGED()
+    return 0
+  }
+
+  let mut d: usize = 0
+  while d < hdist {
+    if d < sc.cl_lens.len {
+      sc.cl_lens[d] = sc.lens[(hlit + d) & lsmask]
+    }
+    d = d + 1
+  }
+  let m_bits: usize = select(eob_len <= 12, 11, 12)
+  if !build_canonical_code(sc.cl_lens.as_slice(), hdist, m_bits, true, inout sc.code_buf) {
+    bs.err = DEFLATE_ERR_DAMAGED()
+    return 0
+  }
+  if !build_canonical_code(sc.lens.as_slice(), hlit, m_bits, false, inout sc.code_buf) {
+    bs.err = DEFLATE_ERR_DAMAGED()
+    return 0
+  }
+  m_bits
+}
+
+@noinline
+fn inflate_huff_slow(
+  src: Slice<u8>,
+  inout bs: BitState,
+  code_buf: Slice<u32>,
+  inout dst: Buf<u8>,
+  op_in: usize,
+  run_to_end: bool,
+  grow: bool,
+) -> usize with { Alloc } {
+  let mut ip = bs.ip
+  let mut bitbuf = bs.bitbuf
+  let mut bitsleft = bs.bitsleft
+  let mut op = op_in
+
+  while true {
+    while bitsleft < 56 && ip < src.len {
+      let b: u64 = src[ip]
+      bitbuf = bitbuf | (b << bitsleft)
+      bitsleft = bitsleft + 8
+      ip = ip + 1
+    }
+    let res = code_find(code_buf, false, bitbuf)
+    let blen: u64 = res & 255
+    let sym: u32 = res >> 8
+    if blen == 0 || blen > bitsleft {
+      bs.err = select(blen == 0, DEFLATE_ERR_DAMAGED(), DEFLATE_ERR_SHORT())
+      bs.done = true
+      break
+    }
+    bitbuf = bitbuf >> blen
+    bitsleft = bitsleft - blen
+    if sym < 256 {
+      if op >= dst.len {
+        if grow {
+          ensure_dst_room(inout dst, op, 65536)
+        } else {
+          bs.err = DEFLATE_ERR_OUTPUT_TOO_SMALL()
+          bs.done = true
+          break
+        }
+      }
+      if op < dst.len {
+        dst[op] = sym
+        op = op + 1
+      }
+    } else if sym == 256 {
+      bs.done = true
+      break
+    } else {
+      if sym > 285 {
+        bs.err = DEFLATE_ERR_DAMAGED()
+        bs.done = true
+        break
+      }
+      let li = sym - 257
+      let lex: u64 = len_extra(li)
+      if bitsleft < lex {
+        bs.err = DEFLATE_ERR_SHORT()
+        bs.done = true
+        break
+      }
+      let lmask_ex: u64 = (1 << lex) - 1
+      let mlen: usize = len_base(li) + (bitbuf & lmask_ex)
+      bitbuf = bitbuf >> lex
+      bitsleft = bitsleft - lex
+
+      while bitsleft < 56 && ip < src.len {
+        let b: u64 = src[ip]
+        bitbuf = bitbuf | (b << bitsleft)
+        bitsleft = bitsleft + 8
+        ip = ip + 1
+      }
+      let dres = code_find(code_buf, true, bitbuf)
+      let dblen: u64 = dres & 255
+      let dsym: u32 = dres >> 8
+      if dblen == 0 || dblen > bitsleft || dsym >= 30 {
+        bs.err = select(dblen > bitsleft, DEFLATE_ERR_SHORT(), DEFLATE_ERR_DAMAGED())
+        bs.done = true
+        break
+      }
+      bitbuf = bitbuf >> dblen
+      bitsleft = bitsleft - dblen
+      let dex: u64 = dist_extra(dsym)
+      if bitsleft < dex {
+        bs.err = DEFLATE_ERR_SHORT()
+        bs.done = true
+        break
+      }
+      let dmask_ex: u64 = (1 << dex) - 1
+      let dist: usize = dist_base(dsym) + (bitbuf & dmask_ex)
+      bitbuf = bitbuf >> dex
+      bitsleft = bitsleft - dex
+      if dist == 0 || dist > op {
+        bs.err = DEFLATE_ERR_DAMAGED()
+        bs.done = true
+        break
+      }
+      if op + mlen > dst.len {
+        if grow {
+          ensure_dst_room(inout dst, op, mlen + 65536)
+        } else {
+          bs.err = DEFLATE_ERR_OUTPUT_TOO_SMALL()
+          bs.done = true
+          break
+        }
+      }
+      let dst_len = dst.len
+      let mut mp = op - dist
+      let mut rem = mlen
+      if dist >= 16 {
+        while rem >= 16 {
+          let om = op & 0x7fffffff
+          let mm = mp & 0x7fffffff
+          if om + 16 <= dst_len {
+            if mm + 16 <= dst_len {
+              u8x16::load(dst, mm).store(dst, om)
+              op = om + 16
+              mp = mm + 16
+              rem = rem - 16
+              continue
+            }
+          }
+          break
+        }
+      }
+      while rem > 0 && op < dst_len && mp < dst_len {
+        dst[op] = dst[mp]
+        op = op + 1
+        mp = mp + 1
+        rem = rem - 1
+      }
+    }
+    if !run_to_end && op >= 65 {
+      break
+    }
+  }
+
+  bs.ip = ip
+  bs.bitbuf = bitbuf
+  bs.bitsleft = bitsleft
+  op
+}
+
+// ARM64 HOT INNER LOOP (PURE LEAF!): SoA `totals` (4 KB L1!) + `steps` (32 KB) + `mp1` bypass
+@noinline
+fn inflate_fast_soa(
+  src: Slice<u8>,
+  inout bs: BitState,
+  totals: Slice<u8>,
+  steps: Slice<u64>,
+  dtab: Slice<u64>,
+  inout dst: Buf<u8>,
+  op_in: usize,
+) -> usize {
+  if totals.len == 0 || steps.len == 0 || dtab.len == 0 {
+    return op_in
+  }
+  let src_len = src.len
+  let dst_len = dst.len
+  if src_len > 0x7ffe0000 || dst_len > 0x7ffe0000 || op_in < 65 {
+    return op_in
+  }
+  let lmask = totals.len - 1
+  let smask = steps.len - 1
+  let dmask = dtab.len - 1
+  let mut ip: usize = bs.ip & 0x7fffffff
+  let mut bitbuf = bs.bitbuf
+  let mut bitsleft = bs.bitsleft
+  let mut op: usize = op_in & 0x7fffffff
+  if ip > 0x7ffe0000 || op > 0x7ffe0000 {
+    return op_in
+  }
+
+  if bitsleft < 12 {
+    if ip + 8 <= src_len {
+      let w0 = src.load_u64_le(ip)
+      bitbuf = bitbuf | (w0 << bitsleft)
+      ip = ip + ((bitsleft ^ 63) >> 3)
+      bitsleft = bitsleft | 56
+    } else {
+      return op_in
+    }
+  }
+
+  let mut i1: usize = bitbuf & lmask
+  let mut t1: u64 = totals[i1]
+
+  if ip <= 0x7ffe0000 && op <= 0x7ffe0000 && src_len >= 8 && dst_len >= 320 {
+    while ip <= src_len - 8 {
+      if op <= dst_len - 320 {
+        let prev_bl = bitsleft
+        let wref = src.load_u64_le(ip)
+        let word = bitbuf | (wref << bitsleft)
+        ip = ip + ((bitsleft ^ 63) >> 3)
+        bitsleft = bitsleft | 56
+        if prev_bl < 12 {
+          i1 = word & lmask
+          t1 = totals[i1]
+        }
+        if t1 < 128 {
+          let w2 = word >> t1
+          let i2: usize = w2 & lmask
+          let t2: u64 = totals[i2]
+          let s1 = steps[i1 & smask]
+          let sh1 = s1 >> 32
+          let msk1 = s1 & 65535
+          let ex1: usize = (word >> sh1) & msk1
+          let b1: usize = s1 >> 48
+          let mp1: usize = (op - b1 - ex1) & 0x7fffffff
+          if mp1 + 16 <= dst_len {
+            let v1 = u8x16::load(dst, mp1)
+            let c1_s = s1 >> 40
+            let c1: usize = c1_s & 3
+            let dp1: usize = op + c1
+            if dp1 + 16 <= dst_len {
+              dst.store_u32_le(op, s1)
+              v1.store(dst, dp1)
+              let adv1_s = s1 >> 42
+              let adv1: usize = adv1_s & 63
+              let op1: usize = op + adv1
+              let bl1 = bitsleft - t1
+              if t2 < 128 {
+                let w3 = w2 >> t2
+                let i3: usize = w3 & lmask
+                let t3: u64 = totals[i3]
+                let s2 = steps[i2 & smask]
+                let sh2 = s2 >> 32
+                let msk2 = s2 & 65535
+                let ex2: usize = (w2 >> sh2) & msk2
+                let b2: usize = s2 >> 48
+                let mp2: usize = (op1 - b2 - ex2) & 0x7fffffff
+                if mp2 + 16 <= dst_len {
+                  let v2 = u8x16::load(dst, mp2)
+                  let c2_s = s2 >> 40
+                  let c2: usize = c2_s & 3
+                  let dp2: usize = op1 + c2
+                  if op1 + 4 <= dst_len && dp2 + 16 <= dst_len {
+                    dst.store_u32_le(op1, s2)
+                    v2.store(dst, dp2)
+                    let adv2_s = s2 >> 42
+                    let adv2: usize = adv2_s & 63
+                    op = op1 + adv2
+                    bitbuf = w3
+                    bitsleft = bl1 - t2
+                    i1 = i3
+                    t1 = t3
+                    continue
+                  }
+                }
+                op = op1
+                bitbuf = w2
+                bitsleft = bl1
+                break
+              }
+              op = op1
+              bitbuf = w2
+              bitsleft = bl1
+              i1 = i2
+              t1 = t2
+              continue
+            }
+          }
+          bitbuf = word
+          break
+        }
+
+        if t1 == 128 {
+          bitbuf = word
+          break
+        }
+
+        let dw = word >> t1
+        let de = dtab[dw & dmask]
+        let bt = de >> 56
+        if bt >= 128 {
+          bitbuf = word
+          break
+        }
+        let tot = (t1 + bt) & 63
+        let wn = word >> tot
+        let s1 = steps[i1 & smask]
+        let lsh = s1 >> 32
+        let lmsk = s1 & 65535
+        let lex_v: usize = (word >> lsh) & lmsk
+        let lbase_v: usize = s1 >> 48
+        let mlen: usize = lbase_v + lex_v
+        let dsh = de >> 40
+        let dmsk = de & 65535
+        let dex_v: usize = (dw >> dsh) & dmsk
+        let dbase_v: usize = (de >> 24) & 65535
+        let dist: usize = dbase_v + dex_v
+        if dist - 1 >= op {
+          bitbuf = word
+          break
+        }
+        bitbuf = wn
+        bitsleft = bitsleft - tot
+        i1 = wn & lmask
+        t1 = totals[i1]
+
+        let mut mp: usize = (op - dist) & 0x7fffffff
+        let mut dst_at: usize = op
+        let end_op: usize = op + mlen
+        if dist >= 32 {
+          while dst_at < end_op {
+            let d_m = dst_at & 0x7fffffff
+            let s_m = mp & 0x7fffffff
+            if s_m + 64 <= dst_len {
+              if d_m + 64 <= dst_len {
+                u8x16::load(dst, s_m).store(dst, d_m)
+                u8x16::load(dst, s_m + 16).store(dst, d_m + 16)
+                if d_m + 32 >= end_op {
+                  break
+                }
+                u8x16::load(dst, s_m + 32).store(dst, d_m + 32)
+                u8x16::load(dst, s_m + 48).store(dst, d_m + 48)
+                dst_at = d_m + 64
+                mp = s_m + 64
+                continue
+              }
+            }
+            break
+          }
+          op = end_op
+          continue
+        } else if dist >= 16 {
+          while dst_at < end_op {
+            let d_m = dst_at & 0x7fffffff
+            let s_m = mp & 0x7fffffff
+            if s_m + 32 <= dst_len {
+              if d_m + 32 <= dst_len {
+                u8x16::load(dst, s_m).store(dst, d_m)
+                u8x16::load(dst, s_m + 16).store(dst, d_m + 16)
+                dst_at = d_m + 32
+                mp = s_m + 32
+                continue
+              }
+            }
+            break
+          }
+          op = end_op
+          continue
+        } else if dist == 1 {
+          if mp < dst_len {
+            let v16 = u8x16::splat(dst[mp])
+            while dst_at < end_op {
+              let d_m = dst_at & 0x7fffffff
+              if d_m + 32 <= dst_len {
+                v16.store(dst, d_m)
+                v16.store(dst, d_m + 16)
+                dst_at = d_m + 32
+                continue
+              }
+              break
+            }
+            op = end_op
+            continue
+          }
+        } else if dist >= 8 {
+          while dst_at < end_op {
+            let d_m = dst_at & 0x7fffffff
+            let s_m = mp & 0x7fffffff
+            if s_m + 8 <= dst_len {
+              if d_m + 8 <= dst_len {
+                let w = dst.load_u64_le(s_m)
+                dst.store_u64_le(d_m, w)
+                dst_at = d_m + 8
+                mp = s_m + 8
+                continue
+              }
+            }
+            break
+          }
+          op = end_op
+          continue
+        }
+        while dst_at < end_op && dst_at < dst_len && mp < dst_len {
+          dst[dst_at] = dst[mp]
+          dst_at = dst_at + 1
+          mp = mp + 1
+        }
+        op = end_op
+        continue
+      }
+      break
+    }
+  }
+
+  if bitsleft < 64 {
+    bitbuf = bitbuf & ((1 << bitsleft) - 1)
+  }
+  bs.ip = ip
+  bs.bitbuf = bitbuf
+  bs.bitsleft = bitsleft
+  op
+}
+
+// x86-64 HOT INNER LOOP (PURE LEAF!): Packed `tab` (32 KB L1D!) + `dtab`
+@noinline
+fn inflate_fast_packed(
+  src: Slice<u8>,
+  inout bs: BitState,
+  tab: Slice<u64>,
+  dtab: Slice<u64>,
+  inout dst: Buf<u8>,
+  op_in: usize,
+) -> usize {
+  if tab.len == 0 || dtab.len == 0 {
+    return op_in
+  }
+  let src_len = src.len
+  let dst_len = dst.len
+  if src_len > 0x7ffe0000 || dst_len > 0x7ffe0000 || op_in < 65 {
+    return op_in
+  }
+  let lmask = tab.len - 1
+  let dmask = dtab.len - 1
+  let mut ip: usize = bs.ip & 0x7fffffff
+  let mut bitbuf = bs.bitbuf
+  let mut bitsleft = bs.bitsleft
+  let mut op: usize = op_in & 0x7fffffff
+  if ip > 0x7ffe0000 || op > 0x7ffe0000 {
+    return op_in
+  }
+
+  if bitsleft < 12 {
+    if ip + 8 <= src_len {
+      let w0 = src.load_u64_le(ip)
+      bitbuf = bitbuf | (w0 << bitsleft)
+      ip = ip + ((bitsleft ^ 63) >> 3)
+      bitsleft = bitsleft | 56
+    } else {
+      return op_in
+    }
+  }
+
+  let mut e1 = tab[bitbuf & lmask]
+
+  if ip <= 0x7ffe0000 && op <= 0x7ffe0000 && src_len >= 8 && dst_len >= 320 {
+    while ip <= src_len - 8 {
+      if op <= dst_len - 320 {
+        let prev_bl = bitsleft
+        let wref = src.load_u64_le(ip)
+        let word = bitbuf | (wref << bitsleft)
+        ip = ip + ((bitsleft ^ 63) >> 3)
+        bitsleft = bitsleft | 56
+        if prev_bl < 12 {
+          e1 = tab[word & lmask]
+        }
+        let t1 = e1 >> 56
+        if t1 < 128 {
+          let w2 = word >> t1
+          let e2 = tab[w2 & lmask]
+          let sh1 = e1 >> 40
+          let msk1 = e1 & 65535
+          let ex1: usize = (word >> sh1) & msk1
+          let b1: usize = (e1 >> 24) & 65535
+          let mp1: usize = (op - b1 - ex1) & 0x7fffffff
+          let c1_s = e1 >> 48
+          let c1: usize = c1_s & 3
+          let dp1: usize = op + c1
+          if mp1 + 16 <= dst_len && dp1 + 16 <= dst_len {
+            let v1 = u8x16::load(dst, mp1)
+            dst.store_u32_le(op, e1)
+            v1.store(dst, dp1)
+            let adv1_s = e1 >> 50
+            let adv1: usize = adv1_s & 63
+            let op1: usize = op + adv1
+            let bl1 = bitsleft - t1
+            let t2 = e2 >> 56
+            if t2 < 128 {
+              let w3 = w2 >> t2
+              let e3 = tab[w3 & lmask]
+              let sh2 = e2 >> 40
+              let msk2 = e2 & 65535
+              let ex2: usize = (w2 >> sh2) & msk2
+              let b2: usize = (e2 >> 24) & 65535
+              let mp2: usize = (op1 - b2 - ex2) & 0x7fffffff
+              let c2_s = e2 >> 48
+              let c2: usize = c2_s & 3
+              let dp2: usize = op1 + c2
+              if mp2 + 16 <= dst_len && op1 + 4 <= dst_len && dp2 + 16 <= dst_len {
+                let v2 = u8x16::load(dst, mp2)
+                dst.store_u32_le(op1, e2)
+                v2.store(dst, dp2)
+                let adv2_s = e2 >> 50
+                let adv2: usize = adv2_s & 63
+                op = op1 + adv2
+                bitbuf = w3
+                bitsleft = bl1 - t2
+                e1 = e3
+                continue
+              }
+              op = op1
+              bitbuf = w2
+              bitsleft = bl1
+              break
+            }
+            op = op1
+            bitbuf = w2
+            bitsleft = bl1
+            e1 = e2
+            continue
+          }
+          bitbuf = word
+          break
+        }
+
+        if t1 == 128 {
+          bitbuf = word
+          break
+        }
+
+        let dw = word >> t1
+        let de = dtab[dw & dmask]
+        let bt = de >> 56
+        if bt >= 128 {
+          bitbuf = word
+          break
+        }
+        let tot = (t1 + bt) & 63
+        let wn = word >> tot
+        let lsh = e1 >> 40
+        let lmsk = e1 & 65535
+        let lex_v: usize = (word >> lsh) & lmsk
+        let lbase_v: usize = (e1 >> 24) & 65535
+        let mlen: usize = lbase_v + lex_v
+        let dsh = de >> 40
+        let dmsk = de & 65535
+        let dex_v: usize = (dw >> dsh) & dmsk
+        let dbase_v: usize = (de >> 24) & 65535
+        let dist: usize = dbase_v + dex_v
+        if dist - 1 >= op {
+          bitbuf = word
+          break
+        }
+        bitbuf = wn
+        bitsleft = bitsleft - tot
+        e1 = tab[wn & lmask]
+
+        let mut mp: usize = (op - dist) & 0x7fffffff
+        let mut dst_at: usize = op
+        let end_op: usize = op + mlen
+        if dist >= 32 {
+          while dst_at < end_op {
+            let d_m = dst_at & 0x7fffffff
+            let s_m = mp & 0x7fffffff
+            if s_m + 64 <= dst_len {
+              if d_m + 64 <= dst_len {
+                u8x16::load(dst, s_m).store(dst, d_m)
+                u8x16::load(dst, s_m + 16).store(dst, d_m + 16)
+                if d_m + 32 >= end_op {
+                  break
+                }
+                u8x16::load(dst, s_m + 32).store(dst, d_m + 32)
+                u8x16::load(dst, s_m + 48).store(dst, d_m + 48)
+                dst_at = d_m + 64
+                mp = s_m + 64
+                continue
+              }
+            }
+            break
+          }
+          op = end_op
+          continue
+        } else if dist >= 16 {
+          while dst_at < end_op {
+            let d_m = dst_at & 0x7fffffff
+            let s_m = mp & 0x7fffffff
+            if s_m + 32 <= dst_len {
+              if d_m + 32 <= dst_len {
+                u8x16::load(dst, s_m).store(dst, d_m)
+                u8x16::load(dst, s_m + 16).store(dst, d_m + 16)
+                dst_at = d_m + 32
+                mp = s_m + 32
+                continue
+              }
+            }
+            break
+          }
+          op = end_op
+          continue
+        } else if dist == 1 {
+          if mp < dst_len {
+            let v16 = u8x16::splat(dst[mp])
+            while dst_at < end_op {
+              let d_m = dst_at & 0x7fffffff
+              if d_m + 32 <= dst_len {
+                v16.store(dst, d_m)
+                v16.store(dst, d_m + 16)
+                dst_at = d_m + 32
+                continue
+              }
+              break
+            }
+            op = end_op
+            continue
+          }
+        } else if dist >= 8 {
+          while dst_at < end_op {
+            let d_m = dst_at & 0x7fffffff
+            let s_m = mp & 0x7fffffff
+            if s_m + 8 <= dst_len {
+              if d_m + 8 <= dst_len {
+                let w = dst.load_u64_le(s_m)
+                dst.store_u64_le(d_m, w)
+                dst_at = d_m + 8
+                mp = s_m + 8
+                continue
+              }
+            }
+            break
+          }
+          op = end_op
+          continue
+        }
+        while dst_at < end_op && dst_at < dst_len && mp < dst_len {
+          dst[dst_at] = dst[mp]
+          dst_at = dst_at + 1
+          mp = mp + 1
+        }
+        op = end_op
+        continue
+      }
+      break
+    }
+  }
+
+  if bitsleft < 64 {
+    bitbuf = bitbuf & ((1 << bitsleft) - 1)
+  }
+  bs.ip = ip
+  bs.bitbuf = bitbuf
+  bs.bitsleft = bitsleft
+  op
+}
+
+fn inflate_block_driver(
+  src: Slice<u8>,
+  inout bs: BitState,
+  code_buf: Slice<u32>,
+  totals: Slice<u8>,
+  steps: Slice<u64>,
+  dtab: Slice<u64>,
+  inout dst: Buf<u8>,
+  op_in: usize,
+  grow: bool,
+) -> usize with { Alloc } {
+  let mut op = op_in
+  bs.done = false
+  if op < 65 {
+    op = inflate_huff_slow(src, inout bs, code_buf, inout dst, op, false, grow)
+  }
+  while !bs.done {
+    if grow && op + 320 > dst.len {
+      ensure_dst_room(inout dst, op, 65536)
+    }
+    if bs.ip + 8 <= src.len && op + 320 <= dst.len && op >= 65 {
+      if Target.is_x86_64() {
+        op = inflate_fast_packed(src, inout bs, steps, dtab, inout dst, op)
+      } else {
+        op = inflate_fast_soa(src, inout bs, totals, steps, dtab, inout dst, op)
+      }
+      if !bs.done {
+        if grow && op + 320 > dst.len {
+          ensure_dst_room(inout dst, op, 65536)
+          continue
+        }
+        op = inflate_huff_slow(src, inout bs, code_buf, inout dst, op, false, grow)
+      }
+    } else {
+      op = inflate_huff_slow(src, inout bs, code_buf, inout dst, op, true, grow)
+    }
+  }
+  op
+}
+
+// Core RFC 1951 raw DEFLATE decoder (with optional streamed Adler-32 checksum)
+fn inflate_raw_core(
+  src: Slice<u8>,
+  start_ip: usize,
+  inout dst: Buf<u8>,
+  inout sc: InflateScratch,
+  grow: bool,
+  do_adler: bool,
+) -> DeflateStatus with { Alloc } {
+  let mut bs = BitState { ip: start_ip, bitbuf: 0, bitsleft: 0, done: false, err: 0 }
+  let mut op: usize = 0
+  let mut adler: u32 = 1
+  let mut adler_pos: usize = 0
+
+  while true {
+    let bfinal = read_bits(src, inout bs, 1)
+    let btype = read_bits(src, inout bs, 2)
+    if bs.err != 0 {
+      return DeflateStatus { ok: false, err: bs.err, written: op, consumed: bs.ip, checksum: 0 }
+    }
+
+    if btype == 0 {
+      let discard = bs.bitsleft & 7
+      bs.bitbuf = bs.bitbuf >> discard
+      bs.bitsleft = bs.bitsleft - discard
+      let back: usize = bs.bitsleft >> 3
+      let mut sip = bs.ip - back
+      bs.bitbuf = 0
+      bs.bitsleft = 0
+
+      if sip > src.len {
+        return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: op, consumed: sip, checksum: 0 }
+      }
+      let sip_m = sip & 0x7fffffff
+      let mut blen: usize = 0
+      let mut nlen: usize = 0
+      if sip_m + 4 <= src.len {
+        let hdr4 = src.load_u32_le(sip_m)
+        blen = hdr4 & 65535
+        nlen = (hdr4 >> 16) & 65535
+      } else {
+        return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: op, consumed: sip, checksum: 0 }
+      }
+      if ((blen ^ nlen) & 65535) != 65535 {
+        return DeflateStatus { ok: false, err: DEFLATE_ERR_DAMAGED(), written: op, consumed: sip, checksum: 0 }
+      }
+      sip = sip_m + 4
+      if sip + blen > src.len {
+        return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: op, consumed: sip, checksum: 0 }
+      }
+      if op + blen > dst.len {
+        if grow {
+          ensure_dst_room(inout dst, op, blen + 65536)
+        } else {
+          return DeflateStatus { ok: false, err: DEFLATE_ERR_OUTPUT_TOO_SMALL(), written: op, consumed: sip, checksum: 0 }
+        }
+      }
+      let mut r = blen
+      while r >= 16 {
+        let sm = sip & 0x7fffffff
+        let dm = op & 0x7fffffff
+        if sm + 16 <= src.len && dm + 16 <= dst.len {
+          u8x16::load(src, sm).store(dst, dm)
+          sip = sm + 16
+          op = dm + 16
+          r = r - 16
+          continue
+        }
+        break
+      }
+      while r > 0 && sip < src.len && op < dst.len {
+        dst[op] = src[sip]
+        sip = sip + 1
+        op = op + 1
+        r = r - 1
+      }
+      bs.ip = sip
+    } else if btype == 1 {
+      setup_fixed_codes_sc(inout sc)
+      fill_dist_table(sc.code_buf.as_slice(), 10, inout sc.dtab)
+      if Target.is_x86_64() {
+        fill_main_table_packed_sc(inout sc, 12)
+      } else {
+        fill_main_table_soa_sc(inout sc, 12)
+      }
+      op = inflate_block_driver(src, inout bs, sc.code_buf.as_slice(), sc.tot.as_slice(), sc.stp.as_slice(), sc.dtab.as_slice(), inout dst, op, grow)
+      if bs.err != 0 {
+        return DeflateStatus { ok: false, err: bs.err, written: op, consumed: bs.ip, checksum: 0 }
+      }
+    } else if btype == 2 {
+      let m_bits = read_dynamic_header_sc(src, inout bs, inout sc)
+      if m_bits == 11 {
+        fill_dist_table(sc.code_buf.as_slice(), 9, inout sc.dtab)
+        if Target.is_x86_64() {
+          fill_main_table_packed_sc(inout sc, 11)
+        } else {
+          fill_main_table_soa_sc(inout sc, 11)
+        }
+        let tot_sl = sc.tot.slice(0, 2048)
+        let stp_sl = sc.stp.slice(0, 2048)
+        let dtab_sl = sc.dtab.slice(0, 512)
+        op = inflate_block_driver(src, inout bs, sc.code_buf.as_slice(), tot_sl, stp_sl, dtab_sl, inout dst, op, grow)
+        if bs.err != 0 {
+          return DeflateStatus { ok: false, err: bs.err, written: op, consumed: bs.ip, checksum: 0 }
+        }
+      } else if m_bits == 12 {
+        fill_dist_table(sc.code_buf.as_slice(), 10, inout sc.dtab)
+        if Target.is_x86_64() {
+          fill_main_table_packed_sc(inout sc, 12)
+        } else {
+          fill_main_table_soa_sc(inout sc, 12)
+        }
+        op = inflate_block_driver(src, inout bs, sc.code_buf.as_slice(), sc.tot.as_slice(), sc.stp.as_slice(), sc.dtab.as_slice(), inout dst, op, grow)
+        if bs.err != 0 {
+          return DeflateStatus { ok: false, err: bs.err, written: op, consumed: bs.ip, checksum: 0 }
+        }
+      } else {
+        let e = select(bs.err != 0, bs.err, DEFLATE_ERR_DAMAGED())
+        return DeflateStatus { ok: false, err: e, written: op, consumed: bs.ip, checksum: 0 }
+      }
+    } else {
+      return DeflateStatus { ok: false, err: DEFLATE_ERR_DAMAGED(), written: op, consumed: bs.ip, checksum: 0 }
+    }
+
+    if do_adler && op - adler_pos >= 65536 {
+      adler = adler32_update(adler, dst.as_slice(), adler_pos, op)
+      adler_pos = op
+    }
+
+    if bfinal != 0 {
+      break
+    }
+  }
+
+  if do_adler && op > adler_pos {
+    adler = adler32_update(adler, dst.as_slice(), adler_pos, op)
+  }
+
+  let discard = bs.bitsleft & 7
+  let rem_bits = bs.bitsleft - discard
+  let back: usize = rem_bits >> 3
+  let end_ip = bs.ip - back
+  DeflateStatus { ok: true, err: 0, written: op, consumed: end_ip, checksum: adler }
+}
+
+fn deflate_decompress_into(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout sc: InflateScratch,
+  grow: bool,
+) -> DeflateStatus with { Alloc } {
+  inflate_raw_core(src, 0, inout dst, inout sc, grow, false)
+}
+
+fn zlib_decompress_into(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout sc: InflateScratch,
+  grow: bool,
+) -> DeflateStatus with { Alloc } {
+  if src.len < 6 {
+    return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: 0, consumed: 0, checksum: 0 }
+  }
+  let mut hdr2: u32 = 0
+  let z0: usize = 0
+  if z0 + 4 <= src.len {
+    hdr2 = src.load_u32_le(z0)
+  }
+  let cmf: u32 = hdr2 & 255
+  let flg: u32 = (hdr2 >> 8) & 255
+  if (cmf & 15) != 8 || (cmf >> 4) > 7 || (((cmf << 8) | flg) % 31) != 0 {
+    return DeflateStatus { ok: false, err: DEFLATE_ERR_BAD_HEADER(), written: 0, consumed: 0, checksum: 0 }
+  }
+  if (flg & 32) != 0 {
+    return DeflateStatus { ok: false, err: DEFLATE_ERR_BAD_HEADER(), written: 0, consumed: 2, checksum: 0 }
+  }
+  let st = inflate_raw_core(src, 2, inout dst, inout sc, grow, true)
+  if !st.ok {
+    return st
+  }
+  let aip: usize = st.consumed
+  if aip <= src.len && aip + 4 <= src.len {
+    let aw = src.load_u32_le(aip)
+    let b0: u32 = aw & 255
+    let b1: u32 = (aw >> 8) & 255
+    let b2: u32 = (aw >> 16) & 255
+    let b3: u32 = (aw >> 24) & 255
+    let want: u32 = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    if st.checksum != want {
+      return DeflateStatus { ok: false, err: DEFLATE_ERR_CHECKSUM(), written: st.written, consumed: aip + 4, checksum: st.checksum }
+    }
+    return DeflateStatus { ok: true, err: 0, written: st.written, consumed: aip + 4, checksum: st.checksum }
+  }
+  DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: st.written, consumed: st.consumed, checksum: st.checksum }
+}
+
+fn gzip_decompress_into(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout sc: InflateScratch,
+  grow: bool,
+) -> DeflateStatus with { Alloc } {
+  if src.len < 18 {
+    return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: 0, consumed: 0, checksum: 0 }
+  }
+  let mut hdr4: u32 = 0
+  let z0: usize = 0
+  if z0 + 4 <= src.len {
+    hdr4 = src.load_u32_le(z0)
+  }
+  if (hdr4 & 255) != 0x1f || ((hdr4 >> 8) & 255) != 0x8b || ((hdr4 >> 16) & 255) != 8 {
+    return DeflateStatus { ok: false, err: DEFLATE_ERR_BAD_HEADER(), written: 0, consumed: 0, checksum: 0 }
+  }
+  let flg: u32 = (hdr4 >> 24) & 255
+  if (flg & 0xe0) != 0 {
+    return DeflateStatus { ok: false, err: DEFLATE_ERR_BAD_HEADER(), written: 0, consumed: 3, checksum: 0 }
+  }
+  let mut ip: usize = 10
+  // FEXTRA
+  if (flg & 4) != 0 {
+    if ip <= src.len && ip + 2 <= src.len {
+      let xlo: usize = src[ip]
+      let xhi: usize = src[ip + 1]
+      let xlen = xlo | (xhi << 8)
+      ip = ip + 2 + xlen
+      if ip > src.len {
+        return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: 0, consumed: src.len, checksum: 0 }
+      }
+    } else {
+      return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: 0, consumed: ip, checksum: 0 }
+    }
+  }
+  // FNAME
+  if (flg & 8) != 0 {
+    while ip < src.len && src[ip] != 0 {
+      ip = ip + 1
+    }
+    if ip >= src.len {
+      return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: 0, consumed: src.len, checksum: 0 }
+    }
+    ip = ip + 1
+  }
+  // FCOMMENT
+  if (flg & 16) != 0 {
+    while ip < src.len && src[ip] != 0 {
+      ip = ip + 1
+    }
+    if ip >= src.len {
+      return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: 0, consumed: src.len, checksum: 0 }
+    }
+    ip = ip + 1
+  }
+  // FHCRC
+  if (flg & 2) != 0 {
+    if ip + 2 > src.len {
+      return DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: 0, consumed: ip, checksum: 0 }
+    }
+    ip = ip + 2
+  }
+
+  let st = inflate_raw_core(src, ip, inout dst, inout sc, grow, false)
+  if !st.ok {
+    return st
+  }
+  let tip: usize = st.consumed
+  if tip <= src.len && tip + 8 <= src.len {
+    let want_crc: u32 = src.load_u32_le(tip)
+    let want_size: u32 = src.load_u32_le(tip + 4)
+    let got_size: u32 = st.written & 0xffffffff
+    if got_size != want_size {
+      return DeflateStatus { ok: false, err: DEFLATE_ERR_CHECKSUM(), written: st.written, consumed: tip + 8, checksum: 0 }
+    }
+    let dst_sl = dst.as_slice()
+    let mut got_crc: u32 = 0
+    let wlen = st.written
+    if wlen <= dst_sl.len {
+      got_crc = crc32_update_table(0, dst_sl[0..wlen], sc.crc_tab.as_slice())
+    }
+    if got_crc != want_crc {
+      return DeflateStatus { ok: false, err: DEFLATE_ERR_CHECKSUM(), written: st.written, consumed: tip + 8, checksum: got_crc }
+    }
+    return DeflateStatus { ok: true, err: 0, written: st.written, consumed: tip + 8, checksum: got_crc }
+  }
+  DeflateStatus { ok: false, err: DEFLATE_ERR_SHORT(), written: st.written, consumed: st.consumed, checksum: 0 }
+}
+
+fn deflate_decompress(src: Slice<u8>) -> DeflateBuf with { Alloc } {
+  let mut sc = inflate_scratch_new()
+  defer { inflate_scratch_free(move sc) }
+  let mut cap = src.len * 3
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = deflate_decompress_into(src, inout dst, inout sc, true)
+  if st.ok {
+    dst.resize(st.written, 0)
+  } else {
+    dst.clear()
+  }
+  DeflateBuf { ok: st.ok, err: st.err, buf: dst }
+}
+
+fn zlib_decompress(src: Slice<u8>) -> DeflateBuf with { Alloc } {
+  let mut sc = inflate_scratch_new()
+  defer { inflate_scratch_free(move sc) }
+  let mut cap = src.len * 3
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = zlib_decompress_into(src, inout dst, inout sc, true)
+  if st.ok {
+    dst.resize(st.written, 0)
+  } else {
+    dst.clear()
+  }
+  DeflateBuf { ok: st.ok, err: st.err, buf: dst }
+}
+
+fn gzip_decompress(src: Slice<u8>) -> DeflateBuf with { Alloc } {
+  let mut sc = inflate_scratch_new()
+  defer { inflate_scratch_free(move sc) }
+  let mut cap = src.len * 3
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = gzip_decompress_into(src, inout dst, inout sc, true)
+  if st.ok {
+    dst.resize(st.written, 0)
+  } else {
+    dst.clear()
+  }
+  DeflateBuf { ok: st.ok, err: st.err, buf: dst }
+}
+
+// ============================================================================
+// SECTION 4: HIGH-PERFORMANCE DEFLATE / ZLIB / GZIP ENCODER
+// ============================================================================
+
+linear struct CompressScratch {
+  // Pre-linked `u16` slab for L4-L9 (262,144 u16 = 512 KB):
+  //   `[0..65536]`      = 16-bit 5-byte hash `lhead`
+  //   `[65536..131072]` = 64K-window `learly` chain links
+  //   `[131072..196608]`= 16-bit 3-byte hash `shead`
+  //   `[196608..262144]`= 64K-window `searly` chain links
+  uslab: Buf<u16>,
+  // L4-L9 `u16` token buffer (65,536 u16 = 128 KB):
+  //   literal `b` (`0..255`) -> 1 word `b`; match -> 2 words `253 + mlen`, `dist - 1`
+  toks: Buf<u16>,
+  // L1-L3 unified `u32` slab (65,536 u32 = 256 KB):
+  //   `[0..32768]`     = 15-bit tag-filtered hash table (`(hash_lo32 + pos)`)
+  //   `[32768..33088]` = fused symbol frequency counters (`0..288` lit/len, `288..320` dist)
+  //   `[33280..65536]` = packed tokens (1 lit `< 256`, 2 lits `b0 | ((b1+256) << 16)`, match `(1<<31)|((mlen-3)<<16)|(dist-1)`)
+  l1_slab: Buf<u32>,
+  // Unified frequency table (512 u32): `[0..288]` = lit/len freqs, `[288..320]` = dist freqs
+  freqs: Buf<u32>,
+  // Unified length + distance LUTs (1024 u8): `[0..512]` = len_lut, `[512..1024]` = dist_lut
+  luts: Buf<u8>,
+  rev8: Buf<u32>,
+  lit_lens: Buf<u8>,
+  dist_lens: Buf<u8>,
+  cl_lens: Buf<u8>,
+  lit_codes: Buf<u32>,
+  dist_codes: Buf<u32>,
+  enc_tab: Buf<u64>,
+  h_leaves: Buf<u64>,
+  h_weight: Buf<u64>,
+  h_parent: Buf<u32>,
+  h_depth: Buf<u32>,
+  crc_tab: Buf<u32>,
+}
+
+fn compress_scratch_new() -> CompressScratch with { Alloc } {
+  let uslab = BufU16::zeros(262144)
+  let toks = BufU16::zeros(65536)
+  let l1_slab = BufU32::zeros(65536)
+  let freqs = BufU32::zeros(512)
+
+  let mut luts = BufU8::zeros(1024)
+  if luts.len > 0 {
+    let lutmask = luts.len - 1
+    let mut c: u32 = 0
+    while c < 29 {
+      let lo: usize = len_base(c)
+      let hi: usize = select(c == 28, 259, len_base(c + 1))
+      let mut l = lo
+      while l < hi {
+        luts[l & lutmask] = c
+        l = l + 1
+      }
+      c = c + 1
+    }
+    luts[258 & lutmask] = 28
+
+    let mut sym: u32 = 0
+    while sym < 30 {
+      let lo: usize = dist_base(sym) - 1
+      let ex: u32 = dist_extra(sym)
+      let span: usize = 1 << ex
+      if lo < 256 {
+        let mut k: usize = 0
+        while k < span && lo + k < 256 {
+          luts[(512 + lo + k) & lutmask] = sym
+          k = k + 1
+        }
+      } else {
+        let blo = lo >> 7
+        let bspan = span >> 7
+        let mut k: usize = 0
+        while k < bspan && 256 + blo + k < 512 {
+          luts[(512 + 256 + blo + k) & lutmask] = sym
+          k = k + 1
+        }
+      }
+      sym = sym + 1
+    }
+  }
+
+  let mut rev8 = BufU32::zeros(256)
+  if rev8.len > 0 {
+    let rmask = rev8.len - 1
+    for i in 0..256 {
+      rev8[i & rmask] = bit_reverse(i, 8)
+    }
+  }
+
+  let lit_lens = BufU8::zeros(512)
+  let dist_lens = BufU8::zeros(64)
+  let cl_lens = BufU8::zeros(32)
+  let lit_codes = BufU32::zeros(512)
+  let dist_codes = BufU32::zeros(64)
+  let enc_tab = BufU64::zeros(1024)
+  let h_leaves = BufU64::zeros(512)
+  let h_weight = BufU64::zeros(1024)
+  let h_parent = BufU32::zeros(1024)
+  let h_depth = BufU32::zeros(1024)
+  let mut crc_tab = BufU32::zeros(2048)
+  crc32_fill_table(inout crc_tab)
+
+  CompressScratch {
+    uslab: uslab,
+    toks: toks,
+    l1_slab: l1_slab,
+    freqs: freqs,
+    luts: luts,
+    rev8: rev8,
+    lit_lens: lit_lens,
+    dist_lens: dist_lens,
+    cl_lens: cl_lens,
+    lit_codes: lit_codes,
+    dist_codes: dist_codes,
+    enc_tab: enc_tab,
+    h_leaves: h_leaves,
+    h_weight: h_weight,
+    h_parent: h_parent,
+    h_depth: h_depth,
+    crc_tab: crc_tab,
+  }
+}
+
+fn compress_scratch_free(move s: CompressScratch) with { Alloc } {
+  s.uslab.free()
+  s.toks.free()
+  s.l1_slab.free()
+  s.freqs.free()
+  s.luts.free()
+  s.rev8.free()
+  s.lit_lens.free()
+  s.dist_lens.free()
+  s.cl_lens.free()
+  s.lit_codes.free()
+  s.dist_codes.free()
+  s.enc_tab.free()
+  s.h_leaves.free()
+  s.h_weight.free()
+  s.h_parent.free()
+  s.h_depth.free()
+  s.crc_tab.free()
+  consume(move s)
+}
+
+@inline
+fn first_diff_byte_u64(diff: u64) -> usize {
+  let lo32 = (diff & 0xffffffff) == 0
+  let d1 = select(lo32, diff >> 32, diff)
+  let k1: usize = select(lo32, 4, 0)
+  let lo16 = (d1 & 0xffff) == 0
+  let d2 = select(lo16, d1 >> 16, d1)
+  let k2: usize = k1 + select(lo16, 2, 0)
+  let lo8 = (d2 & 0xff) == 0
+  k2 + select(lo8, 1, 0)
+}
+
+@inline
+fn dist_to_sym(dist_lut: Slice<u8>, dm1: usize) -> usize {
+  if dist_lut.len == 0 {
+    return 0
+  }
+  let dlmask = dist_lut.len - 1
+  let idx: usize = select(dm1 < 256, dm1, 256 + (dm1 >> 7))
+  dist_lut[idx & dlmask]
+}
+
+// Length-limited canonical Huffman lengths (two-queue O(n) + Kraft repair, zero heap allocs).
+// `which == 0`: build `lit_lens` from `lit_freq` (286 syms, limit 15)
+// `which == 1`: build `dist_lens` from `dist_freq` (30 syms, limit 15)
+@noinline
+fn huffman_build_sc(inout sc: CompressScratch, is_dist: bool, num_syms: usize, limit: usize) {
+  if sc.freqs.len == 0 || sc.lit_lens.len == 0 || sc.dist_lens.len == 0 {
+    return
+  }
+  if sc.h_leaves.len == 0 || sc.h_weight.len == 0 || sc.h_parent.len == 0 || sc.h_depth.len == 0 {
+    return
+  }
+  let fmask = sc.freqs.len - 1
+  let fbase: usize = select(is_dist, 288, 0)
+  let llmask = sc.lit_lens.len - 1
+  let dlmask = sc.dist_lens.len - 1
+  let lvmask = sc.h_leaves.len - 1
+  let wmask = sc.h_weight.len - 1
+  let pmask = sc.h_parent.len - 1
+  let dmask = sc.h_depth.len - 1
+
+  let mut s: usize = 0
+  if is_dist {
+    while s < num_syms {
+      sc.dist_lens[s & dlmask] = 0
+      s = s + 1
+    }
+  } else {
+    while s < num_syms {
+      sc.lit_lens[s & llmask] = 0
+      s = s + 1
+    }
+  }
+
+  let mut n: usize = 0
+  s = 0
+  while s < num_syms {
+    let f: u64 = sc.freqs[(fbase + s) & fmask]
+    if f > 0 {
+      sc.h_leaves[n & lvmask] = (f << 9) | s
+      n = n + 1
+    }
+    s = s + 1
+  }
+  let mut spare: usize = 0
+  while n < 2 && spare < num_syms {
+    let mut exists = false
+    let mut j: usize = 0
+    while j < n {
+      if (sc.h_leaves[j & lvmask] & 511) == spare {
+        exists = true
+      }
+      j = j + 1
+    }
+    if !exists {
+      sc.h_leaves[n & lvmask] = (1 << 9) | spare
+      n = n + 1
+    }
+    spare = spare + 1
+  }
+
+  // Shell sort `h_leaves[0..n]` ascending by `(freq << 9) | sym`
+  let mut gap: usize = n >> 1
+  while gap > 0 {
+    let mut i: usize = gap
+    while i < n {
+      let x = sc.h_leaves[i & lvmask]
+      let mut j = i
+      while j >= gap && sc.h_leaves[(j - gap) & lvmask] > x {
+        sc.h_leaves[j & lvmask] = sc.h_leaves[(j - gap) & lvmask]
+        j = j - gap
+      }
+      sc.h_leaves[j & lvmask] = x
+      i = i + 1
+    }
+    gap = gap >> 1
+  }
+
+  // Two-queue Huffman tree construction
+  let total_nodes = n + n - 1
+  let mut i: usize = 0
+  while i < n {
+    sc.h_weight[i & wmask] = sc.h_leaves[i & lvmask] >> 9
+    sc.h_parent[i & pmask] = 0
+    i = i + 1
+  }
+  while i < total_nodes {
+    sc.h_weight[i & wmask] = 0
+    sc.h_parent[i & pmask] = 0
+    i = i + 1
+  }
+
+  let mut qa: usize = 0
+  let mut qb: usize = n
+  let mut k: usize = n
+  while k < total_nodes {
+    let mut x1: usize = 0
+    if qa < n && (qb >= k || sc.h_weight[qa & wmask] <= sc.h_weight[qb & wmask]) {
+      x1 = qa
+      qa = qa + 1
+    } else {
+      x1 = qb
+      qb = qb + 1
+    }
+    let mut x2: usize = 0
+    if qa < n && (qb >= k || sc.h_weight[qa & wmask] <= sc.h_weight[qb & wmask]) {
+      x2 = qa
+      qa = qa + 1
+    } else {
+      x2 = qb
+      qb = qb + 1
+    }
+    sc.h_weight[k & wmask] = sc.h_weight[x1 & wmask] + sc.h_weight[x2 & wmask]
+    sc.h_parent[x1 & pmask] = k
+    sc.h_parent[x2 & pmask] = k
+    k = k + 1
+  }
+
+  sc.h_depth[(total_nodes - 1) & dmask] = 0
+  let mut d_idx: usize = total_nodes - 1
+  while d_idx > 0 {
+    d_idx = d_idx - 1
+    let p: usize = sc.h_parent[d_idx & pmask]
+    sc.h_depth[d_idx & dmask] = sc.h_depth[p & dmask] + 1
+  }
+
+  let mut bl_count: [16]u32 = [0; 16]
+  i = 0
+  while i < n {
+    let mut d: usize = sc.h_depth[i & dmask]
+    if d > limit { d = limit }
+    if d == 0 { d = 1 }
+    bl_count[d & 15] = bl_count[d & 15] + 1
+    i = i + 1
+  }
+
+  let max_kraft: u64 = 1 << limit
+  let mut kraft: u64 = 0
+  let mut b: usize = 1
+  while b <= limit {
+    let cnt: u64 = bl_count[b & 15]
+    kraft = kraft + (cnt << (limit - b))
+    b = b + 1
+  }
+  while kraft > max_kraft {
+    bl_count[limit & 15] = bl_count[limit & 15] - 1
+    let mut j: usize = limit - 1
+    while j >= 1 {
+      if bl_count[j & 15] > 0 {
+        bl_count[j & 15] = bl_count[j & 15] - 1
+        bl_count[(j + 1) & 15] = bl_count[(j + 1) & 15] + 2
+        break
+      }
+      j = j - 1
+    }
+    kraft = kraft - 1
+  }
+
+  let mut at: usize = 0
+  let mut len_v: usize = limit
+  while len_v >= 1 {
+    let cnt: usize = bl_count[len_v & 15]
+    let mut c: usize = 0
+    while c < cnt && at < n {
+      let sym: usize = sc.h_leaves[at & lvmask] & 511
+      if is_dist {
+        sc.dist_lens[sym & dlmask] = len_v
+      } else {
+        sc.lit_lens[sym & llmask] = len_v
+      }
+      at = at + 1
+      c = c + 1
+    }
+    len_v = len_v - 1
+  }
+}
+
+@noinline
+fn build_cl_lens_19_sc(inout sc: CompressScratch) {
+  if sc.freqs.len == 0 || sc.cl_lens.len == 0 || sc.h_leaves.len == 0 || sc.h_weight.len == 0 || sc.h_parent.len == 0 || sc.h_depth.len == 0 {
+    return
+  }
+  let fmask = sc.freqs.len - 1
+  let clmask = sc.cl_lens.len - 1
+  let lvmask = sc.h_leaves.len - 1
+  let wmask = sc.h_weight.len - 1
+  let pmask = sc.h_parent.len - 1
+  let dmask = sc.h_depth.len - 1
+
+  for i in 0..19 {
+    sc.cl_lens[i & clmask] = 0
+  }
+  let mut n: usize = 0
+  for s in 0..19 {
+    let f: u64 = sc.freqs[(288 + s) & fmask]
+    if f > 0 {
+      sc.h_leaves[n & lvmask] = (f << 9) | s
+      n = n + 1
+    }
+  }
+  let mut spare: usize = 0
+  while n < 2 && spare < 19 {
+    let mut exists = false
+    let mut j: usize = 0
+    while j < n {
+      if (sc.h_leaves[j & lvmask] & 511) == spare { exists = true }
+      j = j + 1
+    }
+    if !exists {
+      sc.h_leaves[n & lvmask] = (1 << 9) | spare
+      n = n + 1
+    }
+    spare = spare + 1
+  }
+  let mut gap: usize = n >> 1
+  while gap > 0 {
+    let mut i: usize = gap
+    while i < n {
+      let x = sc.h_leaves[i & lvmask]
+      let mut j = i
+      while j >= gap && sc.h_leaves[(j - gap) & lvmask] > x {
+        sc.h_leaves[j & lvmask] = sc.h_leaves[(j - gap) & lvmask]
+        j = j - gap
+      }
+      sc.h_leaves[j & lvmask] = x
+      i = i + 1
+    }
+    gap = gap >> 1
+  }
+  let total_nodes = n + n - 1
+  for i in 0..n {
+    sc.h_weight[i & wmask] = sc.h_leaves[i & lvmask] >> 9
+    sc.h_parent[i & pmask] = 0
+  }
+  let mut k: usize = n
+  while k < total_nodes {
+    sc.h_weight[k & wmask] = 0
+    sc.h_parent[k & pmask] = 0
+    k = k + 1
+  }
+  let mut qa: usize = 0
+  let mut qb: usize = n
+  k = n
+  while k < total_nodes {
+    let mut x1: usize = 0
+    if qa < n && (qb >= k || sc.h_weight[qa & wmask] <= sc.h_weight[qb & wmask]) {
+      x1 = qa
+      qa = qa + 1
+    } else {
+      x1 = qb
+      qb = qb + 1
+    }
+    let mut x2: usize = 0
+    if qa < n && (qb >= k || sc.h_weight[qa & wmask] <= sc.h_weight[qb & wmask]) {
+      x2 = qa
+      qa = qa + 1
+    } else {
+      x2 = qb
+      qb = qb + 1
+    }
+    sc.h_weight[k & wmask] = sc.h_weight[x1 & wmask] + sc.h_weight[x2 & wmask]
+    sc.h_parent[x1 & pmask] = k
+    sc.h_parent[x2 & pmask] = k
+    k = k + 1
+  }
+  sc.h_depth[(total_nodes - 1) & dmask] = 0
+  let mut di: usize = total_nodes - 1
+  while di > 0 {
+    di = di - 1
+    let p: usize = sc.h_parent[di & pmask]
+    sc.h_depth[di & dmask] = sc.h_depth[p & dmask] + 1
+  }
+  let mut bl_count: [16]u32 = [0; 16]
+  for i in 0..n {
+    let mut d: usize = sc.h_depth[i & dmask]
+    if d > 7 { d = 7 }
+    if d == 0 { d = 1 }
+    bl_count[d & 15] = bl_count[d & 15] + 1
+  }
+  let mut kraft: u64 = 0
+  for b in 1..8 {
+    let cnt: u64 = bl_count[b]
+    kraft = kraft + (cnt << (7 - b))
+  }
+  while kraft > 128 {
+    bl_count[7] = bl_count[7] - 1
+    let mut j: usize = 6
+    while j >= 1 {
+      if bl_count[j & 15] > 0 {
+        bl_count[j & 15] = bl_count[j & 15] - 1
+        bl_count[(j + 1) & 15] = bl_count[(j + 1) & 15] + 2
+        break
+      }
+      j = j - 1
+    }
+    kraft = kraft - 1
+  }
+  let mut at: usize = 0
+  let mut len_v: usize = 7
+  while len_v >= 1 {
+    let cnt: usize = bl_count[len_v & 15]
+    let mut c: usize = 0
+    while c < cnt && at < n {
+      let sym: usize = sc.h_leaves[at & lvmask] & 511
+      sc.cl_lens[sym & clmask] = len_v
+      at = at + 1
+      c = c + 1
+    }
+    len_v = len_v - 1
+  }
+}
+
+@noinline
+fn build_lsb_codes_sc(inout sc: CompressScratch, is_dist: bool, num_syms: usize) {
+  if sc.lit_lens.len == 0 || sc.dist_lens.len == 0 || sc.lit_codes.len == 0 || sc.dist_codes.len == 0 || sc.rev8.len == 0 {
+    return
+  }
+  let llmask = sc.lit_lens.len - 1
+  let dlmask = sc.dist_lens.len - 1
+  let lcmask = sc.lit_codes.len - 1
+  let dcmask = sc.dist_codes.len - 1
+  let rmask = sc.rev8.len - 1
+
+  let mut bl_count: [16]u32 = [0; 16]
+  let mut s: usize = 0
+  while s < num_syms {
+    let l: usize = select(is_dist, sc.dist_lens[s & dlmask], sc.lit_lens[s & llmask])
+    if l > 0 && l <= 15 {
+      bl_count[l & 15] = bl_count[l & 15] + 1
+    }
+    s = s + 1
+  }
+  let mut next_code: [16]u32 = [0; 16]
+  let mut code: u32 = 0
+  for bits in 1..16 {
+    code = (code + bl_count[bits - 1]) << 1
+    next_code[bits] = code
+  }
+  s = 0
+  while s < num_syms {
+    let l: usize = select(is_dist, sc.dist_lens[s & dlmask], sc.lit_lens[s & llmask])
+    let mut r: u32 = 0
+    if l > 0 && l <= 15 {
+      let fwd = next_code[l & 15]
+      next_code[l & 15] = fwd + 1
+      let lo_idx: usize = fwd & 255
+      let hi_idx: usize = (fwd >> 8) & 255
+      r = select(
+        l <= 8,
+        sc.rev8[lo_idx & rmask] >> (8 - l),
+        ((sc.rev8[lo_idx & rmask] << 8) | sc.rev8[hi_idx & rmask]) >> (16 - l),
+      )
+    }
+    if is_dist {
+      sc.dist_codes[s & dcmask] = r
+    } else {
+      sc.lit_codes[s & lcmask] = r
+    }
+    s = s + 1
+  }
+}
+
+@noinline
+fn prepare_enc_tables_sc(inout sc: CompressScratch) {
+  if sc.enc_tab.len == 0 || sc.lit_codes.len == 0 || sc.lit_lens.len == 0 || sc.dist_codes.len == 0 || sc.dist_lens.len == 0 || sc.luts.len == 0 {
+    return
+  }
+  let emask = sc.enc_tab.len - 1
+  let lcmask = sc.lit_codes.len - 1
+  let llmask = sc.lit_lens.len - 1
+  let dcmask = sc.dist_codes.len - 1
+  let dlmask = sc.dist_lens.len - 1
+  let lutmask = sc.luts.len - 1
+
+  // `enc_tab[0..256]`: packed literal `code | (len << 32)`
+  for lit in 0..256 {
+    let hc: u64 = sc.lit_codes[lit & lcmask]
+    let hl: u64 = sc.lit_lens[lit & llmask]
+    sc.enc_tab[lit & emask] = hc | (hl << 32)
+  }
+  // `enc_tab[256..512]`: packed match `(len_code | (exv << hl)) | ((hl + exb) << 32)`
+  let mut lm3: usize = 0
+  while lm3 <= 255 {
+    let mlen: usize = lm3 + 3
+    let lc: usize = sc.luts[mlen & lutmask]
+    let sym: usize = 257 + lc
+    let hc: u64 = sc.lit_codes[sym & lcmask]
+    let hl: u64 = sc.lit_lens[sym & llmask]
+    let exb: u64 = len_extra(lc)
+    let exv: u64 = mlen - len_base(lc)
+    let val: u64 = hc | (exv << hl)
+    let tot: u64 = hl + exb
+    sc.enc_tab[(256 + lm3) & emask] = val | (tot << 32)
+    lm3 = lm3 + 1
+  }
+  // `enc_tab[512..544]`: packed dist `dc | (dl << 16) | (dex << 24) | ((dbase - 1) << 32)`
+  let mut ds: usize = 0
+  while ds < 30 {
+    let dc: u64 = sc.dist_codes[ds & dcmask]
+    let dl: u64 = sc.dist_lens[ds & dlmask]
+    let dex: u64 = dist_extra(ds)
+    let dbase: u64 = dist_base(ds)
+    sc.enc_tab[(512 + ds) & emask] = dc | (dl << 16) | (dex << 24) | ((dbase - 1) << 32)
+    ds = ds + 1
+  }
+}
+
+struct BitWriter {
+  op: usize,
+  acc: u64,
+  nbits: u64,
+}
+
+@noinline
+fn bw_put(inout bw: BitWriter, inout dst: Buf<u8>, val: u64, n: u64) {
+  let mut acc = bw.acc | (val << bw.nbits)
+  let mut nb = bw.nbits + n
+  let mut op = bw.op
+  while nb >= 8 && op < dst.len {
+    dst[op] = acc & 255
+    acc = acc >> 8
+    nb = nb - 8
+    op = op + 1
+  }
+  bw.acc = acc
+  bw.nbits = nb
+  bw.op = op
+}
+
+@inline
+fn bw_align(inout bw: BitWriter, inout dst: Buf<u8>) {
+  let op = bw.op
+  if bw.nbits > 0 && op < dst.len {
+    dst[op] = bw.acc & 255
+    bw.op = op + 1
+    bw.acc = 0
+    bw.nbits = 0
+  }
+}
+
+// Fast 64-bit `u16` token emitter (PURE LEAF! Unconditional `store_u64_le` flush -> 0 flush branches, 0 spills!)
+@noinline
+fn emit_tokens_leaf(
+  toks: Slice<u16>,
+  tstart: usize,
+  tend: usize,
+  enc_tab: Slice<u64>,
+  dist_lut: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout bw: BitWriter,
+) -> usize {
+  let dst_len = dst.len
+  if enc_tab.len == 0 || dist_lut.len == 0 {
+    return tstart
+  }
+  let emask = enc_tab.len - 1
+  let dlutmask = dist_lut.len - 1
+  let mut op: usize = bw.op & 0x7fffffff
+  let mut acc: u64 = bw.acc
+  let mut nb: u64 = bw.nbits
+  // Drain whole bytes so `nb <= 7` entering the hot loop!
+  while nb >= 8 && op < dst_len {
+    dst[op] = acc & 255
+    acc = acc >> 8
+    nb = nb - 8
+    op = op + 1
+  }
+
+  let mut i: usize = tstart
+  let tlim = select(tend <= toks.len, tend, toks.len)
+
+  // Invariant at loop top: `nb <= 7`.
+  // - 2 literals <= 7 + 15 + 15 = 37 <= 63 bits -> 1 unconditional `store_u64_le`!
+  // - 1 match    <= 7 + 20 + 15 + 13 = 55 <= 63 bits -> 1 unconditional `store_u64_le`!
+  while i < tlim && i < toks.len {
+    let op_m = op & 0x7fffffff
+    if op_m + 16 <= dst_len {
+      let tok: usize = toks[i]
+      if tok < 256 {
+        let le = enc_tab[tok & emask]
+        acc = acc | ((le & 0xffffffff) << nb)
+        nb = nb + (le >> 32)
+        if i + 1 < tlim && i + 1 < toks.len {
+          let tok2: usize = toks[i + 1]
+          if tok2 < 256 {
+            let le2 = enc_tab[tok2 & emask]
+            acc = acc | ((le2 & 0xffffffff) << nb)
+            nb = nb + (le2 >> 32)
+            dst.store_u64_le(op_m, acc)
+            let bytes: usize = nb >> 3
+            op = op_m + bytes
+            acc = acc >> (bytes << 3)
+            nb = nb & 7
+            i = i + 2
+            continue
+          }
+        }
+        dst.store_u64_le(op_m, acc)
+        let bytes: usize = nb >> 3
+        op = op_m + bytes
+        acc = acc >> (bytes << 3)
+        nb = nb & 7
+        i = i + 1
+        continue
+      }
+      if i + 1 < tlim && i + 1 < toks.len {
+        let dm1: usize = toks[i + 1]
+        let le = enc_tab[tok & emask]
+        acc = acc | ((le & 0xffffffff) << nb)
+        nb = nb + (le >> 32)
+        let didx: usize = select(dm1 < 256, 512 + dm1, 768 + (dm1 >> 7))
+        let dsym: usize = dist_lut[didx & dlutmask]
+        let de = enc_tab[(512 + dsym) & emask]
+        let dc = de & 65535
+        let dl = (de >> 16) & 255
+        let dex_bits = (de >> 24) & 255
+        let dex_val: u64 = dm1 - (de >> 32)
+        acc = acc | (dc << nb)
+        nb = nb + dl
+        acc = acc | (dex_val << nb)
+        nb = nb + dex_bits
+        dst.store_u64_le(op_m, acc)
+        let bytes: usize = nb >> 3
+        op = op_m + bytes
+        acc = acc >> (bytes << 3)
+        nb = nb & 7
+        i = i + 2
+        continue
+      }
+      break
+    }
+    break
+  }
+
+  bw.op = op
+  bw.acc = acc
+  bw.nbits = nb
+  i
+}
+
+@noinline
+fn emit_tokens_fast(
+  sc: CompressScratch,
+  tstart: usize,
+  tend: usize,
+  inout dst: Buf<u8>,
+  inout bw: BitWriter,
+) {
+  if sc.toks.len == 0 || sc.enc_tab.len == 0 || sc.luts.len == 0 {
+    return
+  }
+  let toks_sl = sc.toks.as_slice()
+  let mut i = emit_tokens_leaf(toks_sl, tstart, tend, sc.enc_tab.as_slice(), sc.luts.as_slice(), inout dst, inout bw)
+  let emask = sc.enc_tab.len - 1
+  let dlutmask = sc.luts.len - 1
+  let tlim = select(tend <= toks_sl.len, tend, toks_sl.len)
+  while i < tlim && i < toks_sl.len {
+    let tok: usize = toks_sl[i]
+    if tok < 256 {
+      let le = sc.enc_tab[tok & emask]
+      bw_put(inout bw, inout dst, le & 0xffffffff, le >> 32)
+      i = i + 1
+    } else if i + 1 < tlim && i + 1 < toks_sl.len {
+      let dm1: usize = toks_sl[i + 1]
+      let le = sc.enc_tab[tok & emask]
+      bw_put(inout bw, inout dst, le & 0xffffffff, le >> 32)
+      let didx: usize = select(dm1 < 256, 512 + dm1, 768 + (dm1 >> 7))
+      let dsym: usize = sc.luts[didx & dlutmask]
+      let de = sc.enc_tab[(512 + dsym) & emask]
+      let dc = de & 65535
+      let dl = (de >> 16) & 255
+      let dex_bits = (de >> 24) & 255
+      let dbase_m1: u64 = de >> 32
+      bw_put(inout bw, inout dst, dc, dl)
+      if dex_bits > 0 {
+        let dex_val: u64 = dm1 - dbase_m1
+        bw_put(inout bw, inout dst, dex_val, dex_bits)
+      }
+      i = i + 2
+    } else {
+      break
+    }
+  }
+}
+
+// Fast 64-bit L1 pair-token emitter (PURE LEAF! Emits 2 literals per 1 u32 load + 1 unconditional store!)
+@noinline
+fn emit_tokens_l1_leaf(
+  slab: Slice<u32>,
+  tstart: usize,
+  tend: usize,
+  enc_tab: Slice<u64>,
+  dist_lut: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout bw: BitWriter,
+) -> usize {
+  let dst_len = dst.len
+  if enc_tab.len == 0 || dist_lut.len == 0 {
+    return tstart
+  }
+  let emask = enc_tab.len - 1
+  let dlutmask = dist_lut.len - 1
+  let mut op: usize = bw.op & 0x7fffffff
+  let mut acc: u64 = bw.acc
+  let mut nb: u64 = bw.nbits
+  while nb >= 8 && op < dst_len {
+    dst[op] = acc & 255
+    acc = acc >> 8
+    nb = nb - 8
+    op = op + 1
+  }
+
+  let mut i: usize = tstart
+  let tlim = select(tend <= slab.len, tend, slab.len)
+  while i < tlim && i < slab.len {
+    let op_m = op & 0x7fffffff
+    if op_m + 16 <= dst_len {
+      let tok = slab[i]
+      if tok < 256 {
+        let s: usize = tok & 255
+        let le = enc_tab[s & emask]
+        acc = acc | ((le & 0xffffffff) << nb)
+        nb = nb + (le >> 32)
+      } else if tok < 0x80000000 {
+        let s0: usize = tok & 255
+        let s1: usize = (tok >> 16) & 255
+        let le0 = enc_tab[s0 & emask]
+        acc = acc | ((le0 & 0xffffffff) << nb)
+        nb = nb + (le0 >> 32)
+        let le1 = enc_tab[s1 & emask]
+        acc = acc | ((le1 & 0xffffffff) << nb)
+        nb = nb + (le1 >> 32)
+      } else {
+        let lm3: usize = (tok >> 16) & 255
+        let dm1: usize = tok & 32767
+        let le = enc_tab[(256 + lm3) & emask]
+        acc = acc | ((le & 0xffffffff) << nb)
+        nb = nb + (le >> 32)
+        let didx: usize = select(dm1 < 256, 512 + dm1, 768 + (dm1 >> 7))
+        let dsym: usize = dist_lut[didx & dlutmask]
+        let de = enc_tab[(512 + dsym) & emask]
+        let dc = de & 65535
+        let dl = (de >> 16) & 255
+        let dex_bits = (de >> 24) & 255
+        let dex_val: u64 = dm1 - (de >> 32)
+        acc = acc | (dc << nb)
+        nb = nb + dl
+        acc = acc | (dex_val << nb)
+        nb = nb + dex_bits
+      }
+      dst.store_u64_le(op_m, acc)
+      let bytes: usize = nb >> 3
+      op = op_m + bytes
+      acc = acc >> (bytes << 3)
+      nb = nb & 7
+      i = i + 1
+      continue
+    }
+    break
+  }
+
+  bw.op = op
+  bw.acc = acc
+  bw.nbits = nb
+  i
+}
+
+@noinline
+fn emit_tokens_l1_fast(
+  sc: CompressScratch,
+  tstart: usize,
+  tend: usize,
+  inout dst: Buf<u8>,
+  inout bw: BitWriter,
+) {
+  if sc.l1_slab.len == 0 || sc.enc_tab.len == 0 || sc.luts.len == 0 {
+    return
+  }
+  let sl = sc.l1_slab.as_slice()
+  let mut i = emit_tokens_l1_leaf(sl, tstart, tend, sc.enc_tab.as_slice(), sc.luts.as_slice(), inout dst, inout bw)
+  let emask = sc.enc_tab.len - 1
+  let dlutmask = sc.luts.len - 1
+  let tlim = select(tend <= sl.len, tend, sl.len)
+  while i < tlim && i < sl.len {
+    let tok = sl[i]
+    if tok < 256 {
+      let s: usize = tok & 255
+      let le = sc.enc_tab[s & emask]
+      bw_put(inout bw, inout dst, le & 0xffffffff, le >> 32)
+    } else if tok < 0x80000000 {
+      let s0: usize = tok & 255
+      let s1: usize = (tok >> 16) & 255
+      let le0 = sc.enc_tab[s0 & emask]
+      bw_put(inout bw, inout dst, le0 & 0xffffffff, le0 >> 32)
+      let le1 = sc.enc_tab[s1 & emask]
+      bw_put(inout bw, inout dst, le1 & 0xffffffff, le1 >> 32)
+    } else {
+      let lm3: usize = (tok >> 16) & 255
+      let dm1: usize = tok & 32767
+      let le = sc.enc_tab[(256 + lm3) & emask]
+      bw_put(inout bw, inout dst, le & 0xffffffff, le >> 32)
+      let didx: usize = select(dm1 < 256, 512 + dm1, 768 + (dm1 >> 7))
+      let dsym: usize = sc.luts[didx & dlutmask]
+      let de = sc.enc_tab[(512 + dsym) & emask]
+      let dc = de & 65535
+      let dl = (de >> 16) & 255
+      let dex_bits = (de >> 24) & 255
+      let dbase_m1: u64 = de >> 32
+      bw_put(inout bw, inout dst, dc, dl)
+      if dex_bits > 0 {
+        let dex_val: u64 = dm1 - dbase_m1
+        bw_put(inout bw, inout dst, dex_val, dex_bits)
+      }
+    }
+    i = i + 1
+  }
+}
+
+@noinline
+fn emit_stored_blocks(
+  src: Slice<u8>,
+  raw_start: usize,
+  raw_end: usize,
+  is_final: bool,
+  inout dst: Buf<u8>,
+  inout bw: BitWriter,
+) with { Alloc } {
+  let raw_len = raw_end - raw_start
+  if raw_len == 0 {
+    ensure_dst_room(inout dst, bw.op, 16)
+    let bfin: u64 = select(is_final, 1, 0)
+    bw_put(inout bw, inout dst, bfin, 3)
+    bw_align(inout bw, inout dst)
+    let op = bw.op
+    if op <= dst.len && op + 4 <= dst.len {
+      dst.store_u32_le(op, 0xffff0000)
+      bw.op = op + 4
+    }
+    return
+  }
+  let mut p = raw_start
+  while p < raw_end {
+    let mut chunk = raw_end - p
+    if chunk > 65535 {
+      chunk = 65535
+    }
+    let last_chunk = is_final && (p + chunk == raw_end)
+    ensure_dst_room(inout dst, bw.op, chunk + 16)
+    let bfin: u64 = select(last_chunk, 1, 0)
+    bw_put(inout bw, inout dst, bfin, 3)
+    bw_align(inout bw, inout dst)
+    let op = bw.op
+    if op <= dst.len && op + 4 <= dst.len && op + 4 + chunk <= dst.len {
+      let nlen: u32 = (chunk ^ 65535) & 65535
+      let hdr4: u32 = (chunk & 65535) | (nlen << 16)
+      dst.store_u32_le(op, hdr4)
+      let mut dp = op + 4
+      let mut sp = p
+      let mut r = chunk
+      while r >= 16 {
+        let sm = sp & 0x7fffffff
+        let dm = dp & 0x7fffffff
+        if sm + 16 <= src.len && dm + 16 <= dst.len {
+          u8x16::load(src, sm).store(dst, dm)
+          sp = sm + 16
+          dp = dm + 16
+          r = r - 16
+          continue
+        }
+        break
+      }
+      while r > 0 && sp < src.len && dp < dst.len {
+        dst[dp] = src[sp]
+        sp = sp + 1
+        dp = dp + 1
+        r = r - 1
+      }
+      bw.op = op + 4 + chunk
+    }
+    p = p + chunk
+  }
+}
+
+// Emits one DEFLATE block choosing the strictly smallest of Dynamic / Fixed / Stored
+@noinline
+fn emit_block(
+  src: Slice<u8>,
+  raw_start: usize,
+  raw_end: usize,
+  tstart: usize,
+  tend: usize,
+  is_l1: bool,
+  is_final: bool,
+  inout sc: CompressScratch,
+  inout dst: Buf<u8>,
+  inout bw: BitWriter,
+) with { Alloc } {
+  if sc.freqs.len == 0 || sc.lit_lens.len == 0 || sc.dist_lens.len == 0 || sc.cl_lens.len == 0 || sc.lit_codes.len == 0 || sc.rev8.len == 0 {
+    return
+  }
+  let fmask = sc.freqs.len - 1
+  let llmask = sc.lit_lens.len - 1
+  let dlmask = sc.dist_lens.len - 1
+  let clmask = sc.cl_lens.len - 1
+  let lcmask = sc.lit_codes.len - 1
+  let rmask = sc.rev8.len - 1
+
+  let raw_len = raw_end - raw_start
+  if tend <= tstart {
+    ensure_dst_room(inout dst, bw.op, 16)
+    let hdr: u64 = select(is_final, 3, 2)
+    bw_put(inout bw, inout dst, hdr, 3)
+    bw_put(inout bw, inout dst, 0, 7)
+    return
+  }
+
+  sc.freqs[256 & fmask] = 1
+
+  let mut extra_bits: u64 = 0
+  for lc in 0..29 {
+    let f: u64 = sc.freqs[(257 + lc) & fmask]
+    if f > 0 {
+      extra_bits = extra_bits + f * len_extra(lc)
+    }
+  }
+  for dc in 0..30 {
+    let f: u64 = sc.freqs[(288 + dc) & fmask]
+    if f > 0 {
+      extra_bits = extra_bits + f * dist_extra(dc)
+    }
+  }
+
+  // 1. Fixed Huffman bit cost
+  let mut fix_bits: u64 = 3 + extra_bits
+  for s in 0..144 {
+    let f: u64 = sc.freqs[s & fmask]
+    fix_bits = fix_bits + f * 8
+  }
+  for s in 144..256 {
+    let f: u64 = sc.freqs[s & fmask]
+    fix_bits = fix_bits + f * 9
+  }
+  for s in 256..280 {
+    let f: u64 = sc.freqs[s & fmask]
+    fix_bits = fix_bits + f * 7
+  }
+  for s in 280..286 {
+    let f: u64 = sc.freqs[s & fmask]
+    fix_bits = fix_bits + f * 8
+  }
+  for ds in 0..30 {
+    let f: u64 = sc.freqs[(288 + ds) & fmask]
+    fix_bits = fix_bits + f * 5
+  }
+
+  // 2. Stored block bit cost
+  let num_chunks: u64 = select(raw_len == 0, 1, (raw_len + 65534) / 65535)
+  let pad_bits: u64 = (8 - ((bw.nbits + 3) & 7)) & 7
+  let stored_bits: u64 = pad_bits + num_chunks * 40 + (raw_len << 3)
+
+  // 3. Dynamic Huffman trees
+  huffman_build_sc(inout sc, false, 286, 15)
+  huffman_build_sc(inout sc, true, 30, 15)
+
+  let mut hlit: usize = 286
+  while hlit > 257 && sc.lit_lens[(hlit - 1) & llmask] == 0 {
+    hlit = hlit - 1
+  }
+  let mut hdist: usize = 30
+  while hdist > 1 && sc.dist_lens[(hdist - 1) & dlmask] == 0 {
+    hdist = hdist - 1
+  }
+
+  let total_cl = hlit + hdist
+  let mut all_lens: [512]u8 = [0; 512]
+  for i in 0..hlit {
+    all_lens[i & 511] = sc.lit_lens[i & llmask]
+  }
+  for i in 0..hdist {
+    all_lens[(hlit + i) & 511] = sc.dist_lens[i & dlmask]
+  }
+
+  let mut rle_sym: [512]u8 = [0; 512]
+  let mut rle_ext: [512]u8 = [0; 512]
+  let mut rle_n: usize = 0
+  let mut cl_freq: [32]u32 = [0; 32]
+
+  let mut k: usize = 0
+  while k < total_cl {
+    let v = all_lens[k & 511]
+    let mut run: usize = 1
+    while k + run < total_cl && all_lens[(k + run) & 511] == v {
+      run = run + 1
+    }
+    k = k + run
+    if v == 0 {
+      while run >= 11 {
+        let m: usize = select(run > 138, 138, run)
+        rle_sym[rle_n & 511] = 18
+        rle_ext[rle_n & 511] = m - 11
+        rle_n = rle_n + 1
+        cl_freq[18] = cl_freq[18] + 1
+        run = run - m
+      }
+      if run >= 3 {
+        rle_sym[rle_n & 511] = 17
+        rle_ext[rle_n & 511] = run - 3
+        rle_n = rle_n + 1
+        cl_freq[17] = cl_freq[17] + 1
+        run = 0
+      }
+      while run > 0 {
+        rle_sym[rle_n & 511] = 0
+        rle_ext[rle_n & 511] = 0
+        rle_n = rle_n + 1
+        cl_freq[0] = cl_freq[0] + 1
+        run = run - 1
+      }
+    } else {
+      let vi: usize = v & 31
+      rle_sym[rle_n & 511] = v
+      rle_ext[rle_n & 511] = 0
+      rle_n = rle_n + 1
+      cl_freq[vi & 31] = cl_freq[vi & 31] + 1
+      run = run - 1
+      while run >= 3 {
+        let m: usize = select(run > 6, 6, run)
+        rle_sym[rle_n & 511] = 16
+        rle_ext[rle_n & 511] = m - 3
+        rle_n = rle_n + 1
+        cl_freq[16] = cl_freq[16] + 1
+        run = run - m
+      }
+      while run > 0 {
+        rle_sym[rle_n & 511] = v
+        rle_ext[rle_n & 511] = 0
+        rle_n = rle_n + 1
+        cl_freq[vi & 31] = cl_freq[vi & 31] + 1
+        run = run - 1
+      }
+    }
+  }
+
+  let mut dyn_payload_bits: u64 = extra_bits
+  for s in 0..hlit {
+    let f: u64 = sc.freqs[s & fmask]
+    let l: u64 = sc.lit_lens[s & llmask]
+    dyn_payload_bits = dyn_payload_bits + f * l
+  }
+  for ds in 0..hdist {
+    let f: u64 = sc.freqs[(288 + ds) & fmask]
+    let l: u64 = sc.dist_lens[ds & dlmask]
+    dyn_payload_bits = dyn_payload_bits + f * l
+  }
+
+  for i in 0..19 {
+    sc.freqs[(288 + i) & fmask] = cl_freq[i]
+  }
+  build_cl_lens_19_sc(inout sc)
+
+  let mut order: [19]usize = [0; 19]
+  order[0] = 16
+  order[1] = 17
+  order[2] = 18
+  order[3] = 0
+  order[4] = 8
+  order[5] = 7
+  order[6] = 9
+  order[7] = 6
+  order[8] = 10
+  order[9] = 5
+  order[10] = 11
+  order[11] = 4
+  order[12] = 12
+  order[13] = 3
+  order[14] = 13
+  order[15] = 2
+  order[16] = 14
+  order[17] = 1
+  order[18] = 15
+
+  let mut hclen: usize = 19
+  while hclen > 4 {
+    let oi: usize = order[hclen - 1] & 31
+    if sc.cl_lens[oi & clmask] != 0 {
+      break
+    }
+    hclen = hclen - 1
+  }
+
+  let mut dyn_hdr_bits: u64 = 3 + 14 + hclen * 3
+  for r in 0..rle_n {
+    let cs: usize = rle_sym[r & 511]
+    let cl: u64 = sc.cl_lens[cs & clmask]
+    dyn_hdr_bits = dyn_hdr_bits + cl
+    if cs == 16 {
+      dyn_hdr_bits = dyn_hdr_bits + 2
+    } else if cs == 17 {
+      dyn_hdr_bits = dyn_hdr_bits + 3
+    } else if cs == 18 {
+      dyn_hdr_bits = dyn_hdr_bits + 7
+    }
+  }
+  let dyn_bits = dyn_hdr_bits + dyn_payload_bits
+
+  if stored_bits < dyn_bits && stored_bits < fix_bits {
+    emit_stored_blocks(src, raw_start, raw_end, is_final, inout dst, inout bw)
+    return
+  }
+
+  if fix_bits <= dyn_bits {
+    ensure_dst_room(inout dst, bw.op, (fix_bits >> 3) + 64)
+    let hdr: u64 = select(is_final, 3, 2)
+    bw_put(inout bw, inout dst, hdr, 3)
+    for i in 0..144 { sc.lit_lens[i & llmask] = 8 }
+    for i in 144..256 { sc.lit_lens[i & llmask] = 9 }
+    for i in 256..280 { sc.lit_lens[i & llmask] = 7 }
+    for i in 280..288 { sc.lit_lens[i & llmask] = 8 }
+    for i in 0..30 { sc.dist_lens[i & dlmask] = 5 }
+    build_lsb_codes_sc(inout sc, false, 288)
+    build_lsb_codes_sc(inout sc, true, 30)
+    prepare_enc_tables_sc(inout sc)
+    if is_l1 {
+      emit_tokens_l1_fast(sc, tstart, tend, inout dst, inout bw)
+    } else {
+      emit_tokens_fast(sc, tstart, tend, inout dst, inout bw)
+    }
+    bw_put(inout bw, inout dst, sc.lit_codes[256 & lcmask], sc.lit_lens[256 & llmask])
+    return
+  }
+
+  // Emit Dynamic Huffman block
+  ensure_dst_room(inout dst, bw.op, (dyn_bits >> 3) + 64)
+  let hdr: u64 = select(is_final, 5, 4)
+  bw_put(inout bw, inout dst, hdr, 3)
+  bw_put(inout bw, inout dst, hlit - 257, 5)
+  bw_put(inout bw, inout dst, hdist - 1, 5)
+  bw_put(inout bw, inout dst, hclen - 4, 4)
+  for j in 0..hclen {
+    let oi: usize = order[j] & 31
+    bw_put(inout bw, inout dst, sc.cl_lens[oi & clmask], 3)
+  }
+
+  let mut cl_bl: [16]u32 = [0; 16]
+  for s in 0..19 {
+    let l: usize = sc.cl_lens[s & clmask]
+    if l > 0 && l <= 7 {
+      cl_bl[l & 15] = cl_bl[l & 15] + 1
+    }
+  }
+  let mut cl_next: [16]u32 = [0; 16]
+  let mut cc: u32 = 0
+  for bits in 1..8 {
+    cc = (cc + cl_bl[bits - 1]) << 1
+    cl_next[bits] = cc
+  }
+  let mut cl_codes: [32]u32 = [0; 32]
+  for s in 0..19 {
+    let l: usize = sc.cl_lens[s & clmask]
+    if l > 0 && l <= 7 {
+      let fwd = cl_next[l & 15]
+      cl_next[l & 15] = fwd + 1
+      let fi: usize = fwd & 255
+      cl_codes[s] = sc.rev8[fi & rmask] >> (8 - l)
+    }
+  }
+
+  for r in 0..rle_n {
+    let cs: usize = rle_sym[r & 511]
+    let ex: u64 = rle_ext[r & 511]
+    bw_put(inout bw, inout dst, cl_codes[cs & 31], sc.cl_lens[cs & clmask])
+    if cs == 16 {
+      bw_put(inout bw, inout dst, ex, 2)
+    } else if cs == 17 {
+      bw_put(inout bw, inout dst, ex, 3)
+    } else if cs == 18 {
+      bw_put(inout bw, inout dst, ex, 7)
+    }
+  }
+
+  build_lsb_codes_sc(inout sc, false, hlit)
+  build_lsb_codes_sc(inout sc, true, hdist)
+  prepare_enc_tables_sc(inout sc)
+  if is_l1 {
+    emit_tokens_l1_fast(sc, tstart, tend, inout dst, inout bw)
+  } else {
+    emit_tokens_fast(sc, tstart, tend, inout dst, inout bw)
+  }
+  bw_put(inout bw, inout dst, sc.lit_codes[256 & lcmask], sc.lit_lens[256 & llmask])
+}
+
+// Pure-leaf 0-spill frequency tally over `u16` tokens `toks[tstart..tend]` into unified `freqs[0..320]`
+@noinline
+fn tally_block_freqs_leaf(
+  toks: Slice<u16>,
+  tstart: usize,
+  tend: usize,
+  luts: Slice<u8>,
+  inout freqs: Buf<u32>,
+) -> usize {
+  if freqs.len == 0 || luts.len == 0 {
+    return 0
+  }
+  let fmask = freqs.len - 1
+  let lutmask = luts.len - 1
+  for i in 0..320 {
+    freqs[i & fmask] = 0
+  }
+  let tlim = select(tend <= toks.len, tend, toks.len)
+  let mut i: usize = tstart
+  let mut raw_bytes: usize = 0
+  while i < tlim && i < toks.len {
+    let tok: usize = toks[i]
+    if tok < 256 {
+      freqs[tok & fmask] = freqs[tok & fmask] + 1
+      raw_bytes = raw_bytes + 1
+      i = i + 1
+    } else if i + 1 < tlim && i + 1 < toks.len {
+      let mlen: usize = tok - 253
+      let dm1: usize = toks[i + 1]
+      let lc: usize = luts[mlen & lutmask]
+      let didx: usize = select(dm1 < 256, 512 + dm1, 768 + (dm1 >> 7))
+      let dc: usize = luts[didx & lutmask]
+      freqs[(257 + lc) & fmask] = freqs[(257 + lc) & fmask] + 1
+      freqs[(288 + dc) & fmask] = freqs[(288 + dc) & fmask] + 1
+      raw_bytes = raw_bytes + mlen
+      i = i + 2
+    } else {
+      break
+    }
+  }
+  raw_bytes
+}
+
+// Fast division-free block-split detector over `u16` tokens `toks[tstart..tend]`.
+// Counts fixed 4,096-token sub-chunks into 8 bins (no integer division!) and returns
+// the first sharp distribution boundary (or `tend` if homogeneous).
+@noinline
+fn find_block_split_u16(toks: Slice<u16>, tstart: usize, tend: usize) -> usize {
+  let nwords = tend - tstart
+  if nwords < 16384 || tend > toks.len {
+    return tend
+  }
+  let mut prev_h: [8]u32 = [0; 8]
+  let mut pos: usize = tstart
+  let mut chunk_idx: usize = 0
+  while pos + 8192 <= tend {
+    let mut cur_h: [8]u32 = [0; 8]
+    let mut cnt: u32 = 0
+    let mut i = pos
+    while cnt < 4096 && i < tend && i < toks.len {
+      let tok: usize = toks[i]
+      if tok < 256 {
+        let bin: usize = if tok == 0 {
+          0
+        } else if tok < 32 {
+          1
+        } else if tok == 32 {
+          2
+        } else if tok < 65 {
+          3
+        } else if tok < 123 {
+          4
+        } else {
+          5
+        }
+        cur_h[bin & 7] = cur_h[bin & 7] + 1
+        cnt = cnt + 1
+        i = i + 1
+      } else if i + 1 < tend && i + 1 < toks.len {
+        let bin: usize = select(tok < 259, 6, 7)
+        cur_h[bin & 7] = cur_h[bin & 7] + 1
+        cnt = cnt + 1
+        i = i + 2
+      } else {
+        break
+      }
+    }
+    if cnt < 4096 {
+      break
+    }
+    if chunk_idx >= 1 {
+      let mut l1: u32 = 0
+      for b in 0..8 {
+        let p_v = prev_h[b]
+        let c_v = cur_h[b]
+        l1 = l1 + select(p_v >= c_v, p_v - c_v, c_v - p_v)
+      }
+      if l1 >= 1150 {
+        return pos
+      }
+    }
+    for b in 0..8 {
+      prev_h[b] = cur_h[b]
+    }
+    pos = i
+    chunk_idx = chunk_idx + 1
+  }
+  tend
+}
+
+// ---- FAST LEVEL 1-3 SPECULATIVE PAIR MATCHER WITH FUSED FREQS (PURE LEAF! 0 SPILLS!) ----
+// `l1_slab[0..32768]`     = 15-bit tag-filtered hash table (`(hash_lo32 + pos)`)
+// `l1_slab[32768..33088]` = fused symbol frequency counters (`0..288` lit/len, `288..320` dist)
+// `l1_slab[33280..65536]` = packed u32 tokens (1 lit `<256`, 2 lits `b0|((b1+256)<<16)`, match `>=0x80000000`)
+@noinline
+fn lz77_pairs_l1(
+  src: Slice<u8>,
+  start_pos: usize,
+  luts: Slice<u8>,
+  inout slab: Buf<u32>,
+) -> u64 {
+  let src_len = src.len
+  if slab.len == 0 || luts.len == 0 {
+    return src_len
+  }
+  let smask = slab.len - 1
+  let lutmask = luts.len - 1
+  let key: u64 = 0x5851f42d4c957f2d
+
+  for fi in 0..320 {
+    slab[(32768 + fi) & smask] = 0
+  }
+
+  let mut at: usize = start_pos
+  let mut off: usize = 33280
+
+  if src_len >= 16 && at + 16 <= src_len {
+    let a0 = at & 0x7fffffff
+    let a1 = (at + 1) & 0x7fffffff
+    if a0 + 4 <= src_len && a1 + 4 <= src_len {
+      let h0 = (src.load_u32_le(a0) as u64) * key
+      let s0: usize = (h0 >> 49) & 32767
+      let v0: u32 = (h0 + a0) & 0xffffffff
+      let mut one: u32 = (v0 - slab[s0 & smask]) & 0xffffffff
+      slab[s0 & smask] = v0
+
+      let h1 = (src.load_u32_le(a1) as u64) * key
+      let s1: usize = (h1 >> 49) & 32767
+      let v1: u32 = (h1 + a1) & 0xffffffff
+      let mut two: u32 = (v1 - slab[s1 & smask]) & 0xffffffff
+      slab[s1 & smask] = v1
+
+      while at + 16 <= src_len && off < 50000 {
+        let at2 = (at + 2) & 0x7fffffff
+        let at3 = (at + 3) & 0x7fffffff
+        if at2 + 4 <= src_len && at3 + 4 <= src_len {
+          let one_ok = one > 0 && one <= 32768
+          let dist32 = select(one_ok, one, two)
+
+          let hn0 = (src.load_u32_le(at2) as u64) * key
+          let sn0: usize = (hn0 >> 49) & 32767
+          let vn0: u32 = (hn0 + at2) & 0xffffffff
+          let next_one: u32 = (vn0 - slab[sn0 & smask]) & 0xffffffff
+          slab[sn0 & smask] = vn0
+
+          let hn1 = (src.load_u32_le(at3) as u64) * key
+          let sn1: usize = (hn1 >> 49) & 32767
+          let vn1: u32 = (hn1 + at3) & 0xffffffff
+          let next_two: u32 = (vn1 - slab[sn1 & smask]) & 0xffffffff
+          slab[sn1 & smask] = vn1
+
+          if dist32 > 0 && dist32 <= 32768 {
+            let dist: usize = dist32
+            let more: usize = select(one_ok, 0, 1)
+            let place = (at + more) & 0x7fffffff
+            if dist <= place {
+              let from = (place - dist) & 0x7fffffff
+              if place + 4 <= src_len && from + 4 <= src_len && src.load_u32_le(place) == src.load_u32_le(from) {
+                let mut max_m: usize = src_len - place
+                if max_m > 258 { max_m = 258 }
+                let mut mlen: usize = 4
+                while mlen + 8 <= max_m {
+                  let a = (place + mlen) & 0x7fffffff
+                  let b = (from + mlen) & 0x7fffffff
+                  if a + 8 <= src_len && b + 8 <= src_len {
+                    let mut diff = src.load_u64_le(a) ^ src.load_u64_le(b)
+                    if diff != 0 {
+                      while (diff & 255) == 0 {
+                        mlen = mlen + 1
+                        diff = diff >> 8
+                      }
+                      break
+                    }
+                    mlen = mlen + 8
+                    continue
+                  }
+                  break
+                }
+                if mlen + 8 > max_m {
+                  while mlen < max_m {
+                    let a = place + mlen
+                    let b = from + mlen
+                    if a < src_len && b < src_len && src[a] == src[b] {
+                      mlen = mlen + 1
+                    } else {
+                      break
+                    }
+                  }
+                }
+                if mlen > max_m { mlen = max_m }
+
+                if more == 1 && at < src_len {
+                  let lb: usize = src[at]
+                  slab[off & smask] = lb
+                  slab[(32768 + lb) & smask] = slab[(32768 + lb) & smask] + 1
+                  off = off + 1
+                }
+                let dm1: usize = dist - 1
+                let lm3: usize = mlen - 3
+                slab[off & smask] = (1 << 31) | (lm3 << 16) | dm1
+                off = off + 1
+                let lc: usize = luts[mlen & lutmask]
+                let didx: usize = select(dm1 < 256, 512 + dm1, 768 + (dm1 >> 7))
+                let dc: usize = luts[didx & lutmask]
+                slab[(32768 + 257 + lc) & smask] = slab[(32768 + 257 + lc) & smask] + 1
+                slab[(32768 + 288 + dc) & smask] = slab[(32768 + 288 + dc) & smask] + 1
+
+                at = place + mlen
+                if at + 16 > src_len || off >= 50000 {
+                  break
+                }
+                if at >= 1 {
+                  let ap = (at - 1) & 0x7fffffff
+                  if ap + 4 <= src_len {
+                    let hp = (src.load_u32_le(ap) as u64) * key
+                    slab[((hp >> 49) & 32767) & smask] = (hp + ap) & 0xffffffff
+                  }
+                }
+                let ab = at & 0x7fffffff
+                let ac = (at + 1) & 0x7fffffff
+                if ab + 4 <= src_len && ac + 4 <= src_len {
+                  let hb = (src.load_u32_le(ab) as u64) * key
+                  let sb: usize = (hb >> 49) & 32767
+                  let vb: u32 = (hb + ab) & 0xffffffff
+                  one = (vb - slab[sb & smask]) & 0xffffffff
+                  slab[sb & smask] = vb
+
+                  let hc = (src.load_u32_le(ac) as u64) * key
+                  let sc_idx: usize = (hc >> 49) & 32767
+                  let vc: u32 = (hc + ac) & 0xffffffff
+                  two = (vc - slab[sc_idx & smask]) & 0xffffffff
+                  slab[sc_idx & smask] = vc
+                  if mlen == 258 {
+                    one = dist32
+                  }
+                  continue
+                }
+                break
+              }
+            }
+          }
+
+          if at < src_len && at + 1 < src_len {
+            let b0: usize = src[at]
+            let b1: usize = src[at + 1]
+            slab[off & smask] = b0 | ((b1 + 256) << 16)
+            off = off + 1
+            slab[(32768 + b0) & smask] = slab[(32768 + b0) & smask] + 1
+            slab[(32768 + b1) & smask] = slab[(32768 + b1) & smask] + 1
+          }
+          one = next_one
+          two = next_two
+          at = at + 2
+          continue
+        }
+        break
+      }
+    }
+  }
+
+  if at < src_len && (src_len - at) <= 20 && off + (src_len - at) <= 65500 {
+    while at < src_len {
+      let b: usize = src[at]
+      slab[off & smask] = b
+      slab[(32768 + b) & smask] = slab[(32768 + b) & smask] + 1
+      off = off + 1
+      at = at + 1
+    }
+  }
+  let pos64: u64 = at
+  let end64: u64 = off
+  pos64 | (end64 << 32)
+}
+
+// ---- PRE-LINKED BATCH HASHERS FOR L4-L9 (PURE LEAF! 0 branches, 0 spills!) ----
+// `uslab[0..65536]`      = 16-bit 5-byte `lhead`, `uslab[65536..131072]` = `learly`
+// `uslab[131072..196608]`= 16-bit 3-byte `shead`, `uslab[196608..262144]`= `searly`
+@noinline
+fn links_add_k5(
+  src: Slice<u8>,
+  from_in: usize,
+  to_in: usize,
+  inout uslab: Buf<u16>,
+) {
+  let src_len = src.len
+  if uslab.len == 0 || src_len < 8 {
+    return
+  }
+  let umask = uslab.len - 1
+  let lim = select(to_in <= src_len - 8, to_in, src_len - 8)
+  let mult: u64 = 0x9e3779b97f4a7c15
+  let mut p: usize = from_in
+  while p < lim {
+    let pm = p & 0x7fffffff
+    if pm + 8 <= src_len {
+      let w = src.load_u64_le(pm)
+      let slot: usize = (((w << 24) * mult) >> 48) & 65535
+      let old = uslab[slot & umask]
+      uslab[(65536 + (pm & 65535)) & umask] = old
+      uslab[slot & umask] = pm & 65535
+      p = p + 1
+      continue
+    }
+    break
+  }
+}
+
+@noinline
+fn links_add_k3(
+  src: Slice<u8>,
+  from_in: usize,
+  to_in: usize,
+  inout uslab: Buf<u16>,
+) {
+  let src_len = src.len
+  if uslab.len == 0 || src_len < 8 {
+    return
+  }
+  let umask = uslab.len - 1
+  let lim = select(to_in <= src_len - 8, to_in, src_len - 8)
+  let mult: u64 = 0x9e3779b97f4a7c15
+  let mut p: usize = from_in
+  while p < lim {
+    let pm = p & 0x7fffffff
+    if pm + 8 <= src_len {
+      let w = src.load_u64_le(pm)
+      let slot: usize = 131072 + ((((w << 40) * mult) >> 48) & 65535)
+      let old = uslab[slot & umask]
+      uslab[(196608 + (pm & 65535)) & umask] = old
+      uslab[slot & umask] = pm & 65535
+      p = p + 1
+      continue
+    }
+    break
+  }
+}
+
+@inline
+fn match8_len(src: Slice<u8>, from: usize, wa: u64) -> usize {
+  let fm = from & 0x7fffffff
+  if fm + 8 <= src.len {
+    let mut df = src.load_u64_le(fm) ^ wa
+    if df == 0 {
+      return 8
+    }
+    if (df & 0xffffff) != 0 {
+      return 0
+    }
+    let mut m: usize = 3
+    df = df >> 24
+    while (df & 255) == 0 {
+      m = m + 1
+      df = df >> 8
+    }
+    return m
+  }
+  0
+}
+
+@inline
+fn lazy_probe_u16(
+  src: Slice<u8>,
+  at: usize,
+  uslab: Slice<u16>,
+) -> u64 {
+  let am = at & 0x7fffffff
+  if uslab.len == 0 {
+    return 0
+  }
+  let um = uslab.len - 1
+  if am + 8 <= src.len {
+    let wa = src.load_u64_le(am)
+    let lp: usize = uslab[(65536 + (am & 65535)) & um]
+    let far: usize = (am - lp) & 65535
+    let mut fl: usize = 0
+    if far > 0 && far <= 32768 && far <= am {
+      fl = match8_len(src, am - far, wa)
+      if fl == 3 && far > 4096 { fl = 0 }
+    }
+
+    let sp: usize = uslab[(196608 + (am & 65535)) & um]
+    let near: usize = (am - sp) & 65535
+    let mut nl: usize = 0
+    if near > 0 && near <= 32768 && near <= am {
+      nl = match8_len(src, am - near, wa)
+      if nl == 3 && near > 4096 { nl = 0 }
+    }
+
+    if fl > nl || (fl == nl && fl >= 3 && far < near) {
+      let fl64: u64 = fl
+      let f64: u64 = far
+      return fl64 | (f64 << 16)
+    }
+    let nl64: u64 = nl
+    let n64: u64 = near
+    return nl64 | (n64 << 16)
+  }
+  0
+}
+
+// ---- PRE-LINKED LAZY STRETCH MATCHER FOR L4-L9 (PURE LEAF! 21 GPRs!) ----
+@noinline
+fn lazy_stretch_u16(
+  src: Slice<u8>,
+  at_in: usize,
+  stop: usize,
+  depth: usize,
+  uslab: Slice<u16>,
+  inout toks: Buf<u16>,
+  tw_in: usize,
+) -> u64 {
+  let src_len = src.len
+  if toks.len == 0 || uslab.len == 0 || src_len < 16 {
+    let p64: u64 = at_in
+    let t64: u64 = tw_in
+    return p64 | (t64 << 32)
+  }
+  let tmask = toks.len - 1
+  let umask = uslab.len - 1
+  let mut at: usize = at_in
+  let mut tw: usize = tw_in
+
+  while at < stop && at + 16 <= src_len && tw + 8 <= toks.len {
+    let p0 = lazy_probe_u16(src, at, uslab)
+    let mut mlen: usize = p0 & 65535
+    let mut back: usize = p0 >> 16
+    if mlen < 3 {
+      if at < src_len {
+        toks[tw & tmask] = src[at]
+        tw = tw + 1
+      }
+      at = at + 1
+      continue
+    }
+
+    while mlen < 8 && at + 1 < stop && tw + 8 <= toks.len {
+      let p1 = lazy_probe_u16(src, at + 1, uslab)
+      let nlen: usize = p1 & 65535
+      let nback: usize = p1 >> 16
+      let better = nlen > mlen + 1 || (nlen == mlen + 1 && (nback <= 4096 || nback < (back << 2))) || (nlen == mlen && (nback << 4) < back)
+      if !better {
+        break
+      }
+      if at < src_len {
+        toks[tw & tmask] = src[at]
+        tw = tw + 1
+      }
+      at = at + 1
+      mlen = nlen
+      back = nback
+    }
+
+    if mlen == 8 {
+      let mut cap: usize = src_len - at
+      if cap > 258 { cap = 258 }
+      let mut e_len: usize = 8
+      let e_from = at - back
+      while e_len + 8 <= cap {
+        let a = (at + e_len) & 0x7fffffff
+        let b = (e_from + e_len) & 0x7fffffff
+        if a + 8 <= src_len && b + 8 <= src_len {
+          let mut df = src.load_u64_le(a) ^ src.load_u64_le(b)
+          if df != 0 {
+            while (df & 255) == 0 {
+              e_len = e_len + 1
+              df = df >> 8
+            }
+            break
+          }
+          e_len = e_len + 8
+          continue
+        }
+        break
+      }
+      if e_len + 8 > cap {
+        while e_len < cap {
+          let a = at + e_len
+          let b = e_from + e_len
+          if a < src_len && b < src_len && src[a] == src[b] {
+            e_len = e_len + 1
+          } else {
+            break
+          }
+        }
+      }
+      mlen = select(e_len <= cap, e_len, cap)
+
+      let mut from_pos: usize = at + mlen - 3
+      let mut place: usize = from_pos
+      let mut nearest: usize = 0
+      let mut left: usize = depth
+      while left > 0 && mlen < 258 && at + 2 < stop && from_pos + 8 <= src_len && tw + 8 <= toks.len {
+        place = uslab[(65536 + (place & 65535)) & umask]
+        let nback: usize = (from_pos - place) & 65535
+        if nback <= nearest || nback > 32768 || nback > at {
+          break
+        }
+        nearest = nback
+        left = left - 1
+        let am = at & 0x7fffffff
+        let bm = (at - nback) & 0x7fffffff
+        if am + 8 <= src_len && bm + 8 <= src_len {
+          let diff = src.load_u64_le(bm) ^ src.load_u64_le(am)
+          if diff < 65536 {
+            let skip: usize = select(diff == 0, 0, select(diff < 256, 1, 2))
+            let start = at + skip
+            let mut scap: usize = src_len - start
+            if scap > 258 { scap = 258 }
+            let mut nlen: usize = 8 - skip
+            let nfrom = start - nback
+            while nlen + 8 <= scap {
+              let a = (start + nlen) & 0x7fffffff
+              let b = (nfrom + nlen) & 0x7fffffff
+              if a + 8 <= src_len && b + 8 <= src_len {
+                let mut df2 = src.load_u64_le(a) ^ src.load_u64_le(b)
+                if df2 != 0 {
+                  while (df2 & 255) == 0 {
+                    nlen = nlen + 1
+                    df2 = df2 >> 8
+                  }
+                  break
+                }
+                nlen = nlen + 8
+                continue
+              }
+              break
+            }
+            if nlen + 8 > scap {
+              while nlen < scap {
+                let a = start + nlen
+                let b = nfrom + nlen
+                if a < src_len && b < src_len && src[a] == src[b] {
+                  nlen = nlen + 1
+                } else {
+                  break
+                }
+              }
+            }
+            if nlen > scap { nlen = scap }
+            let win = if skip == 0 {
+              nlen > mlen || (nlen == mlen && nback < back)
+            } else if skip == 1 {
+              nlen > mlen + 1 || (nlen == mlen + 1 && (nback << 2) < back)
+            } else {
+              nlen > mlen + 2
+            }
+            if win {
+              if skip >= 1 && at < src_len {
+                toks[tw & tmask] = src[at]
+                tw = tw + 1
+              }
+              if skip >= 2 && at < src_len && at + 2 <= src_len {
+                toks[tw & tmask] = src[at + 1]
+                tw = tw + 1
+              }
+              at = start
+              mlen = nlen
+              back = nback
+              from_pos = at + mlen - 3
+              place = from_pos
+              nearest = 0
+            }
+          }
+        }
+      }
+    }
+
+    toks[tw & tmask] = 253 + mlen
+    toks[(tw + 1) & tmask] = back - 1
+    tw = tw + 2
+    at = at + mlen
+  }
+
+  let p64: u64 = at
+  let t64: u64 = tw
+  p64 | (t64 << 32)
+}
+
+@noinline
+fn zero_uslab_range(inout uslab: Buf<u16>, count: usize) {
+  let lim = select(count <= uslab.len, count, uslab.len)
+  let mut i: usize = 0
+  while i + 4 <= lim && i + 4 <= uslab.len {
+    uslab[i] = 0
+    uslab[i + 1] = 0
+    uslab[i + 2] = 0
+    uslab[i + 3] = 0
+    i = i + 4
+  }
+  while i < lim && i < uslab.len {
+    uslab[i] = 0
+    i = i + 1
+  }
+}
+
+@noinline
+fn zero_u32_range(inout b: Buf<u32>, count: usize) {
+  let lim = select(count <= b.len, count, b.len)
+  let mut i: usize = 0
+  while i + 4 <= lim && i + 4 <= b.len {
+    b[i] = 0
+    b[i + 1] = 0
+    b[i + 2] = 0
+    b[i + 3] = 0
+    i = i + 4
+  }
+  while i < lim && i < b.len {
+    b[i] = 0
+    i = i + 1
+  }
+}
+
+@noinline
+fn copy_l1_freqs_sc(inout sc: CompressScratch) {
+  if sc.l1_slab.len == 0 || sc.freqs.len == 0 {
+    return
+  }
+  let smask = sc.l1_slab.len - 1
+  let fmask = sc.freqs.len - 1
+  for i in 0..320 {
+    sc.freqs[i & fmask] = sc.l1_slab[(32768 + i) & smask]
+  }
+}
+
+// ---- Core Raw DEFLATE Compress Into ----
+
+fn deflate_compress_core(
+  src: Slice<u8>,
+  level: u32,
+  inout dst: Buf<u8>,
+  start_op: usize,
+  inout sc: CompressScratch,
+) -> DeflateStatus with { Alloc } {
+  let mut bw = BitWriter { op: start_op, acc: 0, nbits: 0 }
+  let src_len = src.len
+
+  if level == 0 || src_len == 0 {
+    emit_stored_blocks(src, 0, src_len, true, inout dst, inout bw)
+    return DeflateStatus { ok: true, err: 0, written: bw.op - start_op, consumed: src_len, checksum: 0 }
+  }
+
+  // Fast L1-L3 path: tag-filtered speculative pair matcher with fused frequency tally!
+  if level < 4 {
+    zero_u32_range(inout sc.l1_slab, 32768)
+    let mut pos: usize = 0
+    while pos < src_len {
+      let raw_start = pos
+      let res = lz77_pairs_l1(src, pos, sc.luts.as_slice(), inout sc.l1_slab)
+      pos = res & 0xffffffff
+      let tok_end: usize = res >> 32
+      let is_final = pos >= src_len
+      copy_l1_freqs_sc(inout sc)
+      emit_block(src, raw_start, pos, 33280, tok_end, true, is_final, inout sc, inout dst, inout bw)
+    }
+    ensure_dst_room(inout dst, bw.op, 16)
+    bw_align(inout bw, inout dst)
+    return DeflateStatus { ok: true, err: 0, written: bw.op - start_op, consumed: src_len, checksum: 0 }
+  }
+
+  // L4-L9 path: Pre-linked 5-byte + 3-byte `uslab` + `lazy_stretch_u16` + adaptive block splitting!
+  zero_uslab_range(inout sc.uslab, 262144)
+  let depth: usize = if level == 4 { 6 } else if level == 5 { 12 } else if level == 6 { 24 } else if level == 7 { 48 } else if level == 8 { 96 } else { 192 }
+
+  let mut pos: usize = 0
+  let mut linked: usize = 0
+  let mut raw_start: usize = 0
+  let mut tw: usize = 0
+
+  if src_len > 16 {
+    let limit = src_len - 16
+    while pos < limit {
+      let rem = limit - pos
+      let step = select(rem < 4096, rem, 4096)
+      let stop = pos + step
+      let mut ahead = stop + 258
+      if ahead > src_len - 8 {
+        ahead = src_len - 8
+      }
+      if ahead > linked {
+        links_add_k5(src, linked, ahead, inout sc.uslab)
+        links_add_k3(src, linked, ahead, inout sc.uslab)
+        linked = ahead
+      }
+      let res = lazy_stretch_u16(src, pos, stop, depth, sc.uslab.as_slice(), inout sc.toks, tw)
+      pos = res & 0xffffffff
+      tw = res >> 32
+
+      if tw >= 56000 {
+        let block_final = pos >= src_len
+        let mut ts: usize = 0
+        let mut rs: usize = raw_start
+        while ts < tw {
+          let split_at = find_block_split_u16(sc.toks.as_slice(), ts, tw)
+          let sub_final = block_final && (split_at >= tw)
+          let raw_span = tally_block_freqs_leaf(sc.toks.as_slice(), ts, split_at, sc.luts.as_slice(), inout sc.freqs)
+          let re = select(split_at >= tw, pos, rs + raw_span)
+          emit_block(src, rs, re, ts, split_at, false, sub_final, inout sc, inout dst, inout bw)
+          ts = split_at
+          rs = re
+        }
+        raw_start = pos
+        tw = 0
+      }
+    }
+  }
+
+  // Emit tail bytes (<= 16 bytes) as literals
+  while pos < src_len && tw < sc.toks.len {
+    sc.toks[tw] = src[pos]
+    tw = tw + 1
+    pos = pos + 1
+  }
+
+  if tw > 0 {
+    if tw >= 16384 {
+      let mut ts: usize = 0
+      let mut rs: usize = raw_start
+      while ts < tw {
+        let split_at = find_block_split_u16(sc.toks.as_slice(), ts, tw)
+        let sub_final = split_at >= tw
+        let raw_span = tally_block_freqs_leaf(sc.toks.as_slice(), ts, split_at, sc.luts.as_slice(), inout sc.freqs)
+        let re = select(sub_final, pos, rs + raw_span)
+        emit_block(src, rs, re, ts, split_at, false, sub_final, inout sc, inout dst, inout bw)
+        ts = split_at
+        rs = re
+      }
+    } else {
+      let _ = tally_block_freqs_leaf(sc.toks.as_slice(), 0, tw, sc.luts.as_slice(), inout sc.freqs)
+      emit_block(src, raw_start, pos, 0, tw, false, true, inout sc, inout dst, inout bw)
+    }
+  }
+
+  ensure_dst_room(inout dst, bw.op, 16)
+  bw_align(inout bw, inout dst)
+  DeflateStatus { ok: true, err: 0, written: bw.op - start_op, consumed: src_len, checksum: 0 }
+}
+
+fn deflate_compress_into(
+  src: Slice<u8>,
+  level: u32,
+  inout dst: Buf<u8>,
+  inout sc: CompressScratch,
+) -> DeflateStatus with { Alloc } {
+  deflate_compress_core(src, level, inout dst, 0, inout sc)
+}
+
+fn zlib_compress_into(
+  src: Slice<u8>,
+  level: u32,
+  inout dst: Buf<u8>,
+  inout sc: CompressScratch,
+) -> DeflateStatus with { Alloc } {
+  ensure_dst_room(inout dst, 0, 64)
+  let flg: u8 = if level <= 1 { 0x01 } else if level <= 5 { 0x5e } else if level <= 6 { 0x9c } else { 0xda }
+  if dst.len >= 4 {
+    dst[0] = 0x78
+    dst[1] = flg
+  }
+  let st = deflate_compress_core(src, level, inout dst, 2, inout sc)
+  if !st.ok {
+    return st
+  }
+  let end_op: usize = 2 + st.written
+  ensure_dst_room(inout dst, end_op, 8)
+  let adl = adler32(src)
+  if end_op <= dst.len && end_op + 4 <= dst.len {
+    let be: u32 = ((adl & 255) << 24) | (((adl >> 8) & 255) << 16) | (((adl >> 16) & 255) << 8) | ((adl >> 24) & 255)
+    dst.store_u32_le(end_op, be)
+  }
+  DeflateStatus { ok: true, err: 0, written: end_op + 4, consumed: src.len, checksum: adl }
+}
+
+fn gzip_compress_into(
+  src: Slice<u8>,
+  level: u32,
+  inout dst: Buf<u8>,
+  inout sc: CompressScratch,
+) -> DeflateStatus with { Alloc } {
+  ensure_dst_room(inout dst, 0, 64)
+  if dst.len >= 12 {
+    dst.store_u32_le(0, 0x00088b1f)
+    dst.store_u32_le(4, 0)
+    let xfl: u8 = if level <= 1 { 4 } else if level >= 9 { 2 } else { 0 }
+    dst[8] = xfl
+    dst[9] = 0xff
+  }
+  let st = deflate_compress_core(src, level, inout dst, 10, inout sc)
+  if !st.ok {
+    return st
+  }
+  let end_op: usize = 10 + st.written
+  ensure_dst_room(inout dst, end_op, 12)
+  let crc = crc32_update_table(0, src, sc.crc_tab.as_slice())
+  let isize: u32 = src.len & 0xffffffff
+  if end_op <= dst.len && end_op + 8 <= dst.len {
+    dst.store_u32_le(end_op, crc)
+    dst.store_u32_le(end_op + 4, isize)
+  }
+  DeflateStatus { ok: true, err: 0, written: end_op + 8, consumed: src.len, checksum: crc }
+}
+
+fn deflate_compress(src: Slice<u8>, level: u32) -> DeflateBuf with { Alloc } {
+  let mut sc = compress_scratch_new()
+  defer { compress_scratch_free(move sc) }
+  let mut cap = src.len + 128
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = deflate_compress_into(src, level, inout dst, inout sc)
+  if st.ok {
+    dst.resize(st.written, 0)
+  } else {
+    dst.clear()
+  }
+  DeflateBuf { ok: st.ok, err: st.err, buf: dst }
+}
+
+fn zlib_compress(src: Slice<u8>, level: u32) -> DeflateBuf with { Alloc } {
+  let mut sc = compress_scratch_new()
+  defer { compress_scratch_free(move sc) }
+  let mut cap = src.len + 128
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = zlib_compress_into(src, level, inout dst, inout sc)
+  if st.ok {
+    dst.resize(st.written, 0)
+  } else {
+    dst.clear()
+  }
+  DeflateBuf { ok: st.ok, err: st.err, buf: dst }
+}
+
+fn gzip_compress(src: Slice<u8>, level: u32) -> DeflateBuf with { Alloc } {
+  let mut sc = compress_scratch_new()
+  defer { compress_scratch_free(move sc) }
+  let mut cap = src.len + 128
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = gzip_compress_into(src, level, inout dst, inout sc)
+  if st.ok {
+    dst.resize(st.written, 0)
+  } else {
+    dst.clear()
+  }
+  DeflateBuf { ok: st.ok, err: st.err, buf: dst }
+}
+
+// ============================================================================
+// Ergonomic `Result<Buf<u8>, u32>` One-Shot Wrappers
+// ============================================================================
+
+pub fn deflate_decompress_result(src: Slice<u8>) -> Result<Buf<u8>, u32> with { Alloc } {
+  let mut sc = inflate_scratch_new()
+  defer { inflate_scratch_free(move sc) }
+  let mut cap = src.len * 3
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = deflate_decompress_into(src, inout dst, inout sc, true)
+  if !st.ok {
+    dst.free()
+    return Err(st.err)
+  }
+  dst.resize(st.written, 0)
+  Ok(dst)
+}
+
+pub fn zlib_decompress_result(src: Slice<u8>) -> Result<Buf<u8>, u32> with { Alloc } {
+  let mut sc = inflate_scratch_new()
+  defer { inflate_scratch_free(move sc) }
+  let mut cap = src.len * 3
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = zlib_decompress_into(src, inout dst, inout sc, true)
+  if !st.ok {
+    dst.free()
+    return Err(st.err)
+  }
+  dst.resize(st.written, 0)
+  Ok(dst)
+}
+
+pub fn gzip_decompress_result(src: Slice<u8>) -> Result<Buf<u8>, u32> with { Alloc } {
+  let mut sc = inflate_scratch_new()
+  defer { inflate_scratch_free(move sc) }
+  let mut cap = src.len * 3
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = gzip_decompress_into(src, inout dst, inout sc, true)
+  if !st.ok {
+    dst.free()
+    return Err(st.err)
+  }
+  dst.resize(st.written, 0)
+  Ok(dst)
+}
+
+pub fn deflate_compress_result(src: Slice<u8>, level: u32) -> Result<Buf<u8>, u32> with { Alloc } {
+  let mut sc = compress_scratch_new()
+  defer { compress_scratch_free(move sc) }
+  let mut cap = src.len + 128
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = deflate_compress_into(src, level, inout dst, inout sc)
+  if !st.ok {
+    dst.free()
+    return Err(st.err)
+  }
+  dst.resize(st.written, 0)
+  Ok(dst)
+}
+
+pub fn zlib_compress_result(src: Slice<u8>, level: u32) -> Result<Buf<u8>, u32> with { Alloc } {
+  let mut sc = compress_scratch_new()
+  defer { compress_scratch_free(move sc) }
+  let mut cap = src.len + 128
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = zlib_compress_into(src, level, inout dst, inout sc)
+  if !st.ok {
+    dst.free()
+    return Err(st.err)
+  }
+  dst.resize(st.written, 0)
+  Ok(dst)
+}
+
+pub fn gzip_compress_result(src: Slice<u8>, level: u32) -> Result<Buf<u8>, u32> with { Alloc } {
+  let mut sc = compress_scratch_new()
+  defer { compress_scratch_free(move sc) }
+  let mut cap = src.len + 128
+  if cap < 4096 { cap = 4096 }
+  let mut dst = BufU8::zeros(cap)
+  let st = gzip_compress_into(src, level, inout dst, inout sc)
+  if !st.ok {
+    dst.free()
+    return Err(st.err)
+  }
+  dst.resize(st.written, 0)
+  Ok(dst)
+}

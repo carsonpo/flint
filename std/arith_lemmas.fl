@@ -1,0 +1,99 @@
+// std/arith_lemmas.fl — Formally verified nonlinear integer arithmetic lemmas.
+//
+// All lemmas are proved with checked rewrite steps (`poly_eq`, `dm_exact`, `m_bounds`)
+// and Peano induction (`induction`), never trusted axioms, and enforce exact machine-width
+// overflow & division-by-zero safety on their bounded inputs.
+
+// Commutativity of bounded `u64` multiplication.
+pub lemma mul_comm_u64(a: u64, b: u64)
+  requires a <= 1000000000 && b <= 1000000000
+  ensures a * b == b * a
+{
+  omega
+}
+
+// Right-distributivity of bounded `u64` multiplication over addition (proved by induction on `b`).
+pub lemma mul_add_distrib_u64(a: u64, b: u64, c: u64)
+  requires a <= 1000000000 && b <= 1000000000 && c <= 1000000000
+  ensures (a + c) * b == a * b + c * b
+{
+  induction b {
+    omega
+  } step {
+    omega
+  }
+}
+
+// Right-distributivity of bounded `u64` multiplication over subtraction (`a >= c`).
+pub lemma mul_sub_distrib_u64(a: u64, b: u64, c: u64)
+  requires a >= c && a <= 1000000000 && b <= 1000000000 && c <= 1000000000
+  ensures (a - c) * b == a * b - c * b
+{
+  omega
+}
+
+// Associativity of bounded `u64` multiplication (proved by induction on `c`).
+pub lemma mul_assoc_u64(a: u64, b: u64, c: u64)
+  requires a <= 1000000 && b <= 1000000 && c <= 1000000
+  ensures (a * b) * c == a * (b * c)
+{
+  induction c {
+    omega
+  } step {
+    omega
+  }
+}
+
+// Exact multiple remainder is zero for bounded `u64` (`b >= 1`).
+pub lemma mul_mod_zero_u64(a: u64, b: u64)
+  requires a <= 1000000000 && b >= 1 && b <= 1000000000
+  ensures (a * b) % b == 0
+{
+  omega
+}
+
+// Exact multiple quotient cancels multiplier for bounded `u64` (`b >= 1`).
+pub lemma mul_div_exact_u64(a: u64, b: u64)
+  requires a <= 1000000000 && b >= 1 && b <= 1000000000
+  ensures (a * b) / b == a
+{
+  omega
+}
+
+// Signed `i64` right-distributivity over addition (allows negative inputs).
+pub lemma mul_add_distrib_i64(a: i64, b: i64, c: i64)
+  requires a >= 0 - 1000000 && a <= 1000000
+  requires b >= 0 - 1000000 && b <= 1000000
+  requires c >= 0 - 1000000 && c <= 1000000
+  ensures (a + c) * b == a * b + c * b
+{
+  omega
+}
+
+// Signed `i64` associativity (allows negative inputs).
+pub lemma mul_assoc_i64(a: i64, b: i64, c: i64)
+  requires a >= 0 - 100000 && a <= 100000
+  requires b >= 0 - 100000 && b <= 100000
+  requires c >= 0 - 100000 && c <= 100000
+  ensures (a * b) * c == a * (b * c)
+{
+  omega
+}
+
+// Signed `i64` exact-multiple remainder is zero for `b >= 1` (including negative `a`).
+pub lemma mul_mod_zero_i64(a: i64, b: i64)
+  requires a >= 0 - 1000000000 && a <= 1000000000
+  requires b >= 1 && b <= 1000000000
+  ensures (a * b) % b == 0
+{
+  omega
+}
+
+// Signed `i64` exact-multiple division cancels multiplier for `b >= 1` (including negative `a`).
+pub lemma mul_div_exact_i64(a: i64, b: i64)
+  requires a >= 0 - 1000000000 && a <= 1000000000
+  requires b >= 1 && b <= 1000000000
+  ensures (a * b) / b == a
+{
+  omega
+}

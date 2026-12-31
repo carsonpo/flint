@@ -1,0 +1,691 @@
+// std/collections/collections_tests.fl — Comprehensive test suite for Flint std/collections:
+// HashMap, StrHashMap, FastHashMap, FastStrHashMap, Set, FastSet, StrSet, FastStrSet,
+// Deque, BinaryHeap, MinHeap, LinkedList, plus verified formal proof helper functions.
+
+use "std/string.fl"
+use "std/collections/hashmap.fl"
+use "std/collections/fasthashmap.fl"
+use "std/collections/set.fl"
+use "std/collections/deque.fl"
+use "std/collections/heap.fl"
+use "std/collections/linked_list.fl"
+
+struct Point {
+  x: i32,
+  y: i32,
+}
+
+struct Task {
+  prio: u32,
+  id: u32,
+}
+
+test "HashMap: key 0, negative i64, u32, usize, POD structs, clear, keys, drop/free" {
+  provide { Alloc } {
+    // 1. Key 0 and basic CRUD with deterministic keys
+    let mut m = HashMap::<u64, u64>::with_keys(16, 0x0102030405060708, 0x1112131415161718)
+    check m.is_empty()
+    check m.len() == 0
+    check !m.contains(0)
+    check m.get(0).is_none()
+    check m.get_or(0, 777) == 777
+
+    m.put(0, 42)
+    check !m.is_empty()
+    check m.len() == 1
+    check m.contains(0)
+    check m.get_or(0, 999) == 42
+    if let Some(v) = m.get(0) {
+      check v == 42
+    } else {
+      check false
+    }
+
+    // Overwrite key 0
+    m.put(0, 123456789)
+    check m.len() == 1
+    check m.get_or(0, 0) == 123456789
+
+    // Remove key 0 and re-insert
+    if let Some(rem) = m.remove(0) {
+      check rem == 123456789
+    } else {
+      check false
+    }
+    check m.is_empty()
+    check !m.contains(0)
+    check m.remove(0).is_none()
+    m.put(0, 55)
+    check m.len() == 1
+    check m.get_or(0, 0) == 55
+
+    // Verify keys() returns all live keys
+    m.put(10, 100)
+    m.put(20, 200)
+    let ks = m.keys()
+    check ks.len == 3
+    let mut ksum: u64 = 0
+    for i in 0..ks.len {
+      ksum = ksum + ks[i]
+    }
+    check ksum == 30
+    ks.free()
+
+    // Clear and reuse
+    m.clear()
+    check m.is_empty()
+    check !m.contains(0)
+    check !m.contains(10)
+    m.put(0, 88)
+    check m.len() == 1
+    check m.get_or(0, 0) == 88
+    m.free()
+
+    // 2. Signed i64 keys (negative, zero, positive)
+    let mut mi = HashMap::<i64, i64>::new()
+    mi.put(-1000, -1)
+    mi.put(0, 0)
+    mi.put(1000, 1)
+    mi.put(-1, 999)
+    check mi.len() == 4
+    check mi.get_or(-1000, 0) == -1
+    check mi.get_or(0, 77) == 0
+    check mi.get_or(1000, 0) == 1
+    check mi.get_or(-1, 0) == 999
+    // auto-dropped via `HashMap::drop` at scope exit!
+
+    // 3. u32 & usize keys
+    let mut m32 = HashMap::<u32, usize>::with_cap(8)
+    m32.put(0, 111)
+    m32.put(4294967295, 222)
+    check m32.get_or(0, 0) == 111
+    check m32.get_or(4294967295, 0) == 222
+
+    // 4. POD struct keys and POD struct values
+    let mut mp = HashMap::<Point, Point>::new()
+    let p0 = Point { x: 0, y: 0 }
+    let p1 = Point { x: -5, y: 12 }
+    let p2 = Point { x: 3, y: 4 }
+    mp.put(p0, p2)
+    mp.put(p1, p0)
+    check mp.len() == 2
+    check mp.contains(Point { x: 0, y: 0 })
+    check mp.contains(Point { x: -5, y: 12 })
+    check !mp.contains(Point { x: 1, y: 2 })
+    if let Some(got) = mp.get(Point { x: 0, y: 0 }) {
+      check got.x == 3 && got.y == 4
+    } else {
+      check false
+    }
+    if let Some(rem_p) = mp.remove(Point { x: -5, y: 12 }) {
+      check rem_p.x == 0 && rem_p.y == 0
+    } else {
+      check false
+    }
+    check mp.len() == 1
+  }
+}
+
+test "HashMap: tombstone reuse, compaction rehash, and 10,000+ entries grow/rehash" {
+  provide { Alloc } {
+    // 1. Tombstone churn: repeatedly insert & delete in small map to force tombstone compaction
+    let mut churn = HashMap::<u64, u64>::with_cap(32)
+    for round in 0..8 {
+      let base: u64 = (round as u64) * 100
+      for i in 0..20 {
+        churn.put(base + (i as u64), (i as u64) * 3 + 1)
+      }
+      check churn.len() == 20
+      for i in 0..20 {
+        let got = churn.remove(base + (i as u64))
+        if let Some(v) = got {
+          check v == (i as u64) * 3 + 1
+        } else {
+          check false
+        }
+      }
+      check churn.is_empty()
+    }
+    // Capacity should stay bounded (compacted tombstones instead of unbounded doubling)
+    check churn.cap() <= 64
+    churn.free()
+
+    // 2. 10,001 entries (including key 0!) with grow/rehash + delete half + re-insert
+    let mut big = HashMap::<u64, u64>::new()
+    let total: u64 = 10001
+    let mut k: u64 = 0
+    while k < total {
+      big.put(k, k * 7 + 13)
+      k = k + 1
+    }
+    check big.len() == 10001
+    k = 0
+    while k < total {
+      check big.get_or(k, 0) == k * 7 + 13
+      k = k + 1
+    }
+    // Remove all even keys (including 0)
+    k = 0
+    while k < total {
+      if (k & 1) == 0 {
+        if let Some(v) = big.remove(k) {
+          check v == k * 7 + 13
+        } else {
+          check false
+        }
+      }
+      k = k + 1
+    }
+    check big.len() == 5000
+    // Verify odds remain and evens are gone
+    k = 0
+    while k < total {
+      if (k & 1) == 0 {
+        check !big.contains(k)
+      } else {
+        check big.get_or(k, 0) == k * 7 + 13
+      }
+      k = k + 1
+    }
+    // Re-insert evens with updated values
+    k = 0
+    while k < total {
+      if (k & 1) == 0 {
+        big.put(k, k + 999999)
+      }
+      k = k + 1
+    }
+    check big.len() == 10001
+    check big.get_or(0, 0) == 999999
+    check big.get_or(10000, 0) == 1009999
+    check big.get_or(9999, 0) == 9999 * 7 + 13
+    big.free()
+  }
+}
+
+test "FastHashMap: 10,000+ entries and exact parity with HashMap" {
+  provide { Alloc } {
+    // 1. Parity test: identical sequence of puts, overwrites, removes, re-inserts
+    let mut hm = HashMap::<u64, u64>::new()
+    let mut fm = FastHashMap::<u64, u64>::new()
+    for i in 0..600 {
+      let k: u64 = (i as u64) * 37 % 250
+      let v: u64 = (i as u64) * 11 + 5
+      hm.put(k, v)
+      fm.put(k, v)
+      if i % 3 == 0 {
+        let rk: u64 = ((i as u64) * 13) % 250
+        let r1 = hm.remove(rk)
+        let r2 = fm.remove(rk)
+        check r1.is_some() == r2.is_some()
+        if let Some(v1) = r1 {
+          if let Some(v2) = r2 {
+            check v1 == v2
+          } else {
+            check false
+          }
+        }
+      }
+      check hm.len() == fm.len()
+    }
+    for k in 0..250 {
+      let key = k as u64
+      check hm.contains(key) == fm.contains(key)
+      check hm.get_or(key, 123456) == fm.get_or(key, 123456)
+    }
+    let fkeys = fm.keys()
+    check fkeys.len == fm.len()
+    fkeys.free()
+    hm.free()
+    fm.free()
+
+    // 2. FastHashMap 10,001 entries including key 0
+    let mut big = FastHashMap::<u64, u64>::with_cap(16)
+    let mut k: u64 = 0
+    while k < 10001 {
+      big.put(k, k * 3 + 1)
+      k = k + 1
+    }
+    check big.len() == 10001
+    check big.get_or(0, 0) == 1
+    check big.get_or(5000, 0) == 15001
+    check big.get_or(10000, 0) == 30001
+    big.clear()
+    check big.is_empty()
+    check !big.contains(0)
+    big.free()
+  }
+}
+
+test "StrHashMap and FastStrHashMap: Slice<u8>, empty string, and StrBuf via as_slice" {
+  provide { Alloc } {
+    let mut sm = StrHashMap::<u64>::with_keys(16, 0xaaaa, 0xbbbb)
+    let mut fsm = FastStrHashMap::<u64>::new()
+
+    // Empty string key "" is valid!
+    sm.put("", 7)
+    fsm.put("", 7)
+    check sm.contains("") && fsm.contains("")
+    check sm.get_or("", 0) == 7 && fsm.get_or("", 0) == 7
+
+    // String literals & prefixes
+    sm.put("a", 1)
+    sm.put("ab", 2)
+    sm.put("abc", 3)
+    fsm.put("a", 1)
+    fsm.put("ab", 2)
+    fsm.put("abc", 3)
+    check sm.get_or("ab", 0) == 2
+    check fsm.get_or("ab", 0) == 2
+    check !sm.contains("abcd")
+
+    // StrBuf keys via as_slice() across rehash!
+    let mut sb = StrBuf::new()
+    for i in 0..300 {
+      sb.clear()
+      sb.push_str("key_")
+      sb.push_u64(i as u64)
+      sm.put(sb.as_slice(), (i as u64) * 10 + 1)
+      fsm.put(sb.as_slice(), (i as u64) * 10 + 1)
+    }
+    check sm.len() == 304
+    check fsm.len() == 304
+
+    // Remove every 3rd key, verify remaining & removed
+    for i in 0..300 {
+      sb.clear()
+      sb.push_str("key_")
+      sb.push_u64(i as u64)
+      if i % 3 == 0 {
+        if let Some(v1) = sm.remove(sb.as_slice()) {
+          check v1 == (i as u64) * 10 + 1
+        } else {
+          check false
+        }
+        if let Some(v2) = fsm.remove(sb.as_slice()) {
+          check v2 == (i as u64) * 10 + 1
+        } else {
+          check false
+        }
+      }
+    }
+    check sm.len() == 204
+    check fsm.len() == 204
+    for i in 0..300 {
+      sb.clear()
+      sb.push_str("key_")
+      sb.push_u64(i as u64)
+      if i % 3 == 0 {
+        check !sm.contains(sb.as_slice())
+        check !fsm.contains(sb.as_slice())
+      } else {
+        check sm.get_or(sb.as_slice(), 0) == (i as u64) * 10 + 1
+        check fsm.get_or(sb.as_slice(), 0) == (i as u64) * 10 + 1
+      }
+    }
+    sb.free()
+    sm.free()
+    fsm.free()
+  }
+}
+
+test "Set, FastSet, StrSet, and FastStrSet" {
+  provide { Alloc } {
+    let mut s = Set::<u64>::new()
+    let mut fs = FastSet::<u64>::new()
+    check s.is_empty() && fs.is_empty()
+
+    // Key 0 + duplicate insert returns false
+    check s.insert(0)
+    check !s.insert(0)
+    check fs.insert(0)
+    check !fs.insert(0)
+
+    for i in 1..2000 {
+      check s.insert(i as u64)
+      check fs.insert(i as u64)
+    }
+    check s.len() == 2000 && fs.len() == 2000
+    for i in 0..2000 {
+      if i % 2 == 0 {
+        check s.remove(i as u64)
+        check !s.remove(i as u64)
+        check fs.remove(i as u64)
+        check !fs.remove(i as u64)
+      }
+    }
+    check s.len() == 1000 && fs.len() == 1000
+    check !s.contains(0) && s.contains(1) && s.contains(1999)
+    check !fs.contains(0) && fs.contains(1) && fs.contains(1999)
+
+    let b1 = s.to_buf()
+    let b2 = fs.to_buf()
+    check b1.len == 1000 && b2.len == 1000
+    let mut sum1: u64 = 0
+    let mut sum2: u64 = 0
+    for i in 0..b1.len {
+      sum1 = sum1 + b1[i]
+    }
+    for i in 0..b2.len {
+      sum2 = sum2 + b2[i]
+    }
+    // Sum of first 1000 odd numbers = 1000^2 = 1_000_000
+    check sum1 == 1000000
+    check sum2 == 1000000
+    b1.free()
+    b2.free()
+
+    s.clear()
+    fs.clear()
+    check s.is_empty() && fs.is_empty()
+    s.free()
+    fs.free()
+
+    // StrSet & FastStrSet with StrBuf
+    let mut ss = StrSet::new()
+    let mut fss = FastStrSet::new()
+    check ss.insert("")
+    check !ss.insert("")
+    check fss.insert("")
+    let mut sb = StrBuf::new()
+    for i in 0..120 {
+      sb.clear()
+      sb.push_str("tok_")
+      sb.push_u64(i as u64)
+      check ss.insert(sb.as_slice())
+      check fss.insert(sb.as_slice())
+    }
+    check ss.len() == 121 && fss.len() == 121
+    check ss.remove("tok_42") && !ss.contains("tok_42")
+    check fss.remove("tok_42") && !fss.contains("tok_42")
+    sb.free()
+    ss.free()
+    fss.free()
+  }
+}
+
+test "Deque: ring wraparound, mixed front/back ops, grow, POD structs, and verified helpers" {
+  // Check verified index helpers
+  check deque_slot_index(6, 0, 8) == 6
+  check deque_slot_index(6, 3, 8) == 1
+  check deque_next_head(7, 8) == 0
+  check deque_prev_head(0, 8) == 7
+  check deque_drain_verified(8, 5, 8) == 8
+
+  provide { Alloc } {
+    let mut d = Deque::<u64>::with_cap(8)
+    check d.is_empty()
+    check d.pop_front().is_none()
+    check d.pop_back().is_none()
+    check d.peek_front().is_none()
+    check d.peek_back().is_none()
+    check d.get(0).is_none()
+
+    // Force wraparound without growing first: push_back 6, pop_front 4, push_back 6 -> wraps around cap 8!
+    for i in 0..6 {
+      d.push_back(i as u64)
+    }
+    for i in 0..4 {
+      if let Some(v) = d.pop_front() {
+        check v == (i as u64)
+      } else {
+        check false
+      }
+    }
+    // Contains [4, 5], head = 4
+    for i in 6..12 {
+      d.push_back(i as u64)
+    }
+    // Now full at 8 elements [4..11] wrapped around! Next push triggers grow while wrapped!
+    check d.len() == 8
+    d.push_back(12)
+    check d.len() == 9
+    check d.cap() == 16
+    for i in 0..9 {
+      if let Some(v) = d.get(i) {
+        check v == (i as u64) + 4
+      } else {
+        check false
+      }
+    }
+    check d.get(9).is_none()
+
+    // Mix push_front and push_back across multiple grows
+    d.clear()
+    check d.is_empty()
+    for i in 1..201 {
+      d.push_back(1000 + (i as u64))
+      d.push_front(1000 - (i as u64))
+    }
+    // Logical sequence: [800, 801, ..., 999, 1001, ..., 1200] (400 items)
+    check d.len() == 400
+    if let Some(pf) = d.peek_front() { check pf == 800 } else { check false }
+    if let Some(pb) = d.peek_back() { check pb == 1200 } else { check false }
+
+    // Drain alternately from front and back
+    for i in 0..200 {
+      if let Some(f) = d.pop_front() {
+        check f == 800 + (i as u64)
+      } else {
+        check false
+      }
+      if let Some(b) = d.pop_back() {
+        check b == 1200 - (i as u64)
+      } else {
+        check false
+      }
+    }
+    check d.is_empty()
+    d.free()
+
+    // POD struct Deque
+    let mut dp = Deque::<Point>::new()
+    dp.push_front(Point { x: 1, y: 2 })
+    dp.push_back(Point { x: 3, y: 4 })
+    if let Some(p) = dp.pop_front() {
+      check p.x == 1 && p.y == 2
+    } else {
+      check false
+    }
+    if let Some(p) = dp.pop_back() {
+      check p.x == 3 && p.y == 4
+    } else {
+      check false
+    }
+  }
+}
+
+test "BinaryHeap and MinHeap: sorted drain, duplicates, negative i64, POD structs, verified helpers" {
+  // Check verified helpers
+  check heap_parent(1) == 0
+  check heap_parent(2) == 0
+  check heap_parent(6) == 2
+  check heap_left(3) == 7
+  check heap_right(3) == 8
+  check heap_sift_up_terminates(100) == 0
+  check heap_sift_down_terminates(0, 50, 1) < 50
+
+  provide { Alloc } {
+    // 1. 1,000 pseudo-random signed integers drained in exact descending (max) & ascending (min) order
+    let mut maxh = BinaryHeap::<i64>::new()
+    let mut minh = MinHeap::<i64>::new()
+    check maxh.is_empty() && minh.is_empty()
+    check maxh.peek().is_none() && minh.peek().is_none()
+    check maxh.pop().is_none() && minh.pop().is_none()
+
+    let mut rng: u64 = 0x9e3779b97f4a7c15
+    let mut sum_in: i64 = 0
+    for i in 0..1000 {
+      rng = rng * 6364136223846793005 + 1442695040888963407
+      let raw: i64 = ((rng >> 33) % 500) as i64 - 250
+      sum_in = sum_in + raw
+      maxh.push(raw)
+      minh.push(raw)
+    }
+    check maxh.len() == 1000 && minh.len() == 1000
+
+    let mut prev_max: i64 = 1000000
+    let mut sum_max: i64 = 0
+    let mut cnt_max: usize = 0
+    while let Some(v) = maxh.pop() {
+      check v <= prev_max
+      prev_max = v
+      sum_max = sum_max + v
+      cnt_max = cnt_max + 1
+    }
+    check cnt_max == 1000 && sum_max == sum_in && maxh.is_empty()
+
+    let mut prev_min: i64 = -1000000
+    let mut sum_min: i64 = 0
+    let mut cnt_min: usize = 0
+    while let Some(v) = minh.pop() {
+      check v >= prev_min
+      prev_min = v
+      sum_min = sum_min + v
+      cnt_min = cnt_min + 1
+    }
+    check cnt_min == 1000 && sum_min == sum_in && minh.is_empty()
+
+    maxh.free()
+    minh.free()
+
+    // 2. POD struct priority queue (lexicographic cmp_ord by prio, then id)
+    let mut pq = BinaryHeap::<Task>::with_cap(8)
+    pq.push(Task { prio: 2, id: 10 })
+    pq.push(Task { prio: 5, id: 1 })
+    pq.push(Task { prio: 5, id: 9 })
+    pq.push(Task { prio: 1, id: 99 })
+    if let Some(t) = pq.peek() { check t.prio == 5 && t.id == 9 } else { check false }
+    if let Some(t) = pq.pop() { check t.prio == 5 && t.id == 9 } else { check false }
+    if let Some(t) = pq.pop() { check t.prio == 5 && t.id == 1 } else { check false }
+    if let Some(t) = pq.pop() { check t.prio == 2 && t.id == 10 } else { check false }
+    if let Some(t) = pq.pop() { check t.prio == 1 && t.id == 99 } else { check false }
+    check pq.is_empty()
+    pq.clear()
+    pq.free()
+  }
+}
+
+test "LinkedList: O(1) mid-list insert/remove, stale NodeId safety, and freelist reuse" {
+  provide { Alloc } {
+    let mut ll = LinkedList::<u64>::new()
+    check ll.is_empty()
+    check ll.front_id().is_none()
+    check ll.back_id().is_none()
+    check ll.pop_front().is_none()
+    check ll.pop_back().is_none()
+
+    // Build [10, 20, 30]
+    let id20 = ll.push_back(20)
+    let id10 = ll.push_front(10)
+    let id30 = ll.push_back(30)
+    check ll.len() == 3
+    check ll.front_id().index() == id10.index()
+    check ll.back_id().index() == id30.index()
+    check ll.next_id(id10).index() == id20.index()
+    check ll.next_id(id20).index() == id30.index()
+    check ll.next_id(id30).is_none()
+    check ll.prev_id(id30).index() == id20.index()
+    check ll.prev_id(id20).index() == id10.index()
+    check ll.prev_id(id10).is_none()
+
+    // Insert 15 before 20, and 25 after 20 => [10, 15, 20, 25, 30]
+    let mut id15 = NodeId::none()
+    if let Some(id) = ll.insert_before(id20, 15) {
+      id15 = id
+    } else {
+      check false
+    }
+    let mut id25 = NodeId::none()
+    if let Some(id) = ll.insert_after(id20, 25) {
+      id25 = id
+    } else {
+      check false
+    }
+    check ll.len() == 5
+
+    // Update 20 -> 200 via set()
+    check ll.set(id20, 200)
+    if let Some(v) = ll.get(id20) { check v == 200 } else { check false }
+
+    // Forward walk: [10, 15, 200, 25, 30] -> sum = 280
+    let mut cur = ll.front_id()
+    let mut fwd_sum: u64 = 0
+    let mut fwd_cnt: usize = 0
+    while cur.is_some() {
+      if let Some(v) = ll.get(cur) {
+        fwd_sum = fwd_sum + v
+      } else {
+        check false
+      }
+      fwd_cnt = fwd_cnt + 1
+      cur = ll.next_id(cur)
+    }
+    check fwd_cnt == 5 && fwd_sum == 280
+
+    // Backward walk: [30, 25, 200, 15, 10] -> sum = 280
+    cur = ll.back_id()
+    let mut bwd_sum: u64 = 0
+    let mut bwd_cnt: usize = 0
+    while cur.is_some() {
+      if let Some(v) = ll.get(cur) {
+        bwd_sum = bwd_sum + v
+      } else {
+        check false
+      }
+      bwd_cnt = bwd_cnt + 1
+      cur = ll.prev_id(cur)
+    }
+    check bwd_cnt == 5 && bwd_sum == 280
+
+    // Remove middle node id20 -> [10, 15, 25, 30], verify stale handle safety
+    if let Some(rem) = ll.remove(id20) { check rem == 200 } else { check false }
+    check ll.len() == 4
+    check ll.get(id20).is_none()
+    check ll.remove(id20).is_none()
+    check !ll.set(id20, 999)
+    check ll.insert_after(id20, 999).is_none()
+    check ll.insert_before(id20, 999).is_none()
+    check ll.next_id(id15).index() == id25.index()
+    check ll.prev_id(id25).index() == id15.index()
+
+    // Pop front & back
+    if let Some(v) = ll.pop_front() { check v == 10 } else { check false }
+    if let Some(v) = ll.pop_back() { check v == 30 } else { check false }
+    check ll.len() == 2
+    ll.clear()
+    check ll.is_empty()
+
+    // Freelist reuse verification: push 100, remove 80, push 80 -> arena_len MUST stay 100!
+    let mut ids = Buf<NodeId>::with_cap(100)
+    for i in 0..100 {
+      ids.push(ll.push_back(i as u64))
+    }
+    check ll.len() == 100
+    check ll.arena_len() == 100
+    for i in 10..90 {
+      if i < ids.len {
+        if let Some(v) = ll.remove(ids[i]) {
+          check v == (i as u64)
+        } else {
+          check false
+        }
+      }
+    }
+    check ll.len() == 20
+    check ll.arena_len() == 100
+    for i in 0..80 {
+      let _nid = ll.push_front(1000 + (i as u64))
+    }
+    check ll.len() == 100
+    check ll.arena_len() == 100
+    ids.free()
+    ll.free()
+  }
+}
+
+test "Verified hashmap proof helpers runtime check" {
+  check hashmap_probe_next(0, 16) == 1
+  check hashmap_probe_next(15, 16) == 0
+  check hashmap_probe_bounded_steps(7, 16) == 16
+}

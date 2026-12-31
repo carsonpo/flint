@@ -1,0 +1,1136 @@
+// std/process.fl — POSIX Subprocess Control (`Command`, `Child`, `CmdOutput`, `current_pid`).
+// Supports interactive stdin/stdout/stderr piping (`spawn_piped`), deadlock-free `output_with_stdin`
+// (non-blocking `poll` multiplex), non-blocking `try_wait`, and `kill` / `kill_signal`.
+// Zero `Unsafe`, zero `@trusted`. Works identically on macOS ARM64 and Linux x86-64.
+
+use "std/string.fl"
+
+pub const SIGINT: i32 = 2
+pub const SIGKILL: i32 = 9
+pub const SIGPIPE: i32 = 13
+pub const SIGTERM: i32 = 15
+
+// ---- Platform-specific POSIX C bindings ----
+
+@cfg(macos)
+@link_name("__error")
+extern "C" fn proc_posix_errno_ptr() -> u64 with { Env }
+
+@cfg(linux)
+@link_name("__errno_location")
+extern "C" fn proc_posix_errno_ptr() -> u64 with { Env }
+
+// On Darwin ARM64, variadic `fcntl(int fd, int cmd, ...)` passes its first variadic arg on the
+// stack at `[sp + 0]` (the 9th integer arg slot in AAPCS64). On Linux x86-64 SysV ABI, the 3rd
+// argument goes in `%rdx`.
+@cfg(macos)
+@link_name("fcntl")
+extern "C" fn proc_posix_fcntl_var(
+  fd: i32,
+  cmd: i32,
+  _r2: u64,
+  _r3: u64,
+  _r4: u64,
+  _r5: u64,
+  _r6: u64,
+  _r7: u64,
+  arg: i64,
+) -> i32 with { Env }
+
+@cfg(linux)
+@link_name("fcntl")
+extern "C" fn proc_posix_fcntl_3(fd: i32, cmd: i32, arg: i64) -> i32 with { Env }
+
+@cfg(macos)
+fn proc_fcntl_arg(fd: i32, cmd: i32, arg: i64) -> i32 with { Env } {
+  proc_posix_fcntl_var(fd, cmd, 0, 0, 0, 0, 0, 0, arg)
+}
+
+@cfg(linux)
+fn proc_fcntl_arg(fd: i32, cmd: i32, arg: i64) -> i32 with { Env } {
+  proc_posix_fcntl_3(fd, cmd, arg)
+}
+
+@cfg(macos)
+fn proc_o_nonblock() -> i32 { 0x0004 }
+@cfg(linux)
+fn proc_o_nonblock() -> i32 { 0x0800 }
+
+@cfg(macos)
+fn proc_eagain() -> i32 { 35 }
+@cfg(linux)
+fn proc_eagain() -> i32 { 11 }
+
+@link_name("pipe")
+extern "C" fn proc_posix_pipe(fds: u64) -> i32 with { Env }
+
+@link_name("fork")
+extern "C" fn proc_posix_fork() -> i32 with { Env }
+
+@link_name("execvp")
+extern "C" fn proc_posix_execvp(file: u64, argv: u64) -> i32 with { Env }
+
+@link_name("dup2")
+extern "C" fn proc_posix_dup2(oldfd: i32, newfd: i32) -> i32 with { Env }
+
+@link_name("chdir")
+extern "C" fn proc_posix_chdir(path: u64) -> i32 with { Env }
+
+@link_name("setenv")
+extern "C" fn proc_posix_setenv(name: u64, value: u64, overwrite: i32) -> i32 with { Env }
+
+@link_name("waitpid")
+extern "C" fn proc_posix_waitpid(pid: i32, status: u64, options: i32) -> i32 with { Env }
+
+@link_name("kill")
+extern "C" fn proc_posix_kill(pid: i32, sig: i32) -> i32 with { Env }
+
+@link_name("signal")
+extern "C" fn proc_posix_signal(sig: i32, handler: u64) -> u64 with { Env }
+
+@link_name("getpid")
+extern "C" fn proc_posix_getpid() -> i32 with { Env }
+
+@link_name("read")
+extern "C" fn proc_posix_read(fd: i32, buf: u64, count: usize) -> i64 with { Env }
+
+@link_name("write")
+extern "C" fn proc_posix_write(fd: i32, buf: u64, count: usize) -> i64 with { Env }
+
+@link_name("close")
+extern "C" fn proc_posix_close(fd: i32) -> i32 with { Env }
+
+@link_name("poll")
+extern "C" fn proc_posix_poll(fds: u64, nfds: u32, timeout_ms: i32) -> i32 with { Env }
+
+@link_name("_exit")
+extern "C" fn proc_posix_uexit(code: i32) with { Env }
+
+// ---- Internal helpers ----
+
+fn proc_last_errno() -> i32 with { Env, Ffi } {
+  let p = proc_posix_errno_ptr()
+  if p == 0 {
+    return 1 as i32
+  }
+  Ffi.read_i32(p)
+}
+
+fn proc_ignore_sigpipe() with { Env } {
+  // SIG_IGN = 1 on both macOS and Linux
+  let _ = proc_posix_signal(SIGPIPE, 1)
+}
+
+fn proc_create_pipe() -> Result<u64, i32> with { Env, Ffi, Alloc } {
+  let p = BufU8::zeros(8)
+  defer { p.free() }
+  if proc_posix_pipe(Ffi.buf_ptr(p)) < 0 {
+    return Err(proc_last_errno())
+  }
+  let i0: usize = 0
+  let i4: usize = 4
+  let r: u32 = if i0 + 4 <= p.len { p.load_u32_le(i0) } else { 0xFFFF_FFFF }
+  let w: u32 = if i4 + 4 <= p.len { p.load_u32_le(i4) } else { 0xFFFF_FFFF }
+  Ok((r as u64) | ((w as u64) << 32))
+}
+
+fn proc_pipe_r(pair: u64) -> i32 {
+  (pair & 0xFFFF_FFFF) as i32
+}
+
+fn proc_pipe_w(pair: u64) -> i32 {
+  ((pair >> 32) & 0xFFFF_FFFF) as i32
+}
+
+fn proc_close_if_open(fd: i32) with { Env } {
+  if fd >= 0 {
+    let _ = proc_posix_close(fd)
+  }
+}
+
+fn proc_set_nonblocking(fd: i32, nb: bool) -> Result<i32, i32> with { Env, Ffi } {
+  // F_GETFL = 3, F_SETFL = 4 on both macOS and Linux
+  let flags = proc_fcntl_arg(fd, 3 as i32, 0)
+  if flags < 0 {
+    return Err(proc_last_errno())
+  }
+  let nb_bit = proc_o_nonblock()
+  let new_flags = if nb {
+    flags | nb_bit
+  } else {
+    flags & ((0 as i32) - nb_bit - 1)
+  }
+  let rc = proc_fcntl_arg(fd, 4 as i32, new_flags as i64)
+  if rc < 0 {
+    return Err(proc_last_errno())
+  }
+  Ok(new_flags)
+}
+
+// Decode POSIX `waitpid` status into exit code (0..=255 for normal exit, 128 + sig if signaled).
+fn proc_decode_status(raw: i32) -> i32 {
+  let sig = raw & (127 as i32)
+  if sig == 0 {
+    return (raw >> 8) & (255 as i32)
+  }
+  (128 as i32) + sig
+}
+
+fn proc_make_cstr(s: Slice<u8>) -> Result<Buf<u8>, i32> with { Alloc } {
+  let mut out = BufU8::with_cap(s.len + 1)
+  for i in 0..s.len {
+    if s[i] == 0 {
+      out.free()
+      return Err(22 as i32)
+    }
+    out.push(s[i])
+  }
+  out.push(0)
+  Ok(out)
+}
+
+fn proc_read_fd(fd: i32, inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Env, Ffi, Alloc } {
+  if fd < 0 {
+    return Err(9 as i32)  // EBADF
+  }
+  if max_bytes == 0 {
+    return Ok(0)
+  }
+  let tmp = BufU8::zeros(max_bytes)
+  defer { tmp.free() }
+  while true {
+    let n = proc_posix_read(fd, Ffi.buf_ptr(tmp), max_bytes)
+    if n < 0 {
+      let err = proc_last_errno()
+      if err == 4 {
+        continue  // EINTR
+      }
+      return Err(err)
+    }
+    let cnt = n as usize
+    if cnt > 0 && cnt <= tmp.len {
+      dst.extend_slice(tmp.slice(0, cnt))
+    }
+    return Ok(cnt)
+  }
+  Ok(0)
+}
+
+fn proc_read_fd_all(fd: i32) -> Result<Buf<u8>, i32> with { Env, Ffi, Alloc } {
+  if fd < 0 {
+    return Err(9 as i32)  // EBADF
+  }
+  let mut out = BufU8::new()
+  let tmp = BufU8::zeros(4096)
+  defer { tmp.free() }
+  while true {
+    let n = proc_posix_read(fd, Ffi.buf_ptr(tmp), tmp.len)
+    if n < 0 {
+      let err = proc_last_errno()
+      if err == 4 {
+        continue  // EINTR
+      }
+      out.free()
+      return Err(err)
+    }
+    if n == 0 {
+      break
+    }
+    let cnt = n as usize
+    if cnt <= tmp.len {
+      out.extend_slice(tmp.slice(0, cnt))
+    }
+  }
+  Ok(out)
+}
+
+fn proc_pollfd_set(inout pfds: Buf<u8>, slot: u32, fd: i32, ev_lo: u8) {
+  let off: usize = (slot as usize) * 8
+  let o4: usize = off + 4
+  let o5: usize = off + 5
+  let o6: usize = off + 6
+  let o7: usize = off + 7
+  if off <= pfds.len && off + 4 <= pfds.len && o4 < pfds.len && o5 < pfds.len && o6 < pfds.len && o7 < pfds.len {
+    pfds.store_u32_le(off, fd as u32)
+    pfds[o4] = ev_lo
+    pfds[o5] = 0
+    pfds[o6] = 0
+    pfds[o7] = 0
+  }
+}
+
+fn proc_pollfd_revents(pfds: Buf<u8>, slot: i32) -> u32 {
+  if slot < 0 {
+    return 0
+  }
+  let off: usize = (slot as usize) * 8
+  let o6: usize = off + 6
+  let o7: usize = off + 7
+  if o6 < pfds.len && o7 < pfds.len {
+    return (pfds[o6] as u32) | ((pfds[o7] as u32) << 8)
+  }
+  0
+}
+
+// ---- Public types ----
+
+pub linear struct CmdOutput {
+  status: i32,
+  stdout: Buf<u8>,
+  stderr: Buf<u8>,
+}
+
+impl CmdOutput {
+  pub fn drop(move self) with { Alloc } {
+    self.stdout.free()
+    self.stderr.free()
+  }
+}
+
+pub linear struct Child {
+  pid_val: i32,
+  waited: bool,
+  exit_code: i32,
+  stdin_fd: i32,
+  stdout_fd: i32,
+  stderr_fd: i32,
+}
+
+impl Child {
+  pub fn pid(self) -> i32 {
+    self.pid_val
+  }
+
+  pub fn write_stdin(inout self, data: Slice<u8>) -> Result<usize, i32> with { Env, Ffi } {
+    if self.stdin_fd < 0 {
+      return Err(9 as i32)  // EBADF
+    }
+    if data.len == 0 {
+      return Ok(0)
+    }
+    proc_ignore_sigpipe()
+    while true {
+      let n = proc_posix_write(self.stdin_fd, Ffi.slice_ptr(data), data.len)
+      if n < 0 {
+        let err = proc_last_errno()
+        if err == 4 {
+          continue  // EINTR
+        }
+        return Err(err)
+      }
+      return Ok(n as usize)
+    }
+    Ok(0)
+  }
+
+  pub fn write_stdin_all(inout self, data: Slice<u8>) -> Result<usize, i32> with { Env, Ffi } {
+    if self.stdin_fd < 0 {
+      return Err(9 as i32)  // EBADF
+    }
+    if data.len == 0 {
+      return Ok(0)
+    }
+    proc_ignore_sigpipe()
+    let base_ptr = Ffi.slice_ptr(data)
+    let mut off: usize = 0
+    while off < data.len {
+      let rem = data.len - off
+      let n = proc_posix_write(self.stdin_fd, base_ptr + (off as u64), rem)
+      if n < 0 {
+        let err = proc_last_errno()
+        if err == 4 {
+          continue  // EINTR
+        }
+        return Err(err)
+      }
+      if n == 0 {
+        return Err(5 as i32)  // EIO
+      }
+      off = off + (n as usize)
+    }
+    Ok(off)
+  }
+
+  pub fn close_stdin(inout self) with { Env } {
+    if self.stdin_fd >= 0 {
+      let _ = proc_posix_close(self.stdin_fd)
+      self.stdin_fd = -1 as i32
+    }
+  }
+
+  pub fn read_stdout(inout self, inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Env, Ffi, Alloc } {
+    proc_read_fd(self.stdout_fd, inout dst, max_bytes)
+  }
+
+  pub fn read_stderr(inout self, inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Env, Ffi, Alloc } {
+    proc_read_fd(self.stderr_fd, inout dst, max_bytes)
+  }
+
+  pub fn read_stdout_all(inout self) -> Result<Buf<u8>, i32> with { Env, Ffi, Alloc } {
+    proc_read_fd_all(self.stdout_fd)
+  }
+
+  pub fn read_stderr_all(inout self) -> Result<Buf<u8>, i32> with { Env, Ffi, Alloc } {
+    proc_read_fd_all(self.stderr_fd)
+  }
+
+  pub fn wait(move self) -> Result<i32, i32> with { Env, Ffi, Alloc } {
+    let pid = self.pid_val
+    let already = self.waited
+    let cached = self.exit_code
+    let in_fd = self.stdin_fd
+    let out_fd = self.stdout_fd
+    let err_fd = self.stderr_fd
+    consume(move self)
+
+    proc_close_if_open(in_fd)
+    proc_close_if_open(out_fd)
+    proc_close_if_open(err_fd)
+
+    if already {
+      return Ok(cached)
+    }
+    if pid <= 0 {
+      return Ok(0 as i32)
+    }
+    let st_buf = BufU8::zeros(4)
+    defer { st_buf.free() }
+    while true {
+      let rc = proc_posix_waitpid(pid, Ffi.buf_ptr(st_buf), 0 as i32)
+      if rc < 0 {
+        let err = proc_last_errno()
+        if err == 4 {
+          continue  // EINTR
+        }
+        return Err(err)
+      }
+      let i0: usize = 0
+      let raw = if i0 + 4 <= st_buf.len { st_buf.load_u32_le(i0) as i32 } else { 0 as i32 }
+      return Ok(proc_decode_status(raw))
+    }
+    Ok(0 as i32)
+  }
+
+  pub fn try_wait(inout self) -> Result<Option<i32>, i32> with { Env, Ffi, Alloc } {
+    if self.waited {
+      return Ok(Some(self.exit_code))
+    }
+    if self.pid_val <= 0 {
+      return Ok(None)
+    }
+    let st_buf = BufU8::zeros(4)
+    defer { st_buf.free() }
+    while true {
+      // WNOHANG = 1 on both macOS and Linux
+      let rc = proc_posix_waitpid(self.pid_val, Ffi.buf_ptr(st_buf), 1 as i32)
+      if rc < 0 {
+        let err = proc_last_errno()
+        if err == 4 {
+          continue  // EINTR
+        }
+        return Err(err)
+      }
+      if rc == 0 {
+        return Ok(None)
+      }
+      let i0: usize = 0
+      let raw = if i0 + 4 <= st_buf.len { st_buf.load_u32_le(i0) as i32 } else { 0 as i32 }
+      let code = proc_decode_status(raw)
+      self.waited = true
+      self.exit_code = code
+      return Ok(Some(code))
+    }
+    Ok(None)
+  }
+
+  pub fn kill_signal(inout self, sig: i32) -> Result<bool, i32> with { Env, Ffi } {
+    if self.waited || self.pid_val <= 0 {
+      return Ok(false)
+    }
+    let rc = proc_posix_kill(self.pid_val, sig)
+    if rc < 0 {
+      return Err(proc_last_errno())
+    }
+    Ok(true)
+  }
+
+  pub fn kill(inout self) -> Result<bool, i32> with { Env, Ffi } {
+    self.kill_signal(SIGKILL)
+  }
+
+  pub fn drop(move self) with { Env } {
+    proc_close_if_open(self.stdin_fd)
+    proc_close_if_open(self.stdout_fd)
+    proc_close_if_open(self.stderr_fd)
+    if !self.waited && self.pid_val > 0 {
+      let _ = proc_posix_waitpid(self.pid_val, 0, 1 as i32)
+    }
+  }
+}
+
+pub linear struct Command {
+  program: StrBuf,
+  args_data: Buf<u8>,
+  args_offs: Buf<usize>,
+  env_keys: Buf<u8>,
+  env_key_offs: Buf<usize>,
+  env_vals: Buf<u8>,
+  env_val_offs: Buf<usize>,
+  cwd_buf: StrBuf,
+  has_cwd: bool,
+  pipe_stdin: bool,
+}
+
+impl Command {
+  pub fn new(program: Slice<u8>) -> Command with { Alloc } {
+    Command {
+      program: StrBuf::from_slice(program),
+      args_data: BufU8::new(),
+      args_offs: Buf<usize>::new(),
+      env_keys: BufU8::new(),
+      env_key_offs: Buf<usize>::new(),
+      env_vals: BufU8::new(),
+      env_val_offs: Buf<usize>::new(),
+      cwd_buf: StrBuf::new(),
+      has_cwd: false,
+      pipe_stdin: false,
+    }
+  }
+
+  pub fn arg(inout self, a: Slice<u8>) with { Alloc } {
+    self.args_offs.push(self.args_data.len)
+    self.args_data.extend_slice(a)
+    self.args_data.push(0)
+  }
+
+  pub fn env(inout self, k: Slice<u8>, v: Slice<u8>) with { Alloc } {
+    self.env_key_offs.push(self.env_keys.len)
+    self.env_keys.extend_slice(k)
+    self.env_keys.push(0)
+    self.env_val_offs.push(self.env_vals.len)
+    self.env_vals.extend_slice(v)
+    self.env_vals.push(0)
+  }
+
+  pub fn cwd(inout self, dir: Slice<u8>) with { Alloc } {
+    self.cwd_buf.clear()
+    self.cwd_buf.push_str(dir)
+    self.has_cwd = true
+  }
+
+  pub fn stdin_piped(inout self) {
+    self.pipe_stdin = true
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.program.free()
+    self.args_data.free()
+    self.args_offs.free()
+    self.env_keys.free()
+    self.env_key_offs.free()
+    self.env_vals.free()
+    self.env_val_offs.free()
+    self.cwd_buf.free()
+  }
+
+  fn spawn_inner(
+    self,
+    in_r: i32,
+    in_w: i32,
+    out_r: i32,
+    out_w: i32,
+    err_r: i32,
+    err_w: i32,
+  ) -> Result<i32, i32> with { Env, Ffi, Alloc } {
+    let cprog = proc_make_cstr(self.program.as_slice())?
+    defer { cprog.free() }
+
+    let mut ccwd = BufU8::with_cap(self.cwd_buf.len() + 1)
+    defer { ccwd.free() }
+    if self.has_cwd {
+      let cs = self.cwd_buf.as_slice()
+      for i in 0..cs.len {
+        if cs[i] == 0 {
+          return Err(22 as i32)
+        }
+        ccwd.push(cs[i])
+      }
+    }
+    ccwd.push(0)
+
+    // Pre-build `argv: char*[]` before `fork()` so the child performs zero Flint heap allocations.
+    let prog_ptr = Ffi.buf_ptr(cprog)
+    let args_base = Ffi.buf_ptr(self.args_data)
+    let mut argv = Buf<u64>::with_cap(self.args_offs.len + 2)
+    defer { argv.free() }
+    argv.push(prog_ptr)
+    for i in 0..self.args_offs.len {
+      argv.push(args_base + (self.args_offs[i] as u64))
+    }
+    argv.push(0)
+
+    let keys_base = Ffi.buf_ptr(self.env_keys)
+    let vals_base = Ffi.buf_ptr(self.env_vals)
+    let env_count = if self.env_key_offs.len < self.env_val_offs.len {
+      self.env_key_offs.len
+    } else {
+      self.env_val_offs.len
+    }
+
+    let pid = proc_posix_fork()
+    if pid < 0 {
+      return Err(proc_last_errno())
+    }
+    if pid == 0 {
+      // Child process: wire stdin/stdout/stderr, close pipe ends, restore SIGPIPE to SIG_DFL.
+      if in_r >= 0 && in_r != 0 {
+        let _ = proc_posix_dup2(in_r, 0 as i32)
+      }
+      if out_w >= 0 && out_w != 1 {
+        let _ = proc_posix_dup2(out_w, 1 as i32)
+      }
+      if err_w >= 0 && err_w != 2 {
+        let _ = proc_posix_dup2(err_w, 2 as i32)
+      }
+      if in_r > 2 {
+        let _ = proc_posix_close(in_r)
+      }
+      if in_w > 2 {
+        let _ = proc_posix_close(in_w)
+      }
+      if out_r > 2 {
+        let _ = proc_posix_close(out_r)
+      }
+      if out_w > 2 {
+        let _ = proc_posix_close(out_w)
+      }
+      if err_r > 2 {
+        let _ = proc_posix_close(err_r)
+      }
+      if err_w > 2 {
+        let _ = proc_posix_close(err_w)
+      }
+      // Restore default SIGPIPE in child so standard Unix pipelines behave normally.
+      let _ = proc_posix_signal(SIGPIPE, 0)
+      if self.has_cwd {
+        if proc_posix_chdir(Ffi.buf_ptr(ccwd)) < 0 {
+          proc_posix_uexit(127 as i32)
+        }
+      }
+      for i in 0..env_count {
+        if i < self.env_key_offs.len && i < self.env_val_offs.len {
+          let kp = keys_base + (self.env_key_offs[i] as u64)
+          let vp = vals_base + (self.env_val_offs[i] as u64)
+          let _ = proc_posix_setenv(kp, vp, 1 as i32)
+        }
+      }
+      let _ = proc_posix_execvp(prog_ptr, Ffi.buf_ptr(argv))
+      proc_posix_uexit(127 as i32)
+    }
+    Ok(pid)
+  }
+
+  pub fn spawn(self) -> Result < Child, i32 > with { Env, Ffi, Alloc } {
+    if ! self.pipe_stdin {
+      let pid = self.spawn_inner(
+          - 1 as i32,
+          - 1 as i32,
+          - 1 as i32,
+          - 1 as i32,
+          - 1 as i32,
+          - 1 as i32,
+      )?
+      return Ok(Child {
+        pid_val: pid,
+        waited: false,
+        exit_code: 0 as i32,
+        stdin_fd: - 1 as i32,
+        stdout_fd: - 1 as i32,
+        stderr_fd: - 1 as i32,
+      })
+    }
+
+    let p_in = proc_create_pipe()?
+    let in_r = proc_pipe_r(p_in)
+    let in_w = proc_pipe_w(p_in)
+    let pid = match self.spawn_inner(
+      in_r,
+      in_w,
+        - 1 as i32,
+        - 1 as i32,
+        - 1 as i32,
+        - 1 as i32,
+    ) {
+      Ok(p) => p,
+      Err(e) => {
+        proc_close_if_open(in_r)
+        proc_close_if_open(in_w)
+        return Err(e)
+      }
+    }
+    proc_close_if_open(in_r)
+    proc_ignore_sigpipe()
+    Ok(Child {
+      pid_val: pid,
+      waited: false,
+      exit_code: 0 as i32,
+      stdin_fd: in_w,
+      stdout_fd: - 1 as i32,
+      stderr_fd: - 1 as i32,
+    })
+  }
+
+  pub fn spawn_piped(self) -> Result<Child, i32> with { Env, Ffi, Alloc } {
+    let p_in = proc_create_pipe()?
+    let in_r = proc_pipe_r(p_in)
+    let in_w = proc_pipe_w(p_in)
+    let p_out = match proc_create_pipe() {
+      Ok(p) => p,
+      Err(e) => {
+        proc_close_if_open(in_r)
+        proc_close_if_open(in_w)
+        return Err(e)
+      }
+    }
+    let out_r = proc_pipe_r(p_out)
+    let out_w = proc_pipe_w(p_out)
+    let p_err = match proc_create_pipe() {
+      Ok(p) => p,
+      Err(e) => {
+        proc_close_if_open(in_r)
+        proc_close_if_open(in_w)
+        proc_close_if_open(out_r)
+        proc_close_if_open(out_w)
+        return Err(e)
+      }
+    }
+    let err_r = proc_pipe_r(p_err)
+    let err_w = proc_pipe_w(p_err)
+
+    let pid = match self.spawn_inner(in_r, in_w, out_r, out_w, err_r, err_w) {
+      Ok(p) => p,
+      Err(e) => {
+        proc_close_if_open(in_r)
+        proc_close_if_open(in_w)
+        proc_close_if_open(out_r)
+        proc_close_if_open(out_w)
+        proc_close_if_open(err_r)
+        proc_close_if_open(err_w)
+        return Err(e)
+      }
+    }
+
+    // Close child-side ends in parent and guard against SIGPIPE on stdin writes.
+    proc_close_if_open(in_r)
+    proc_close_if_open(out_w)
+    proc_close_if_open(err_w)
+    proc_ignore_sigpipe()
+
+    Ok(Child {
+      pid_val: pid,
+      waited: false,
+      exit_code: 0 as i32,
+      stdin_fd: in_w,
+      stdout_fd: out_r,
+      stderr_fd: err_r,
+    })
+  }
+
+  pub fn status(self) -> Result<i32, i32> with { Env, Ffi, Alloc } {
+    let child = self.spawn()?
+    child.wait()
+  }
+
+  pub fn output(self) -> Result<CmdOutput, i32> with { Env, Ffi, Alloc } {
+    let p_out = proc_create_pipe()?
+    let out_r = proc_pipe_r(p_out)
+    let out_w = proc_pipe_w(p_out)
+    let p_err = match proc_create_pipe() {
+      Ok(p) => p,
+      Err(e) => {
+        proc_close_if_open(out_r)
+        proc_close_if_open(out_w)
+        return Err(e)
+      }
+    }
+    let err_r = proc_pipe_r(p_err)
+    let err_w = proc_pipe_w(p_err)
+
+    let pid = match self.spawn_inner(-1 as i32, -1 as i32, out_r, out_w, err_r, err_w) {
+      Ok(p) => p,
+      Err(e) => {
+        proc_close_if_open(out_r)
+        proc_close_if_open(out_w)
+        proc_close_if_open(err_r)
+        proc_close_if_open(err_w)
+        return Err(e)
+      }
+    }
+
+    // Close write ends in parent so EOF arrives when child exits.
+    proc_close_if_open(out_w)
+    proc_close_if_open(err_w)
+
+    let mut out_open = true
+    let mut err_open = true
+    let mut out_buf = BufU8::new()
+    let mut err_buf = BufU8::new()
+    let tmp = BufU8::zeros(4096)
+    defer { tmp.free() }
+    let mut pfds = BufU8::zeros(16)
+    defer { pfds.free() }
+
+    // Multiplex reads with `poll` across stdout and stderr to prevent pipe-buffer deadlock.
+    while out_open || err_open {
+      let mut nfds: u32 = 0
+      let mut out_slot: i32 = -1
+      let mut err_slot: i32 = -1
+      if out_open {
+        proc_pollfd_set(inout pfds, nfds, out_r, 1)  // POLLIN
+        out_slot = nfds as i32
+        nfds = nfds + 1
+      }
+      if err_open {
+        proc_pollfd_set(inout pfds, nfds, err_r, 1)  // POLLIN
+        err_slot = nfds as i32
+        nfds = nfds + 1
+      }
+
+      let prc = proc_posix_poll(Ffi.buf_ptr(pfds), nfds, -1 as i32)
+      if prc < 0 {
+        let e = proc_last_errno()
+        if e == 4 {
+          continue  // EINTR
+        }
+        break
+      }
+
+      if out_slot >= 0 {
+        let rev = proc_pollfd_revents(pfds, out_slot)
+        if rev != 0 {
+          let n = proc_posix_read(out_r, Ffi.buf_ptr(tmp), tmp.len)
+          if n > 0 {
+            let cnt = n as usize
+            if cnt <= tmp.len {
+              out_buf.extend_slice(tmp.slice(0, cnt))
+            }
+          } else if n == 0 {
+            out_open = false
+          } else {
+            let e = proc_last_errno()
+            if e != 4 {
+              out_open = false
+            }
+          }
+        }
+      }
+
+      if err_slot >= 0 {
+        let rev = proc_pollfd_revents(pfds, err_slot)
+        if rev != 0 {
+          let n = proc_posix_read(err_r, Ffi.buf_ptr(tmp), tmp.len)
+          if n > 0 {
+            let cnt = n as usize
+            if cnt <= tmp.len {
+              err_buf.extend_slice(tmp.slice(0, cnt))
+            }
+          } else if n == 0 {
+            err_open = false
+          } else {
+            let e = proc_last_errno()
+            if e != 4 {
+              err_open = false
+            }
+          }
+        }
+      }
+    }
+
+    proc_close_if_open(out_r)
+    proc_close_if_open(err_r)
+
+    let child = Child {
+      pid_val: pid,
+      waited: false,
+      exit_code: 0 as i32,
+      stdin_fd: -1 as i32,
+      stdout_fd: -1 as i32,
+      stderr_fd: -1 as i32,
+    }
+    let code = match child.wait() {
+      Ok(c) => c,
+      Err(e) => {
+        out_buf.free()
+        err_buf.free()
+        return Err(e)
+      }
+    }
+    Ok(CmdOutput {
+      status: code,
+      stdout: out_buf,
+      stderr: err_buf,
+    })
+  }
+
+  // Spawn child with piped stdin/stdout/stderr, multiplex non-blocking writes of `input` (POLLOUT)
+  // and reads of stdout/stderr (POLLIN) via `poll` to prevent pipe-buffer deadlock on arbitrarily
+  // large inputs (> 64 KiB), close stdin upon completion/EPIPE, drain stdout/stderr to EOF, and reap.
+  pub fn output_with_stdin(self, input: Slice<u8>) -> Result<CmdOutput, i32> with { Env, Ffi, Alloc } {
+    let p_in = proc_create_pipe()?
+    let in_r = proc_pipe_r(p_in)
+    let in_w = proc_pipe_w(p_in)
+    let p_out = match proc_create_pipe() {
+      Ok(p) => p,
+      Err(e) => {
+        proc_close_if_open(in_r)
+        proc_close_if_open(in_w)
+        return Err(e)
+      }
+    }
+    let out_r = proc_pipe_r(p_out)
+    let out_w = proc_pipe_w(p_out)
+    let p_err = match proc_create_pipe() {
+      Ok(p) => p,
+      Err(e) => {
+        proc_close_if_open(in_r)
+        proc_close_if_open(in_w)
+        proc_close_if_open(out_r)
+        proc_close_if_open(out_w)
+        return Err(e)
+      }
+    }
+    let err_r = proc_pipe_r(p_err)
+    let err_w = proc_pipe_w(p_err)
+
+    let pid = match self.spawn_inner(in_r, in_w, out_r, out_w, err_r, err_w) {
+      Ok(p) => p,
+      Err(e) => {
+        proc_close_if_open(in_r)
+        proc_close_if_open(in_w)
+        proc_close_if_open(out_r)
+        proc_close_if_open(out_w)
+        proc_close_if_open(err_r)
+        proc_close_if_open(err_w)
+        return Err(e)
+      }
+    }
+
+    // Close child ends in parent and prevent SIGPIPE termination if child closes stdin early.
+    proc_close_if_open(in_r)
+    proc_close_if_open(out_w)
+    proc_close_if_open(err_w)
+    proc_ignore_sigpipe()
+
+    let mut in_open = input.len > 0
+    if !in_open {
+      proc_close_if_open(in_w)
+    } else {
+      match proc_set_nonblocking(in_w, true) {
+        Ok(_) => {}
+        Err(e) => {
+          proc_close_if_open(in_w)
+          proc_close_if_open(out_r)
+          proc_close_if_open(err_r)
+          let ch = Child {
+            pid_val: pid,
+            waited: false,
+            exit_code: 0 as i32,
+            stdin_fd: -1 as i32,
+            stdout_fd: -1 as i32,
+            stderr_fd: -1 as i32,
+          }
+          let _ = ch.wait()
+          return Err(e)
+        }
+      }
+    }
+
+    match proc_set_nonblocking(out_r, true) {
+      Ok(_) => {}
+      Err(e) => {
+        if in_open {
+          proc_close_if_open(in_w)
+        }
+        proc_close_if_open(out_r)
+        proc_close_if_open(err_r)
+        let ch = Child {
+          pid_val: pid,
+          waited: false,
+          exit_code: 0 as i32,
+          stdin_fd: -1 as i32,
+          stdout_fd: -1 as i32,
+          stderr_fd: -1 as i32,
+        }
+        let _ = ch.wait()
+        return Err(e)
+      }
+    }
+
+    match proc_set_nonblocking(err_r, true) {
+      Ok(_) => {}
+      Err(e) => {
+        if in_open {
+          proc_close_if_open(in_w)
+        }
+        proc_close_if_open(out_r)
+        proc_close_if_open(err_r)
+        let ch = Child {
+          pid_val: pid,
+          waited: false,
+          exit_code: 0 as i32,
+          stdin_fd: -1 as i32,
+          stdout_fd: -1 as i32,
+          stderr_fd: -1 as i32,
+        }
+        let _ = ch.wait()
+        return Err(e)
+      }
+    }
+
+    let in_base = Ffi.slice_ptr(input)
+    let mut in_off: usize = 0
+    let mut out_open = true
+    let mut err_open = true
+    let mut out_buf = BufU8::new()
+    let mut err_buf = BufU8::new()
+    let tmp = BufU8::zeros(16384)
+    defer { tmp.free() }
+    let mut pfds = BufU8::zeros(24)
+    defer { pfds.free() }
+    let eagain = proc_eagain()
+
+    while in_open || out_open || err_open {
+      let mut nfds: u32 = 0
+      let mut in_slot: i32 = -1
+      let mut out_slot: i32 = -1
+      let mut err_slot: i32 = -1
+
+      if in_open {
+        proc_pollfd_set(inout pfds, nfds, in_w, 4)  // POLLOUT = 0x0004
+        in_slot = nfds as i32
+        nfds = nfds + 1
+      }
+      if out_open {
+        proc_pollfd_set(inout pfds, nfds, out_r, 1)  // POLLIN = 0x0001
+        out_slot = nfds as i32
+        nfds = nfds + 1
+      }
+      if err_open {
+        proc_pollfd_set(inout pfds, nfds, err_r, 1)  // POLLIN = 0x0001
+        err_slot = nfds as i32
+        nfds = nfds + 1
+      }
+
+      let prc = proc_posix_poll(Ffi.buf_ptr(pfds), nfds, -1 as i32)
+      if prc < 0 {
+        let e = proc_last_errno()
+        if e == 4 {
+          continue  // EINTR
+        }
+        break
+      }
+
+      if in_slot >= 0 {
+        let rev = proc_pollfd_revents(pfds, in_slot)
+        // POLLERR (0x0008) | POLLHUP (0x0010) | POLLNVAL (0x0020)
+        if (rev & 0x0038) != 0 {
+          proc_close_if_open(in_w)
+          in_open = false
+        } else if (rev & 0x0004) != 0 {
+          let rem = input.len - in_off
+          let chunk = if rem > 16384 { 16384 } else { rem }
+          let n = proc_posix_write(in_w, in_base + (in_off as u64), chunk)
+          if n > 0 {
+            in_off = in_off + (n as usize)
+            if in_off >= input.len {
+              proc_close_if_open(in_w)
+              in_open = false
+            }
+          } else if n == 0 {
+            proc_close_if_open(in_w)
+            in_open = false
+          } else {
+            let e = proc_last_errno()
+            if e != 4 && e != eagain {
+              // EPIPE or fatal write error: close stdin and finish draining outputs
+              proc_close_if_open(in_w)
+              in_open = false
+            }
+          }
+        }
+      }
+
+      if out_slot >= 0 {
+        let rev = proc_pollfd_revents(pfds, out_slot)
+        if rev != 0 {
+          let n = proc_posix_read(out_r, Ffi.buf_ptr(tmp), tmp.len)
+          if n > 0 {
+            let cnt = n as usize
+            if cnt <= tmp.len {
+              out_buf.extend_slice(tmp.slice(0, cnt))
+            }
+          } else if n == 0 {
+            out_open = false
+          } else {
+            let e = proc_last_errno()
+            if e != 4 && e != eagain {
+              out_open = false
+            }
+          }
+        }
+      }
+
+      if err_slot >= 0 {
+        let rev = proc_pollfd_revents(pfds, err_slot)
+        if rev != 0 {
+          let n = proc_posix_read(err_r, Ffi.buf_ptr(tmp), tmp.len)
+          if n > 0 {
+            let cnt = n as usize
+            if cnt <= tmp.len {
+              err_buf.extend_slice(tmp.slice(0, cnt))
+            }
+          } else if n == 0 {
+            err_open = false
+          } else {
+            let e = proc_last_errno()
+            if e != 4 && e != eagain {
+              err_open = false
+            }
+          }
+        }
+      }
+    }
+
+    if in_open {
+      proc_close_if_open(in_w)
+    }
+    proc_close_if_open(out_r)
+    proc_close_if_open(err_r)
+
+    let child = Child {
+      pid_val: pid,
+      waited: false,
+      exit_code: 0 as i32,
+      stdin_fd: -1 as i32,
+      stdout_fd: -1 as i32,
+      stderr_fd: -1 as i32,
+    }
+    let code = match child.wait() {
+      Ok(c) => c,
+      Err(e) => {
+        out_buf.free()
+        err_buf.free()
+        return Err(e)
+      }
+    }
+    Ok(CmdOutput {
+      status: code,
+      stdout: out_buf,
+      stderr: err_buf,
+    })
+  }
+}
+
+pub fn current_pid() -> i32 with { Env } {
+  proc_posix_getpid()
+}

@@ -1,0 +1,3179 @@
+// packages/safetensors/safetensors.fl
+// Zero-copy HuggingFace `.safetensors` parser/validator + sharded `model.safetensors.index.json` lookup.
+// 100% memory-safe using first-class `Buf<T>` (zero `provide { Unsafe }` blocks).
+// Compiles cleanly to native ARM64 Mach-O, x86-64 Linux ELF64, and WASM32.
+
+use "std/bytes.fl"
+use "std/json.fl"
+
+// ============================================================================
+// 1. HuggingFace Safetensors Dtypes
+// ============================================================================
+
+fn DTYPE_UNKNOWN() -> u64 { 0 }
+fn DTYPE_BOOL() -> u64 { 1 }
+fn DTYPE_U8() -> u64 { 2 }
+fn DTYPE_I8() -> u64 { 3 }
+fn DTYPE_F8_E5M2() -> u64 { 4 }
+fn DTYPE_F8_E4M3() -> u64 { 5 }
+fn DTYPE_I16() -> u64 { 6 }
+fn DTYPE_U16() -> u64 { 7 }
+fn DTYPE_F16() -> u64 { 8 }
+fn DTYPE_BF16() -> u64 { 9 }
+fn DTYPE_I32() -> u64 { 10 }
+fn DTYPE_U32() -> u64 { 11 }
+fn DTYPE_F32() -> u64 { 12 }
+fn DTYPE_I64() -> u64 { 13 }
+fn DTYPE_U64() -> u64 { 14 }
+fn DTYPE_F64() -> u64 { 15 }
+fn DTYPE_F8_E8M0() -> u64 { 16 }
+fn DTYPE_F8_E4M3FNUZ() -> u64 { 17 }
+fn DTYPE_F6_E2M3() -> u64 { 18 }
+fn DTYPE_F6_E3M2() -> u64 { 19 }
+fn DTYPE_F4() -> u64 { 20 }
+fn DTYPE_C64() -> u64 { 21 }
+
+fn dtype_bit_size(dt: u64) -> u64
+  ensures result == 0 || result == 4 || result == 6 || result == 8 || result == 16 || result == 32 || result == 64
+  ensures (dt == 1 || dt == 2 || dt == 3 || dt == 4 || dt == 5 || dt == 16 || dt == 17) => (result == 8)
+  ensures (dt == 6 || dt == 7 || dt == 8 || dt == 9) => (result == 16)
+  ensures (dt == 10 || dt == 11 || dt == 12) => (result == 32)
+  ensures (dt == 13 || dt == 14 || dt == 15 || dt == 21) => (result == 64)
+  ensures (dt == 18 || dt == 19) => (result == 6)
+  ensures (dt == 20) => (result == 4)
+  ensures (dt == 0 || dt > 21) => (result == 0)
+{
+  if dt == 1 || dt == 2 || dt == 3 || dt == 4 || dt == 5 || dt == 16 || dt == 17 {
+    return 8
+  }
+  if dt == 6 || dt == 7 || dt == 8 || dt == 9 {
+    return 16
+  }
+  if dt == 10 || dt == 11 || dt == 12 {
+    return 32
+  }
+  if dt == 13 || dt == 14 || dt == 15 || dt == 21 {
+    return 64
+  }
+  if dt == 18 || dt == 19 {
+    return 6
+  }
+  if dt == 20 {
+    return 4
+  }
+  0
+} proof {
+  omega
+}
+
+fn dtype_byte_size(dt: u64) -> usize {
+  let bits = dtype_bit_size(dt)
+  if bits >= 8 && (bits & 7) == 0 {
+    return (bits >> 3) as usize
+  }
+  0
+}
+
+fn st_check_bit_span(numel: u64, elem_bits: u64, span: u64) -> bool {
+  if elem_bits == 0 {
+    return false
+  }
+  let u64_max: u64 = 18446744073709551615
+  if elem_bits == 4 {
+    return (numel & 1) == 0 && (numel >> 1) == span
+  }
+  if elem_bits == 6 {
+    if (numel & 3) != 0 {
+      return false
+    }
+    let groups = numel >> 2
+    if groups > u64_max / 3 {
+      return false
+    }
+    return groups * 3 == span
+  }
+  if (elem_bits & 7) != 0 {
+    return false
+  }
+  let eb = elem_bits >> 3
+  if eb == 0 || numel > u64_max / eb {
+    return false
+  }
+  numel * eb == span
+}
+
+// Bijective byte-exact Safetensors dtype parser across all 21 HuggingFace dtypes:
+// proves `result == TAG <=> xs[off..off+len]` matches the exact ASCII byte sequence.
+fn st_dtype_at(xs: Slice<u8>, off: usize, len: usize) -> u64
+  ensures result <= 21
+  ensures (result == 1) => (off <= xs.len && len == 4 && 4 <= xs.len - off && xs[off] == 66 && xs[off + 1] == 79 && xs[off + 2] == 79 && xs[off + 3] == 76)
+  ensures (off <= xs.len && len == 4 && 4 <= xs.len - off && xs[off] == 66 && xs[off + 1] == 79 && xs[off + 2] == 79 && xs[off + 3] == 76) => (result == 1)
+  ensures (result == 2) => (off <= xs.len && len == 2 && 2 <= xs.len - off && xs[off] == 85 && xs[off + 1] == 56)
+  ensures (off <= xs.len && len == 2 && 2 <= xs.len - off && xs[off] == 85 && xs[off + 1] == 56) => (result == 2)
+  ensures (result == 3) => (off <= xs.len && len == 2 && 2 <= xs.len - off && xs[off] == 73 && xs[off + 1] == 56)
+  ensures (off <= xs.len && len == 2 && 2 <= xs.len - off && xs[off] == 73 && xs[off + 1] == 56) => (result == 3)
+  ensures (result == 4) => (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 56 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 53 && xs[off + 5] == 77 && xs[off + 6] == 50)
+  ensures (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 56 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 53 && xs[off + 5] == 77 && xs[off + 6] == 50) => (result == 4)
+  ensures (result == 5) => (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 56 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 52 && xs[off + 5] == 77 && xs[off + 6] == 51)
+  ensures (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 56 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 52 && xs[off + 5] == 77 && xs[off + 6] == 51) => (result == 5)
+  ensures (result == 6) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 73 && xs[off + 1] == 49 && xs[off + 2] == 54)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 73 && xs[off + 1] == 49 && xs[off + 2] == 54) => (result == 6)
+  ensures (result == 7) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 85 && xs[off + 1] == 49 && xs[off + 2] == 54)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 85 && xs[off + 1] == 49 && xs[off + 2] == 54) => (result == 7)
+  ensures (result == 8) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 49 && xs[off + 2] == 54)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 49 && xs[off + 2] == 54) => (result == 8)
+  ensures (result == 9) => (off <= xs.len && len == 4 && 4 <= xs.len - off && xs[off] == 66 && xs[off + 1] == 70 && xs[off + 2] == 49 && xs[off + 3] == 54)
+  ensures (off <= xs.len && len == 4 && 4 <= xs.len - off && xs[off] == 66 && xs[off + 1] == 70 && xs[off + 2] == 49 && xs[off + 3] == 54) => (result == 9)
+  ensures (result == 10) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 73 && xs[off + 1] == 51 && xs[off + 2] == 50)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 73 && xs[off + 1] == 51 && xs[off + 2] == 50) => (result == 10)
+  ensures (result == 11) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 85 && xs[off + 1] == 51 && xs[off + 2] == 50)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 85 && xs[off + 1] == 51 && xs[off + 2] == 50) => (result == 11)
+  ensures (result == 12) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 51 && xs[off + 2] == 50)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 51 && xs[off + 2] == 50) => (result == 12)
+  ensures (result == 13) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 73 && xs[off + 1] == 54 && xs[off + 2] == 52)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 73 && xs[off + 1] == 54 && xs[off + 2] == 52) => (result == 13)
+  ensures (result == 14) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 85 && xs[off + 1] == 54 && xs[off + 2] == 52)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 85 && xs[off + 1] == 54 && xs[off + 2] == 52) => (result == 14)
+  ensures (result == 15) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 54 && xs[off + 2] == 52)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 54 && xs[off + 2] == 52) => (result == 15)
+  ensures (result == 16) => (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 56 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 56 && xs[off + 5] == 77 && xs[off + 6] == 48)
+  ensures (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 56 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 56 && xs[off + 5] == 77 && xs[off + 6] == 48) => (result == 16)
+  ensures (result == 17) => (off <= xs.len && len == 11 && 11 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 56 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 52 && xs[off + 5] == 77 && xs[off + 6] == 51 && xs[off + 7] == 70 && xs[off + 8] == 78 && xs[off + 9] == 85 && xs[off + 10] == 90)
+  ensures (off <= xs.len && len == 11 && 11 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 56 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 52 && xs[off + 5] == 77 && xs[off + 6] == 51 && xs[off + 7] == 70 && xs[off + 8] == 78 && xs[off + 9] == 85 && xs[off + 10] == 90) => (result == 17)
+  ensures (result == 18) => (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 54 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 50 && xs[off + 5] == 77 && xs[off + 6] == 51)
+  ensures (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 54 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 50 && xs[off + 5] == 77 && xs[off + 6] == 51) => (result == 18)
+  ensures (result == 19) => (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 54 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 51 && xs[off + 5] == 77 && xs[off + 6] == 50)
+  ensures (off <= xs.len && len == 7 && 7 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 54 && xs[off + 2] == 95 && xs[off + 3] == 69 && xs[off + 4] == 51 && xs[off + 5] == 77 && xs[off + 6] == 50) => (result == 19)
+  ensures (result == 20) => (off <= xs.len && len == 2 && 2 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 52)
+  ensures (off <= xs.len && len == 2 && 2 <= xs.len - off && xs[off] == 70 && xs[off + 1] == 52) => (result == 20)
+  ensures (result == 21) => (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 67 && xs[off + 1] == 54 && xs[off + 2] == 52)
+  ensures (off <= xs.len && len == 3 && 3 <= xs.len - off && xs[off] == 67 && xs[off + 1] == 54 && xs[off + 2] == 52) => (result == 21)
+{
+  if off > xs.len || len > xs.len - off {
+    return 0
+  }
+  if len == 4 {
+    let b0 = xs[off]
+    if b0 == 66 {
+      let b1 = xs[off + 1]
+      if b1 == 70 && xs[off + 2] == 49 && xs[off + 3] == 54 {
+        return 9
+      }
+      if b1 == 79 && xs[off + 2] == 79 && xs[off + 3] == 76 {
+        return 1
+      }
+    }
+    return 0
+  }
+  if len == 3 {
+    let b0 = xs[off]
+    let b1 = xs[off + 1]
+    let b2 = xs[off + 2]
+    if b0 == 70 {
+      if b1 == 51 && b2 == 50 { return 12 }
+      if b1 == 49 && b2 == 54 { return 8 }
+      if b1 == 54 && b2 == 52 { return 15 }
+      return 0
+    }
+    if b0 == 73 {
+      if b1 == 51 && b2 == 50 { return 10 }
+      if b1 == 54 && b2 == 52 { return 13 }
+      if b1 == 49 && b2 == 54 { return 6 }
+      return 0
+    }
+    if b0 == 85 {
+      if b1 == 51 && b2 == 50 { return 11 }
+      if b1 == 54 && b2 == 52 { return 14 }
+      if b1 == 49 && b2 == 54 { return 7 }
+      return 0
+    }
+    if b0 == 67 && b1 == 54 && b2 == 52 {
+      return 21
+    }
+    return 0
+  }
+  if len == 7 {
+    if xs[off] == 70 && xs[off + 2] == 95 && xs[off + 3] == 69 {
+      let b1 = xs[off + 1]
+      let b4 = xs[off + 4]
+      let b5 = xs[off + 5]
+      let b6 = xs[off + 6]
+      if b1 == 56 {
+        if b4 == 52 && b5 == 77 && b6 == 51 { return 5 }
+        if b4 == 53 && b5 == 77 && b6 == 50 { return 4 }
+        if b4 == 56 && b5 == 77 && b6 == 48 { return 16 }
+      }
+      if b1 == 54 {
+        if b4 == 50 && b5 == 77 && b6 == 51 { return 18 }
+        if b4 == 51 && b5 == 77 && b6 == 50 { return 19 }
+      }
+    }
+    return 0
+  }
+  if len == 11 {
+    if xs[off] == 70 && xs[off + 1] == 56 && xs[off + 2] == 95 && xs[off + 3] == 69
+      && xs[off + 4] == 52 && xs[off + 5] == 77 && xs[off + 6] == 51
+      && xs[off + 7] == 70 && xs[off + 8] == 78 && xs[off + 9] == 85 && xs[off + 10] == 90
+    {
+      return 17
+    }
+    return 0
+  }
+  if len == 2 {
+    let b0 = xs[off]
+    let b1 = xs[off + 1]
+    if b1 == 56 {
+      if b0 == 85 { return 2 }
+      if b0 == 73 { return 3 }
+    }
+    if b0 == 70 && b1 == 52 {
+      return 20
+    }
+    return 0
+  }
+  0
+} proof {
+  omega
+}
+
+// Packs `(elem_bits << 13) | (dtype << 5) | quoted_len` (0 on error).
+fn st_parse_quoted_dtype(xs: Slice<u8>, pos: usize) -> u64 {
+  if pos >= xs.len || xs[pos] != b'"' {
+    return 0
+  }
+  let end = st_scan_string_end_short(xs, pos)
+  if end >= xs.len {
+    return 0
+  }
+  let raw_len = end - (pos + 1)
+  let quoted_len = end - pos + 1
+  if quoted_len > 31 {
+    return 0
+  }
+  let dt = st_dtype_at(xs, pos + 1, raw_len)
+  if dt == 0 {
+    return 0
+  }
+  let bits = dtype_bit_size(dt)
+  (bits << 13) | (dt << 5) | (quoted_len as u64)
+}
+
+fn dtype_from_slice(s: Slice<u8>) -> u64 {
+  st_dtype_at(s, 0, s.len)
+}
+
+fn dtype_name(dt: u64) -> Slice<u8> {
+  if dt == 1 { return "BOOL" }
+  if dt == 2 { return "U8" }
+  if dt == 3 { return "I8" }
+  if dt == 4 { return "F8_E5M2" }
+  if dt == 5 { return "F8_E4M3" }
+  if dt == 6 { return "I16" }
+  if dt == 7 { return "U16" }
+  if dt == 8 { return "F16" }
+  if dt == 9 { return "BF16" }
+  if dt == 10 { return "I32" }
+  if dt == 11 { return "U32" }
+  if dt == 12 { return "F32" }
+  if dt == 13 { return "I64" }
+  if dt == 14 { return "U64" }
+  if dt == 15 { return "F64" }
+  if dt == 16 { return "F8_E8M0" }
+  if dt == 17 { return "F8_E4M3FNUZ" }
+  if dt == 18 { return "F6_E2M3" }
+  if dt == 19 { return "F6_E3M2" }
+  if dt == 20 { return "F4" }
+  if dt == 21 { return "C64" }
+  "UNKNOWN"
+}
+
+// ============================================================================
+// 2. Public Types
+// ============================================================================
+
+struct TensorInfo {
+  name_off: usize,
+  name_len: usize,
+  dtype: u64,
+  ndim: usize,
+  shape_off: usize,
+  dim0: u64,
+  dim1: u64,
+  dim2: u64,
+  dim3: u64,
+  data_start: u64,
+  data_end: u64,
+  ok: bool,
+}
+
+fn tensor_info_none() -> TensorInfo {
+  TensorInfo {
+    name_off: 0,
+    name_len: 0,
+    dtype: 0,
+    ndim: 0,
+    shape_off: 0,
+    dim0: 0,
+    dim1: 0,
+    dim2: 0,
+    dim3: 0,
+    data_start: 0,
+    data_end: 0,
+    ok: false,
+  }
+}
+
+// Owned Safetensors index table.
+// Enforces deterministic cleanup via `st_free(move st)` at compile time (linear struct).
+// - `entries`: flat `Buf<u64>` of 4-word packed tensor records:
+//     [0] (name_off << 32) | name_len
+//     [1] (shape_off << 35) | (ndim << 6) | dtype
+//     [2] data_start
+//     [3] data_end
+// - `shapes`:  flat `Buf<u64>` of dimensions supporting arbitrary tensor rank
+// - `names`:   flat `Buf<u8>` byte arena of tensor names
+// - `hash`:    open-addressing linear-probing hash table (`Buf<u64>`) storing
+//              `(hash_hi32 << 32) | (tensor_idx + 1)`, 0 = empty
+linear struct SafeTensors {
+  valid: bool,
+  header_len: u64,
+  data_base: u64,
+  data_len: u64,
+  count: usize,
+  prev_end: u64,
+  is_sorted: bool,
+  entries: Buf<u64>,
+  shapes: Buf<u64>,
+  names: Buf<u8>,
+  hash: Buf<u64>,
+}
+
+// ============================================================================
+// 3. Low-level Slice & Strict JSON Cursor Helpers (pure, zero-copy)
+// ============================================================================
+
+fn st_skip_ws_slow(xs: Slice<u8>, pos: usize) -> usize
+  ensures (pos <= xs.len) => (
+    result >= pos && result <= xs.len
+    && (forall k in pos..result: xs[k] == 32 || xs[k] == 10 || xs[k] == 13 || xs[k] == 9)
+    && ((result < xs.len) => (xs[result] != 32 && xs[result] != 10 && xs[result] != 13 && xs[result] != 9))
+  )
+{
+  let mut i = pos
+  let n = xs.len
+  while i < n
+    invariant (pos <= n) => (pos <= i && i <= n && n == xs.len)
+    invariant (pos <= n) => (forall k in pos..i: xs[k] == 32 || xs[k] == 10 || xs[k] == 13 || xs[k] == 9)
+    decreases n - i
+  {
+    let b = xs[i]
+    if b > 32 {
+      return i
+    }
+    if b != 32 && b != 10 && b != 13 && b != 9 {
+      return i
+    }
+    i = i + 1
+  }
+  i
+} proof {
+  omega
+}
+
+// Byte-exact Safetensors 8-byte little-endian header length parser (soundness + completeness):
+// returns `0` on invalid framing, or exact `raw[0] + raw[1]*256 + ... + raw[7]*2^56` in `2..=100_000_000`.
+pub fn st_parse_header_frame(raw: Slice<u8>) -> u64
+  ensures result == 0 || (result >= 2 && result <= 100000000)
+  ensures (result > 0) => (
+    raw.len >= 8
+    && result == raw.load_u64_le(0)
+    && result == (raw[0] as u64) + (raw[1] as u64) * 256 + (raw[2] as u64) * 65536 + (raw[3] as u64) * 16777216 + (raw[4] as u64) * 4294967296 + (raw[5] as u64) * 1099511627776 + (raw[6] as u64) * 281474976710656 + (raw[7] as u64) * 72057594037927936
+    && 8 + result <= raw.len
+  )
+  ensures (
+    raw.len >= 8
+    && raw.load_u64_le(0) >= 2
+    && raw.load_u64_le(0) <= 100000000
+    && 8 + raw.load_u64_le(0) <= raw.len
+  ) => (result == raw.load_u64_le(0))
+{
+  if raw.len < 8 {
+    return 0
+  }
+  let b0: u64 = raw[0] as u64
+  let b1: u64 = raw[1] as u64
+  let b2: u64 = raw[2] as u64
+  let b3: u64 = raw[3] as u64
+  let b4: u64 = raw[4] as u64
+  let b5: u64 = raw[5] as u64
+  let b6: u64 = raw[6] as u64
+  let b7: u64 = raw[7] as u64
+  let hdr_len = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936
+  if hdr_len < 2 || hdr_len > 100000000 {
+    return 0
+  }
+  if hdr_len > raw.len - 8 {
+    return 0
+  }
+  hdr_len
+} proof {
+  omega
+}
+
+// Canonical recursive base-10 specification of ASCII digits `'0'..'9'` in `xs[lo..lo+n]`.
+pub spec fn st_dec_digits_val(xs: Slice<u8>, lo: usize, n: usize) -> u64
+  requires lo <= xs.len && n <= xs.len - lo
+  requires forall k in lo..lo + n: xs[k] >= 48 && xs[k] <= 57
+  decreases n
+{
+  if n == 0 {
+    0
+  } else {
+    (st_dec_digits_val(xs, lo, n - 1) % 1844674407370955161) * 10 + ((xs[lo + n - 1] - 48) as u64)
+  }
+}
+
+// Verified strict JSON unsigned decimal integer span scanner (rejects leading zeros, soundness + completeness).
+pub fn st_scan_dec_end(xs: Slice<u8>, start: usize) -> usize
+  requires start <= xs.len
+  ensures result >= start && result <= xs.len
+  ensures (result > start) => (
+    (forall k in start..result: xs[k] >= 48 && xs[k] <= 57)
+    && ((result < xs.len) => (xs[result] < 48 || xs[result] > 57))
+    && ((result > start + 1) => (xs[start] != 48))
+  )
+  ensures (
+    start < xs.len
+    && xs[start] >= 48 && xs[start] <= 57
+    && ((xs[start] == 48 && start + 1 < xs.len) => (xs[start + 1] < 48 || xs[start + 1] > 57))
+  ) => (result > start)
+{
+  let n = xs.len
+  if start >= n {
+    return start
+  }
+  let first = xs[start]
+  if first < 48 || first > 57 {
+    return start
+  }
+  if first == 48 {
+    if start + 1 < n {
+      let nxt = xs[start + 1]
+      if nxt >= 48 && nxt <= 57 {
+        return start
+      }
+    }
+    return start + 1
+  }
+  let mut i: usize = start + 1
+  while i < n
+    invariant start + 1 <= i && i <= n && n == xs.len
+    invariant xs[start] >= 49 && xs[start] <= 57
+    invariant forall k in start..i: xs[k] >= 48 && xs[k] <= 57
+    decreases n - i
+  {
+    let b = xs[i]
+    if b < 48 || b > 57 {
+      return i
+    }
+    i = i + 1
+  }
+  i
+} proof {
+  omega
+}
+
+// Verified `u64` overflow-freeness predicate for decimal digit span `xs[lo..lo+len]` (soundness + completeness).
+pub fn st_dec_fits_u64(xs: Slice<u8>, lo: usize, len: usize) -> u64
+  requires len >= 1 && lo <= xs.len && len <= xs.len - lo
+  requires forall k in lo..lo + len: xs[k] >= 48 && xs[k] <= 57
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    forall j in 0..len:
+      st_dec_digits_val(xs, lo, j) < 1844674407370955161
+      || (st_dec_digits_val(xs, lo, j) == 1844674407370955161 && j + 1 == len && xs[lo + j] <= 53)
+  )
+  ensures (
+    forall j in 0..len:
+      st_dec_digits_val(xs, lo, j) < 1844674407370955161
+      || (st_dec_digits_val(xs, lo, j) == 1844674407370955161 && j + 1 == len && xs[lo + j] <= 53)
+  ) => (result == 1)
+{
+  let max_div10: u64 = 1844674407370955161
+  let mut acc: u64 = 0
+  let mut k: usize = 0
+  while k < len
+    invariant k <= len && lo <= xs.len && len <= xs.len - lo
+    invariant (k < len) => (acc == st_dec_digits_val(xs, lo, k))
+    invariant forall j in 0..k:
+      st_dec_digits_val(xs, lo, j) < max_div10
+      || (st_dec_digits_val(xs, lo, j) == max_div10 && j + 1 == len && xs[lo + j] <= 53)
+    decreases len - k
+  {
+    let b = xs[lo + k]
+    let d: u64 = (b - 48) as u64
+    if acc > max_div10 {
+      return 0
+    }
+    if acc == max_div10 {
+      if k + 1 < len || d > 5 {
+        return 0
+      }
+      k = k + 1
+    } else {
+      assert acc < max_div10
+      assert acc % max_div10 == acc
+      acc = acc * 10 + d
+      k = k + 1
+    }
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified byte-exact base-10 `u64` parser covering ALL values `0..=18446744073709551615`.
+pub fn st_parse_dec_exact(xs: Slice<u8>, lo: usize, len: usize) -> u64
+  requires len >= 1 && lo <= xs.len && len <= xs.len - lo
+  requires forall k in lo..lo + len: xs[k] >= 48 && xs[k] <= 57
+  requires forall j in 0..len:
+    st_dec_digits_val(xs, lo, j) < 1844674407370955161
+    || (st_dec_digits_val(xs, lo, j) == 1844674407370955161 && j + 1 == len && xs[lo + j] <= 53)
+  ensures result == st_dec_digits_val(xs, lo, len - 1) * 10 + ((xs[lo + len - 1] - 48) as u64)
+  ensures (st_dec_digits_val(xs, lo, len - 1) < 1844674407370955161) => (result == st_dec_digits_val(xs, lo, len))
+{
+  let max_div10: u64 = 1844674407370955161
+  let mut acc: u64 = 0
+  let mut k: usize = 0
+  while k < len - 1
+    invariant k <= len - 1 && len >= 1 && lo <= xs.len && len <= xs.len - lo
+    invariant acc == st_dec_digits_val(xs, lo, k)
+    decreases (len - 1) - k
+  {
+    let d: u64 = (xs[lo + k] - 48) as u64
+    assert k + 1 < len
+    assert acc < max_div10
+    assert acc % max_div10 == acc
+    acc = acc * 10 + d
+    k = k + 1
+  }
+  let last_d: u64 = (xs[lo + len - 1] - 48) as u64
+  assert acc == st_dec_digits_val(xs, lo, len - 1)
+  assert acc < max_div10 || (acc == max_div10 && last_d <= 5)
+  acc * 10 + last_d
+} proof {
+  omega
+}
+
+// Canonical recursive specification of the maximal contiguous ASCII-digit end position `>= pos`.
+pub spec fn st_dec_span_end(xs: Slice<u8>, pos: usize) -> usize
+  requires pos <= xs.len
+  decreases xs.len - pos
+{
+  if pos < xs.len && xs[pos] >= 48 && xs[pos] <= 57 {
+    st_dec_span_end(xs, pos + 1)
+  } else {
+    pos
+  }
+}
+
+// Verified maximal ASCII-digit span scanner proved equal to `st_dec_span_end(xs, start)`.
+pub fn st_scan_dec_span_end(xs: Slice<u8>, start: usize) -> usize
+  requires start <= xs.len
+  ensures result == st_dec_span_end(xs, start)
+  ensures result >= start && result <= xs.len
+  ensures forall k in start..result: xs[k] >= 48 && xs[k] <= 57
+  ensures (result < xs.len) => (xs[result] < 48 || xs[result] > 57)
+{
+  let n = xs.len
+  let mut i = start
+  while i < n
+    invariant start <= i && i <= n && n == xs.len
+    invariant forall k in start..i: xs[k] >= 48 && xs[k] <= 57
+    invariant st_dec_span_end(xs, start) == st_dec_span_end(xs, i)
+    decreases n - i
+  {
+    let b = xs[i]
+    if b < 48 || b > 57 {
+      return i
+    }
+    i = i + 1
+  }
+  i
+} proof {
+  omega
+}
+
+// Verified total entrypoint checking whether `xs[start..]` begins with a valid non-overflowing
+// strict JSON unsigned decimal integer (no leading zeros, fits in `u64`, soundness + completeness).
+pub fn st_parse_dec_u64_ok(xs: Slice<u8>, start: usize) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    start < xs.len
+    && xs[start] >= 48 && xs[start] <= 57
+    && ((xs[start] == 48 && start + 1 < xs.len) => (xs[start + 1] < 48 || xs[start + 1] > 57))
+    && st_dec_span_end(xs, start) > start
+    && st_dec_span_end(xs, start) <= xs.len
+    && (forall k in start..st_dec_span_end(xs, start): xs[k] >= 48 && xs[k] <= 57)
+    && ((st_dec_span_end(xs, start) < xs.len) => (xs[st_dec_span_end(xs, start)] < 48 || xs[st_dec_span_end(xs, start)] > 57))
+    && ((st_dec_span_end(xs, start) > start + 1) => (xs[start] != 48))
+    && (forall j in 0..st_dec_span_end(xs, start) - start:
+      st_dec_digits_val(xs, start, j) < 1844674407370955161
+      || (st_dec_digits_val(xs, start, j) == 1844674407370955161 && j + 1 == st_dec_span_end(xs, start) - start && xs[start + j] <= 53))
+  )
+  ensures (
+    start < xs.len
+    && xs[start] >= 48 && xs[start] <= 57
+    && ((xs[start] == 48 && start + 1 < xs.len) => (xs[start + 1] < 48 || xs[start + 1] > 57))
+    && (forall k in start..st_dec_span_end(xs, start): xs[k] >= 48 && xs[k] <= 57)
+    && (forall j in 0..st_dec_span_end(xs, start) - start:
+      st_dec_digits_val(xs, start, j) < 1844674407370955161
+      || (st_dec_digits_val(xs, start, j) == 1844674407370955161 && j + 1 == st_dec_span_end(xs, start) - start && xs[start + j] <= 53))
+  ) => (result == 1)
+{
+  if start >= xs.len {
+    return 0
+  }
+  let first = xs[start]
+  if first < 48 || first > 57 {
+    return 0
+  }
+  if first == 48 && start + 1 < xs.len {
+    let nxt = xs[start + 1]
+    if nxt >= 48 && nxt <= 57 {
+      return 0
+    }
+  }
+  let end = st_scan_dec_span_end(xs, start)
+  st_dec_fits_u64(xs, start, end - start)
+} proof {
+  omega
+}
+
+// Verified total entrypoint returning the exact base-10 `u64` value of the strict JSON decimal
+// integer starting at `start` when valid and fitting in `u64`, and `0` otherwise.
+pub fn st_parse_dec_u64_val(xs: Slice<u8>, start: usize) -> u64
+  ensures (start >= xs.len) => (result == 0)
+  ensures (start < xs.len && (xs[start] < 48 || xs[start] > 57)) => (result == 0)
+  ensures (start + 1 < xs.len && xs[start] == 48 && xs[start + 1] >= 48 && xs[start + 1] <= 57) => (result == 0)
+  ensures (
+    start < xs.len
+    && xs[start] >= 48 && xs[start] <= 57
+    && ((xs[start] == 48 && start + 1 < xs.len) => (xs[start + 1] < 48 || xs[start + 1] > 57))
+  ) => (
+    st_dec_span_end(xs, start) > start
+    && st_dec_span_end(xs, start) <= xs.len
+    && (forall k in start..st_dec_span_end(xs, start): xs[k] >= 48 && xs[k] <= 57)
+    && ((st_dec_span_end(xs, start) < xs.len) => (xs[st_dec_span_end(xs, start)] < 48 || xs[st_dec_span_end(xs, start)] > 57))
+    && ((st_dec_span_end(xs, start) > start + 1) => (xs[start] != 48))
+    && (
+      (forall j in 0..st_dec_span_end(xs, start) - start:
+        st_dec_digits_val(xs, start, j) < 1844674407370955161
+        || (st_dec_digits_val(xs, start, j) == 1844674407370955161 && j + 1 == st_dec_span_end(xs, start) - start && xs[start + j] <= 53))
+      => (result == st_dec_digits_val(xs, start, st_dec_span_end(xs, start) - start - 1) * 10 + ((xs[st_dec_span_end(xs, start) - 1] - 48) as u64))
+    )
+    && (
+      forall j in 0..st_dec_span_end(xs, start) - start:
+        (
+          st_dec_digits_val(xs, start, j) > 1844674407370955161
+          || (st_dec_digits_val(xs, start, j) == 1844674407370955161 && (j + 1 < st_dec_span_end(xs, start) - start || xs[start + j] > 53))
+        ) => (result == 0)
+    )
+  )
+{
+  if start >= xs.len {
+    return 0
+  }
+  let first = xs[start]
+  if first < 48 || first > 57 {
+    return 0
+  }
+  if first == 48 && start + 1 < xs.len {
+    let nxt = xs[start + 1]
+    if nxt >= 48 && nxt <= 57 {
+      return 0
+    }
+  }
+  let end = st_scan_dec_span_end(xs, start)
+  let len = end - start
+  if st_dec_fits_u64(xs, start, len) == 0 {
+    return 0
+  }
+  st_parse_dec_exact(xs, start, len)
+} proof {
+  omega
+}
+
+// Verified byte-exact decimal integer field check tying `val` directly to ASCII digits `xs[lo..hi]`.
+@inline
+pub fn st_verify_dec_field_bytes(xs: Slice<u8>, lo: usize, hi: usize, val: u64) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    lo < hi
+    && hi <= xs.len
+    && (forall k in lo..hi: xs[k] >= 48 && xs[k] <= 57)
+    && ((hi > lo + 1) => (xs[lo] != 48))
+    && val == st_dec_digits_val(xs, lo, hi - lo - 1) * 10 + ((xs[hi - 1] - 48) as u64)
+  )
+{
+  if lo >= hi || hi > xs.len {
+    return 0
+  }
+  let len = hi - lo
+  if len > 1 && xs[lo] == 48 {
+    return 0
+  }
+  let max_div10: u64 = 1844674407370955161
+  let mut acc: u64 = 0
+  let mut k: usize = 0
+  while k < len - 1
+    invariant k <= len - 1 && len == hi - lo && len >= 1 && lo <= xs.len && len <= xs.len - lo
+    invariant forall j in lo..lo + k: xs[j] >= 48 && xs[j] <= 57
+    invariant acc == st_dec_digits_val(xs, lo, k)
+    decreases (len - 1) - k
+  {
+    let b = xs[lo + k]
+    if b < 48 || b > 57 {
+      return 0
+    }
+    if acc >= max_div10 {
+      return 0
+    }
+    let d: u64 = (b - 48) as u64
+    assert acc % max_div10 == acc
+    acc = acc * 10 + d
+    k = k + 1
+  }
+  let last_b = xs[hi - 1]
+  if last_b < 48 || last_b > 57 {
+    return 0
+  }
+  let last_d: u64 = (last_b - 48) as u64
+  if acc > max_div10 || (acc == max_div10 && last_d > 5) {
+    return 0
+  }
+  if acc * 10 + last_d != val {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified JSON header `{ ... }` framing gate (soundness + completeness):
+// proves exact `{` and `}` positions and that only JSON whitespace surrounds them.
+pub fn st_verify_header_open_close(header: Slice<u8>, open_pos: usize, close_pos: usize) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    open_pos < close_pos
+    && close_pos < header.len
+    && header[open_pos] == 123
+    && header[close_pos] == 125
+    && (forall k in 0..open_pos: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && (forall k in close_pos + 1..header.len: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+  )
+  ensures (
+    open_pos < close_pos
+    && close_pos < header.len
+    && header[open_pos] == 123
+    && header[close_pos] == 125
+    && (forall k in 0..open_pos: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && (forall k in close_pos + 1..header.len: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+  ) => (result == 1)
+{
+  if open_pos >= close_pos || close_pos >= header.len {
+    return 0
+  }
+  let p0 = st_skip_ws_slow(header, 0)
+  if p0 != open_pos {
+    return 0
+  }
+  if header[open_pos] != 123 || header[close_pos] != 125 {
+    return 0
+  }
+  let p_end = st_skip_ws_slow(header, close_pos + 1)
+  if p_end != header.len {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified single-pass compact JSON `"plain_key":` scanner (no escapes, no whitespace before `:`):
+// proves exact opening/closing `"`, no control chars or `\`/`"` inside key, and immediate `:`
+// in a single pass (eliminating redundant key scans and backslash scans on the common path).
+@inline
+pub fn st_scan_plain_key_colon(header: Slice<u8>, open_q: usize, inout close_q: usize) -> usize
+  ensures result == 0 || (open_q < close_q && close_q + 1 == result && result < header.len)
+  ensures (result > 0) => (
+    open_q < close_q
+    && close_q + 1 == result
+    && result < header.len
+    && header[open_q] == 34
+    && header[close_q] == 34
+    && (forall k in open_q + 1..close_q: header[k] >= 32 && header[k] != 34 && header[k] != 92)
+    && header[result] == 58
+  )
+{
+  let n = header.len
+  if open_q >= n || header[open_q] != 34 {
+    return 0
+  }
+  let mut i = open_q + 1
+  while i < n
+    invariant open_q + 1 <= i && i <= n && n == header.len
+    invariant forall k in open_q + 1..i: header[k] >= 32 && header[k] != 34 && header[k] != 92
+    decreases n - i
+  {
+    let b = header[i]
+    if b == 34 {
+      if i + 1 < n && header[i + 1] == 58 {
+        close_q = i
+        return i + 1
+      }
+      return 0
+    }
+    if b < 32 || b == 92 {
+      return 0
+    }
+    i = i + 1
+  }
+  0
+} proof {
+  omega
+}
+
+// Verified JSON `"key" :` span gate (soundness + completeness):
+// proves exact opening/closing quote positions, no control chars inside key, whitespace, and `:` position.
+@inline
+pub fn st_verify_key_colon_span(header: Slice<u8>, open_q: usize, close_q: usize, colon_pos: usize) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    open_q < close_q
+    && close_q < colon_pos
+    && colon_pos < header.len
+    && header[open_q] == 34
+    && header[close_q] == 34
+    && (forall k in open_q + 1..close_q: header[k] >= 32)
+    && (forall k in close_q + 1..colon_pos: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && header[colon_pos] == 58
+  )
+  ensures (
+    open_q < close_q
+    && close_q < colon_pos
+    && colon_pos < header.len
+    && header[open_q] == 34
+    && header[close_q] == 34
+    && (forall k in open_q + 1..close_q: header[k] >= 32)
+    && (forall k in close_q + 1..colon_pos: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && header[colon_pos] == 58
+  ) => (result == 1)
+{
+  if open_q >= close_q || close_q >= colon_pos || colon_pos >= header.len {
+    return 0
+  }
+  if header[open_q] != 34 || header[close_q] != 34 {
+    return 0
+  }
+  let mut i = open_q + 1
+  while i < close_q
+    invariant open_q + 1 <= i && i <= close_q && close_q < header.len
+    invariant forall k in open_q + 1..i: header[k] >= 32
+    decreases close_q - i
+  {
+    if header[i] < 32 {
+      return 0
+    }
+    i = i + 1
+  }
+  let p_col = if close_q + 1 == colon_pos { colon_pos } else { st_skip_ws_slow(header, close_q + 1) }
+  if p_col != colon_pos || header[colon_pos] != 58 {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified JSON `data_offsets: [start, end]` byte-exactness gate:
+// ties `start_val` and `end_val` directly to `[`, `,`, `]`, surrounding whitespace, and exact ASCII digits in `header`.
+@inline
+pub fn st_verify_data_offsets_bytes(
+  header: Slice<u8>,
+  open_br: usize,
+  s_lo: usize,
+  s_hi: usize,
+  start_val: u64,
+  comma_pos: usize,
+  e_lo: usize,
+  e_hi: usize,
+  end_val: u64,
+  close_br: usize
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    open_br < s_lo && s_lo < s_hi && s_hi <= comma_pos
+    && comma_pos < e_lo && e_lo < e_hi && e_hi <= close_br && close_br < header.len
+    && header[open_br] == 91
+    && (forall k in open_br + 1..s_lo: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && (forall k in s_lo..s_hi: header[k] >= 48 && header[k] <= 57)
+    && ((s_hi > s_lo + 1) => (header[s_lo] != 48))
+    && start_val == st_dec_digits_val(header, s_lo, s_hi - s_lo - 1) * 10 + ((header[s_hi - 1] - 48) as u64)
+    && (forall k in s_hi..comma_pos: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && header[comma_pos] == 44
+    && (forall k in comma_pos + 1..e_lo: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && (forall k in e_lo..e_hi: header[k] >= 48 && header[k] <= 57)
+    && ((e_hi > e_lo + 1) => (header[e_lo] != 48))
+    && end_val == st_dec_digits_val(header, e_lo, e_hi - e_lo - 1) * 10 + ((header[e_hi - 1] - 48) as u64)
+    && (forall k in e_hi..close_br: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && header[close_br] == 93
+  )
+{
+  if open_br >= s_lo || s_lo >= s_hi || s_hi > comma_pos || comma_pos >= e_lo || e_lo >= e_hi || e_hi > close_br || close_br >= header.len {
+    return 0
+  }
+  if header[open_br] != 91 || header[comma_pos] != 44 || header[close_br] != 93 {
+    return 0
+  }
+  if open_br + 1 != s_lo {
+    if st_skip_ws_slow(header, open_br + 1) != s_lo {
+      return 0
+    }
+  }
+  if st_verify_dec_field_bytes(header, s_lo, s_hi, start_val) == 0 {
+    return 0
+  }
+  if s_hi != comma_pos {
+    if st_skip_ws_slow(header, s_hi) != comma_pos {
+      return 0
+    }
+  }
+  if comma_pos + 1 != e_lo {
+    if st_skip_ws_slow(header, comma_pos + 1) != e_lo {
+      return 0
+    }
+  }
+  if st_verify_dec_field_bytes(header, e_lo, e_hi, end_val) == 0 {
+    return 0
+  }
+  if e_hi != close_br {
+    if st_skip_ws_slow(header, e_hi) != close_br {
+      return 0
+    }
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified JSON `shape: []` (0D scalar) byte-exactness gate:
+// ties empty shape array directly to `[`, `]`, and intervening JSON whitespace in `header`.
+pub fn st_verify_shape_empty_bytes(header: Slice<u8>, open_br: usize, close_br: usize) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    open_br < close_br
+    && close_br < header.len
+    && header[open_br] == 91
+    && (forall k in open_br + 1..close_br: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && header[close_br] == 93
+  )
+{
+  if open_br >= close_br || close_br >= header.len {
+    return 0
+  }
+  if header[open_br] != 91 || header[close_br] != 93 {
+    return 0
+  }
+  if st_skip_ws_slow(header, open_br + 1) != close_br {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified JSON `shape: [d0]` (1D) byte-exactness gate:
+// ties `d0_val` directly to `[`, `]`, surrounding whitespace, and exact ASCII digits in `header`.
+@inline
+pub fn st_verify_shape_1d_bytes(
+  header: Slice<u8>,
+  open_br: usize,
+  d0_lo: usize,
+  d0_hi: usize,
+  d0_val: u64,
+  close_br: usize
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    open_br < d0_lo && d0_lo < d0_hi && d0_hi <= close_br && close_br < header.len
+    && header[open_br] == 91
+    && (forall k in open_br + 1..d0_lo: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && (forall k in d0_lo..d0_hi: header[k] >= 48 && header[k] <= 57)
+    && ((d0_hi > d0_lo + 1) => (header[d0_lo] != 48))
+    && d0_val == st_dec_digits_val(header, d0_lo, d0_hi - d0_lo - 1) * 10 + ((header[d0_hi - 1] - 48) as u64)
+    && (forall k in d0_hi..close_br: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && header[close_br] == 93
+  )
+{
+  if open_br >= d0_lo || d0_lo >= d0_hi || d0_hi > close_br || close_br >= header.len {
+    return 0
+  }
+  if header[open_br] != 91 || header[close_br] != 93 {
+    return 0
+  }
+  if open_br + 1 != d0_lo {
+    if st_skip_ws_slow(header, open_br + 1) != d0_lo {
+      return 0
+    }
+  }
+  if st_verify_dec_field_bytes(header, d0_lo, d0_hi, d0_val) == 0 {
+    return 0
+  }
+  if d0_hi != close_br {
+    if st_skip_ws_slow(header, d0_hi) != close_br {
+      return 0
+    }
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified single-pass compact JSON decimal parser for `header[start..]`:
+// scans canonical ASCII digits (`0..=u64::MAX`, no leading zeros) once, writes the exact value
+// to `out_val`, and returns `end` (`> start && <= header.len`) on success or `0` on failure.
+@inline
+pub fn st_parse_dec_single_pass(header: Slice<u8>, start: usize, inout out_val: u64) -> usize
+  ensures result == 0 || (result > start && result <= header.len)
+  ensures (result > 0) => (
+    start < result
+    && result <= header.len
+    && (forall k in start..result: header[k] >= 48 && header[k] <= 57)
+    && ((result > start + 1) => (header[start] != 48))
+    && out_val == st_dec_digits_val(header, start, result - start - 1) * 10 + ((header[result - 1] - 48) as u64)
+  )
+{
+  let n = header.len
+  if start >= n {
+    return 0
+  }
+  let b0 = header[start]
+  if b0 < 48 || b0 > 57 {
+    return 0
+  }
+  let d0: u64 = (b0 - 48) as u64
+  if b0 == 48 {
+    if start + 1 < n {
+      let bn = header[start + 1]
+      if bn >= 48 && bn <= 57 {
+        return 0
+      }
+    }
+    out_val = 0
+    return start + 1
+  }
+  let max_div10: u64 = 1844674407370955161
+  let mut acc: u64 = d0
+  let mut prev: u64 = 0
+  let mut last_d: u64 = d0
+  let mut pos: usize = start + 1
+  while pos < n
+    invariant start < pos && pos <= n && n == header.len
+    invariant header[start] >= 49 && header[start] <= 57
+    invariant forall k in start..pos: header[k] >= 48 && header[k] <= 57
+    invariant last_d == ((header[pos - 1] - 48) as u64)
+    invariant prev == st_dec_digits_val(header, start, pos - start - 1)
+    invariant acc == prev * 10 + last_d
+    invariant prev < max_div10 || (prev == max_div10 && last_d <= 5)
+    decreases n - pos
+  {
+    let b = header[pos]
+    if b < 48 || b > 57 {
+      out_val = acc
+      return pos
+    }
+    let d: u64 = (b - 48) as u64
+    if acc >= max_div10 {
+      if acc > max_div10 || d > 5 {
+        return 0
+      }
+    }
+    assert prev < max_div10
+    assert prev % max_div10 == prev
+    prev = acc
+    last_d = d
+    acc = prev * 10 + d
+    pos = pos + 1
+  }
+  out_val = acc
+  pos
+} proof {
+  omega
+}
+
+// Verified single-pass compact JSON `shape: [d0]` parser (no intervening whitespace):
+// proves exact `[`, canonical digits, `]`, and byte-exact `d0` value in a single pass.
+@inline
+pub fn st_parse_compact_1d_shape(header: Slice<u8>, open_br: usize, inout d0: u64) -> usize
+  ensures result == 0 || (result > open_br + 1 && result < header.len)
+  ensures (result > 0) => (
+    open_br + 1 < result
+    && result < header.len
+    && header[open_br] == 91
+    && header[result] == 93
+    && (forall k in open_br + 1..result: header[k] >= 48 && header[k] <= 57)
+    && ((result > open_br + 2) => (header[open_br + 1] != 48))
+    && d0 == st_dec_digits_val(header, open_br + 1, result - open_br - 2) * 10 + ((header[result - 1] - 48) as u64)
+  )
+{
+  if open_br >= header.len || header[open_br] != 91 {
+    return 0
+  }
+  let end0 = st_parse_dec_single_pass(header, open_br + 1, inout d0)
+  if end0 == 0 || end0 >= header.len || header[end0] != 93 {
+    return 0
+  }
+  end0
+} proof {
+  omega
+}
+
+// Verified single-pass compact JSON `[v0,v1]` parser (for 2D shapes and `data_offsets`, no whitespace):
+// proves exact `[`, `,`, `]`, canonical digits, and byte-exact `v0`/`v1` values in a single pass.
+@inline
+pub fn st_parse_compact_u64_pair(
+  header: Slice<u8>,
+  open_br: usize,
+  inout v0: u64,
+  inout comma_pos: usize,
+  inout v1: u64
+) -> usize
+  ensures result == 0 || (result > open_br + 3 && result < header.len)
+  ensures (result > 0) => (
+    open_br + 1 < comma_pos
+    && comma_pos + 1 < result
+    && result < header.len
+    && header[open_br] == 91
+    && header[comma_pos] == 44
+    && header[result] == 93
+    && (forall k in open_br + 1..comma_pos: header[k] >= 48 && header[k] <= 57)
+    && ((comma_pos > open_br + 2) => (header[open_br + 1] != 48))
+    && v0 == st_dec_digits_val(header, open_br + 1, comma_pos - open_br - 2) * 10 + ((header[comma_pos - 1] - 48) as u64)
+    && (forall k in comma_pos + 1..result: header[k] >= 48 && header[k] <= 57)
+    && ((result > comma_pos + 2) => (header[comma_pos + 1] != 48))
+    && v1 == st_dec_digits_val(header, comma_pos + 1, result - comma_pos - 2) * 10 + ((header[result - 1] - 48) as u64)
+  )
+{
+  if open_br >= header.len || header[open_br] != 91 {
+    return 0
+  }
+  let cpos = st_parse_dec_single_pass(header, open_br + 1, inout v0)
+  if cpos == 0 || cpos >= header.len || header[cpos] != 44 {
+    return 0
+  }
+  comma_pos = cpos
+  let end1 = st_parse_dec_single_pass(header, cpos + 1, inout v1)
+  if end1 == 0 || end1 >= header.len || header[end1] != 93 {
+    return 0
+  }
+  end1
+} proof {
+  omega
+}
+
+// Verified JSON `shape: [d0, d1]` (2D) byte-exactness gate:
+// ties `d0_val` and `d1_val` directly to `[`, `,`, `]`, surrounding whitespace, and exact ASCII digits in `header`.
+@inline
+pub fn st_verify_shape_2d_bytes(
+  header: Slice<u8>,
+  open_br: usize,
+  d0_lo: usize,
+  d0_hi: usize,
+  d0_val: u64,
+  comma_pos: usize,
+  d1_lo: usize,
+  d1_hi: usize,
+  d1_val: u64,
+  close_br: usize
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    open_br < d0_lo && d0_lo < d0_hi && d0_hi <= comma_pos
+    && comma_pos < d1_lo && d1_lo < d1_hi && d1_hi <= close_br && close_br < header.len
+    && header[open_br] == 91
+    && (forall k in open_br + 1..d0_lo: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && (forall k in d0_lo..d0_hi: header[k] >= 48 && header[k] <= 57)
+    && ((d0_hi > d0_lo + 1) => (header[d0_lo] != 48))
+    && d0_val == st_dec_digits_val(header, d0_lo, d0_hi - d0_lo - 1) * 10 + ((header[d0_hi - 1] - 48) as u64)
+    && (forall k in d0_hi..comma_pos: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && header[comma_pos] == 44
+    && (forall k in comma_pos + 1..d1_lo: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && (forall k in d1_lo..d1_hi: header[k] >= 48 && header[k] <= 57)
+    && ((d1_hi > d1_lo + 1) => (header[d1_lo] != 48))
+    && d1_val == st_dec_digits_val(header, d1_lo, d1_hi - d1_lo - 1) * 10 + ((header[d1_hi - 1] - 48) as u64)
+    && (forall k in d1_hi..close_br: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    && header[close_br] == 93
+  )
+{
+  st_verify_data_offsets_bytes(header, open_br, d0_lo, d0_hi, d0_val, comma_pos, d1_lo, d1_hi, d1_val, close_br)
+} proof {
+  omega
+}
+
+// Verified canonical ASCII-digit syntax checker for every shape dimension span `header[dim_los[i]..dim_his[i]]`.
+pub fn st_verify_shape_dim_digits(
+  header: Slice<u8>,
+  dim_los: Slice<u64>,
+  dim_his: Slice<u64>,
+  dims: Slice<u64>,
+  close_br: usize
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    dim_los.len == dims.len
+    && dim_his.len == dims.len
+    && close_br < header.len
+    && (forall i in 0..dims.len: dim_los[i] < dim_his[i] && dim_his[i] <= close_br)
+    && (forall i in 0..dims.len: forall k in dim_los[i]..dim_his[i]: header[k] >= 48 && header[k] <= 57)
+    && (forall i in 0..dims.len: (dim_his[i] > dim_los[i] + 1) => (header[dim_los[i]] != 48))
+  )
+{
+  let n = dims.len
+  if dim_los.len != n || dim_his.len != n || close_br >= header.len {
+    return 0
+  }
+  let mut i: usize = 0
+  while i < n
+    invariant i <= n && n == dims.len && dim_los.len == n && dim_his.len == n && close_br < header.len
+    invariant forall p in 0..i: dim_los[p] < dim_his[p] && dim_his[p] <= close_br
+    invariant forall p in 0..i: forall k in dim_los[p]..dim_his[p]: header[k] >= 48 && header[k] <= 57
+    invariant forall p in 0..i: (dim_his[p] > dim_los[p] + 1) => (header[dim_los[p]] != 48)
+    decreases n - i
+  {
+    let lo: usize = dim_los[i] as usize
+    let hi: usize = dim_his[i] as usize
+    if lo >= hi || hi > close_br {
+      return 0
+    }
+    if st_verify_dec_field_bytes(header, lo, hi, dims[i]) == 0 {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Thin verified projection of `st_verify_dec_field_bytes` for loop-level shape value verification.
+pub fn st_verify_dec_val_only(xs: Slice<u8>, lo: usize, hi: usize, val: u64) -> u64
+  requires lo < hi && hi <= xs.len
+  requires forall k in lo..hi: xs[k] >= 48 && xs[k] <= 57
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (val == st_dec_digits_val(xs, lo, hi - lo - 1) * 10 + ((xs[hi - 1] - 48) as u64))
+{
+  st_verify_dec_field_bytes(xs, lo, hi, val)
+} proof {
+  omega
+}
+
+// Verified exact base-10 value checker tying every `dims[i]` directly to `header[dim_los[i]..dim_his[i]]`.
+pub fn st_verify_shape_dim_vals(
+  header: Slice<u8>,
+  dim_los: Slice<u64>,
+  dim_his: Slice<u64>,
+  dims: Slice<u64>
+) -> u64
+  requires dim_los.len == dims.len && dim_his.len == dims.len
+  requires forall p in 0..dims.len: dim_los[p] < dim_his[p] && dim_his[p] <= header.len
+  requires forall p in 0..dims.len: forall k in dim_los[p]..dim_his[p]: header[k] >= 48 && header[k] <= 57
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    forall i in 0..dims.len: dims[i] == st_dec_digits_val(header, dim_los[i], dim_his[i] - dim_los[i] - 1) * 10 + ((header[dim_his[i] - 1] - 48) as u64)
+  )
+{
+  let n = dims.len
+  let mut i: usize = 0
+  while i < n
+    invariant i <= n && n == dims.len && dim_los.len == n && dim_his.len == n
+    invariant forall p in 0..i: dims[p] == st_dec_digits_val(header, dim_los[p], dim_his[p] - dim_los[p] - 1) * 10 + ((header[dim_his[p] - 1] - 48) as u64)
+    decreases n - i
+  {
+    if st_verify_dec_val_only(header, dim_los[i] as usize, dim_his[i] as usize, dims[i]) == 0 {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified comma-and-whitespace separator checker between adjacent shape dimensions in `header`.
+pub fn st_verify_shape_commas(
+  header: Slice<u8>,
+  dim_los: Slice<u64>,
+  dim_his: Slice<u64>,
+  commas: Slice<u64>,
+  close_br: usize
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    dim_los.len == dim_his.len
+    && close_br < header.len
+    && ((dim_los.len == 0) => (commas.len == 0))
+    && ((dim_los.len > 0) => (commas.len + 1 == dim_los.len))
+    && (forall i in 0..commas.len:
+      dim_his[i] <= commas[i]
+      && commas[i] < dim_los[i + 1]
+      && dim_los[i + 1] < close_br
+      && header[commas[i]] == 44
+      && (forall k in dim_his[i]..commas[i]: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+      && (forall k in commas[i] + 1..dim_los[i + 1]: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    )
+  )
+{
+  let n = dim_los.len
+  if dim_his.len != n || close_br >= header.len {
+    return 0
+  }
+  if n == 0 {
+    if commas.len != 0 {
+      return 0
+    }
+    return 1
+  }
+  if commas.len != n - 1 {
+    return 0
+  }
+  let mut j: usize = 0
+  while j < commas.len
+    invariant j <= commas.len && n == dim_los.len && dim_his.len == n && n > 0 && commas.len + 1 == n && close_br < header.len
+    invariant forall p in 0..j:
+      dim_his[p] <= commas[p]
+      && commas[p] < dim_los[p + 1]
+      && dim_los[p + 1] < close_br
+      && header[commas[p]] == 44
+      && (forall k in dim_his[p]..commas[p]: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+      && (forall k in commas[p] + 1..dim_los[p + 1]: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    decreases commas.len - j
+  {
+    let hi: usize = dim_his[j] as usize
+    let cpos: usize = commas[j] as usize
+    let next_lo: usize = dim_los[j + 1] as usize
+    if cpos < hi || cpos >= next_lo || next_lo >= close_br {
+      return 0
+    }
+    if header[cpos] != 44 {
+      return 0
+    }
+    if st_skip_ws_slow(header, hi) != cpos {
+      return 0
+    }
+    if st_skip_ws_slow(header, cpos + 1) != next_lo {
+      return 0
+    }
+    j = j + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified arbitrary-rank JSON `shape: [d_0, d_1, ..., d_{n-1}]` byte-exactness gate (0D, 1D, ..., N-D):
+// ties every parsed shape dimension `dims[i]` directly to `[`, `,`, `]`, surrounding whitespace,
+// and exact canonical ASCII digits in `header`.
+pub fn st_verify_shape_bytes(
+  header: Slice<u8>,
+  open_br: usize,
+  dim_los: Slice<u64>,
+  dim_his: Slice<u64>,
+  dims: Slice<u64>,
+  commas: Slice<u64>,
+  close_br: usize
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    dim_los.len == dims.len
+    && dim_his.len == dims.len
+    && ((dims.len == 0) => (commas.len == 0))
+    && ((dims.len > 0) => (commas.len + 1 == dims.len))
+    && open_br < close_br
+    && close_br < header.len
+    && header[open_br] == 91
+    && header[close_br] == 93
+    && ((dims.len == 0) => (
+      forall k in open_br + 1..close_br: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9
+    ))
+    && ((dims.len > 0) => (
+      open_br < dim_los[0]
+      && (forall k in open_br + 1..dim_los[0]: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+      && dim_his[dims.len - 1] <= close_br
+      && (forall k in dim_his[dims.len - 1]..close_br: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    ))
+    && (forall i in 0..dims.len: dim_los[i] < dim_his[i] && dim_his[i] <= close_br)
+    && (forall i in 0..dims.len: forall k in dim_los[i]..dim_his[i]: header[k] >= 48 && header[k] <= 57)
+    && (forall i in 0..dims.len: (dim_his[i] > dim_los[i] + 1) => (header[dim_los[i]] != 48))
+    && (forall i in 0..dims.len: dims[i] == st_dec_digits_val(header, dim_los[i], dim_his[i] - dim_los[i] - 1) * 10 + ((header[dim_his[i] - 1] - 48) as u64))
+    && (forall i in 0..commas.len:
+      dim_his[i] <= commas[i]
+      && commas[i] < dim_los[i + 1]
+      && header[commas[i]] == 44
+      && (forall k in dim_his[i]..commas[i]: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+      && (forall k in commas[i] + 1..dim_los[i + 1]: header[k] == 32 || header[k] == 10 || header[k] == 13 || header[k] == 9)
+    )
+  )
+{
+  let n = dims.len
+  if dim_los.len != n || dim_his.len != n {
+    return 0
+  }
+  if n == 0 {
+    if commas.len != 0 {
+      return 0
+    }
+    return st_verify_shape_empty_bytes(header, open_br, close_br)
+  }
+  if open_br >= close_br || close_br >= header.len {
+    return 0
+  }
+  if header[open_br] != 91 || header[close_br] != 93 {
+    return 0
+  }
+  if st_verify_shape_dim_digits(header, dim_los, dim_his, dims, close_br) == 0 {
+    return 0
+  }
+  if st_verify_shape_dim_vals(header, dim_los, dim_his, dims) == 0 {
+    return 0
+  }
+  if st_verify_shape_commas(header, dim_los, dim_his, commas, close_br) == 0 {
+    return 0
+  }
+  let lo0: usize = dim_los[0] as usize
+  if lo0 <= open_br || lo0 >= close_br {
+    return 0
+  }
+  if st_skip_ws_slow(header, open_br + 1) != lo0 {
+    return 0
+  }
+  let last_hi: usize = dim_his[n - 1] as usize
+  if last_hi > close_br {
+    return 0
+  }
+  if st_skip_ws_slow(header, last_hi) != close_br {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+fn st_slice_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len {
+    return false
+  }
+  let mut i: usize = 0
+  while i + 16 <= a.len && i + 16 <= b.len {
+    if u8x16::load(a, i).eq(u8x16::load(b, i)).count() != 16 {
+      return false
+    }
+    i = i + 16
+  }
+  if i < a.len {
+    if a.len >= 16 {
+      let tail = a.len - 16
+      if tail <= a.len && tail + 16 <= a.len && tail <= b.len && tail + 16 <= b.len {
+        return u8x16::load(a, tail).eq(u8x16::load(b, tail)).count() == 16
+      }
+    }
+    while i < a.len && i < b.len {
+      if a[i] != b[i] {
+        return false
+      }
+      i = i + 1
+    }
+  }
+  true
+}
+
+fn st_subslice(xs: Slice<u8>, off: usize, len: usize) -> Slice<u8> {
+  if off > xs.len {
+    return ""
+  }
+  if len > xs.len - off {
+    return ""
+  }
+  let end = off + len
+  if off <= end && end <= xs.len {
+    return xs[off..end]
+  }
+  ""
+}
+
+fn st_hex_digit(b: u8) -> i64 {
+  if b >= b'0' && b <= b'9' { return (b - b'0') as i64 }
+  if b >= b'a' && b <= b'f' { return (b - b'a' + 10) as i64 }
+  if b >= b'A' && b <= b'F' { return (b - b'A' + 10) as i64 }
+  -1
+}
+
+fn st_parse_hex4(xs: Slice<u8>, pos: usize) -> i64 {
+  if pos <= xs.len && pos + 4 <= xs.len {
+    let h0 = st_hex_digit(xs[pos])
+    let h1 = st_hex_digit(xs[pos + 1])
+    let h2 = st_hex_digit(xs[pos + 2])
+    let h3 = st_hex_digit(xs[pos + 3])
+    if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+      return -1
+    }
+    return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+  }
+  -1
+}
+
+// Strict RFC 3629 UTF-8 validator for the Safetensors JSON header.
+fn st_validate_utf8(xs: Slice<u8>) -> bool {
+  let n = xs.len
+  let mut i: usize = 0
+  let vhi = u8x16::splat(128)
+  while i + 16 <= n {
+    let chunk = u8x16::load(xs, i)
+    if chunk.and(vhi).any_nonzero() {
+      break
+    }
+    i = i + 16
+  }
+  while i < n {
+    let b0 = xs[i]
+    if b0 < 128 {
+      i = i + 1
+      continue
+    }
+    if b0 >= 194 && b0 <= 223 {
+      if i + 1 >= n { return false }
+      let b1 = xs[i + 1]
+      if b1 < 128 || b1 > 191 { return false }
+      i = i + 2
+      continue
+    }
+    if b0 >= 224 && b0 <= 239 {
+      if i + 2 >= n { return false }
+      let b1 = xs[i + 1]
+      let b2 = xs[i + 2]
+      if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 { return false }
+      if b0 == 224 && b1 < 160 { return false }
+      if b0 == 237 && b1 > 159 { return false }
+      i = i + 3
+      continue
+    }
+    if b0 >= 240 && b0 <= 244 {
+      if i + 3 >= n { return false }
+      let b1 = xs[i + 1]
+      let b2 = xs[i + 2]
+      let b3 = xs[i + 3]
+      if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 { return false }
+      if b0 == 240 && b1 < 144 { return false }
+      if b0 == 244 && b1 > 143 { return false }
+      i = i + 4
+      continue
+    }
+    return false
+  }
+  true
+}
+
+// Strict RFC 8259 JSON string scanner: rejects unescaped control chars (< 0x20),
+// invalid escapes, bad \uXXXX hex, and lone UTF-16 surrogates.
+fn st_scan_string_end_short(xs: Slice<u8>, open_quote_pos: usize) -> usize {
+  let mut i = open_quote_pos + 1
+  let n = xs.len
+  while i < n {
+    let b = xs[i]
+    if b == b'"' {
+      return i
+    }
+    if b < 32 {
+      return n
+    }
+    if b == b'\\' {
+      if i + 1 >= n {
+        return n
+      }
+      let esc = xs[i + 1]
+      if esc == b'"' || esc == b'\\' || esc == b'/' || esc == b'b' || esc == b'f' || esc == b'n' || esc == b'r' || esc == b't' {
+        i = i + 2
+      } else if esc == b'u' {
+        let cu = st_parse_hex4(xs, i + 2)
+        if cu < 0 {
+          return n
+        }
+        i = i + 6
+        if cu >= 55296 && cu <= 56319 {
+          // High surrogate: MUST be followed immediately by \uXXXX low surrogate
+          if i > n || i + 6 > n {
+            return n
+          }
+          if xs[i] != b'\\' || xs[i + 1] != b'u' {
+            return n
+          }
+          let lo = st_parse_hex4(xs, i + 2)
+          if lo < 56320 || lo > 57343 {
+            return n
+          }
+          i = i + 6
+        } else if cu >= 56320 && cu <= 57343 {
+          // Lone low surrogate is invalid JSON/UTF-8
+          return n
+        }
+      } else {
+        return n
+      }
+    } else {
+      i = i + 1
+    }
+  }
+  n
+}
+
+fn st_scan_string_end(xs: Slice<u8>, open_quote_pos: usize) -> usize {
+  st_scan_string_end_short(xs, open_quote_pos)
+}
+
+fn st_slice_has_backslash(xs: Slice<u8>, lo: usize, hi: usize) -> bool {
+  let mut i = lo
+  while i < hi && i < xs.len {
+    if xs[i] == b'\\' {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn st_push_utf8_codepoint(inout out: Buf<u8>, cp: u64) with { Alloc } {
+  if cp <= 127 {
+    out.push(cp as u8)
+  } else if cp <= 2047 {
+    out.push((192 | (cp >> 6)) as u8)
+    out.push((128 | (cp & 63)) as u8)
+  } else if cp <= 65535 {
+    out.push((224 | (cp >> 12)) as u8)
+    out.push((128 | ((cp >> 6) & 63)) as u8)
+    out.push((128 | (cp & 63)) as u8)
+  } else {
+    out.push((240 | (cp >> 18)) as u8)
+    out.push((128 | ((cp >> 12) & 63)) as u8)
+    out.push((128 | ((cp >> 6) & 63)) as u8)
+    out.push((128 | (cp & 63)) as u8)
+  }
+}
+
+// Decodes a validated RFC 8259 JSON string body `xs[lo..hi]` into UTF-8 bytes in `out`.
+fn st_decode_json_string(xs: Slice<u8>, lo: usize, hi: usize, inout out: Buf<u8>) -> bool with { Alloc } {
+  let mut i = lo
+  while i < hi && i < xs.len {
+    let b = xs[i]
+    if b != b'\\' {
+      out.push(b)
+      i = i + 1
+      continue
+    }
+    if i + 1 >= hi || i + 1 >= xs.len {
+      return false
+    }
+    let esc = xs[i + 1]
+    if esc == b'"' { out.push(b'"'); i = i + 2 }
+    else if esc == b'\\' { out.push(b'\\'); i = i + 2 }
+    else if esc == b'/' { out.push(b'/'); i = i + 2 }
+    else if esc == b'b' { out.push(8); i = i + 2 }
+    else if esc == b'f' { out.push(12); i = i + 2 }
+    else if esc == b'n' { out.push(10); i = i + 2 }
+    else if esc == b'r' { out.push(13); i = i + 2 }
+    else if esc == b't' { out.push(9); i = i + 2 }
+    else if esc == b'u' {
+      let cu = st_parse_hex4(xs, i + 2)
+      if cu < 0 { return false }
+      i = i + 6
+      if cu >= 55296 && cu <= 56319 {
+        if i > hi || i + 6 > hi || i > xs.len || i + 6 > xs.len {
+          return false
+        }
+        if xs[i] != b'\\' || xs[i + 1] != b'u' {
+          return false
+        }
+        let lo_s = st_parse_hex4(xs, i + 2)
+        if lo_s < 56320 || lo_s > 57343 { return false }
+        i = i + 6
+        let cp: u64 = 65536 + (((cu - 55296) as u64) << 10) + ((lo_s - 56320) as u64)
+        st_push_utf8_codepoint(inout out, cp)
+      } else if cu >= 56320 && cu <= 57343 {
+        return false
+      } else {
+        st_push_utf8_codepoint(inout out, cu as u64)
+      }
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+// Strict `__metadata__` parser matching HuggingFace `safetensors`:
+// accepts ONLY `null` OR `{ string: string, ... }` (all values must be JSON strings).
+fn st_parse_metadata_strict(xs: Slice<u8>, pos: usize) -> JsonSkip {
+  let p = st_skip_ws_slow(xs, pos)
+  if p >= xs.len {
+    return JsonSkip { next_pos: p, ok: false }
+  }
+  if xs[p] == b'n' {
+    if st_match_literal(xs, p, "null") {
+      return JsonSkip { next_pos: p + 4, ok: true }
+    }
+    return JsonSkip { next_pos: p, ok: false }
+  }
+  if xs[p] != b'{' {
+    return JsonSkip { next_pos: p, ok: false }
+  }
+  let mut cur = st_skip_ws_slow(xs, p + 1)
+  if cur >= xs.len {
+    return JsonSkip { next_pos: cur, ok: false }
+  }
+  if xs[cur] == b'}' {
+    return JsonSkip { next_pos: cur + 1, ok: true }
+  }
+  while true {
+    if cur >= xs.len || xs[cur] != b'"' {
+      return JsonSkip { next_pos: cur, ok: false }
+    }
+    let kend = st_scan_string_end_short(xs, cur)
+    if kend >= xs.len {
+      return JsonSkip { next_pos: kend, ok: false }
+    }
+    cur = st_skip_ws_slow(xs, kend + 1)
+    if cur >= xs.len || xs[cur] != b':' {
+      return JsonSkip { next_pos: cur, ok: false }
+    }
+    cur = st_skip_ws_slow(xs, cur + 1)
+    if cur >= xs.len || xs[cur] != b'"' {
+      return JsonSkip { next_pos: cur, ok: false }
+    }
+    let vend = st_scan_string_end_short(xs, cur)
+    if vend >= xs.len {
+      return JsonSkip { next_pos: vend, ok: false }
+    }
+    cur = st_skip_ws_slow(xs, vend + 1)
+    if cur >= xs.len {
+      return JsonSkip { next_pos: cur, ok: false }
+    }
+    let sep = xs[cur]
+    if sep == b',' {
+      cur = st_skip_ws_slow(xs, cur + 1)
+      continue
+    }
+    if sep == b'}' {
+      return JsonSkip { next_pos: cur + 1, ok: true }
+    }
+    return JsonSkip { next_pos: cur, ok: false }
+  }
+  JsonSkip { next_pos: cur, ok: false }
+}
+
+// Overflow-safe strict unsigned base-10 `u64` parser backed by `[QED]` byte-exact proofs
+// (`st_scan_dec_end`, `st_dec_fits_u64`, `st_parse_dec_exact`).
+fn st_parse_u64_strict(xs: Slice<u8>, pos: usize) -> JsonU64 {
+  if pos > xs.len {
+    return JsonU64 { val: 0, next_pos: pos, ok: false }
+  }
+  let start = st_skip_ws_slow(xs, pos)
+  if start >= xs.len {
+    return JsonU64 { val: 0, next_pos: start, ok: false }
+  }
+  let end = st_scan_dec_end(xs, start)
+  if end <= start {
+    return JsonU64 { val: 0, next_pos: start, ok: false }
+  }
+  let val = st_parse_dec_u64_val(xs, start)
+  if val == 0 {
+    if st_parse_dec_u64_ok(xs, start) == 0 {
+      return JsonU64 { val: 0, next_pos: end, ok: false }
+    }
+  }
+  JsonU64 { val: val, next_pos: end, ok: true }
+}
+
+fn st_match_literal(xs: Slice<u8>, pos: usize, lit: Slice<u8>) -> bool {
+  if pos > xs.len {
+    return false
+  }
+  if lit.len > xs.len - pos {
+    return false
+  }
+  let mut k: usize = 0
+  while k < lit.len {
+    let p = pos + k
+    if p >= xs.len {
+      return false
+    }
+    if xs[p] != lit[k] {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+struct JsonSkip {
+  next_pos: usize,
+  ok: bool,
+}
+
+// Recursively validates and skips any JSON value (objects, arrays, strings with escapes, numbers, literals).
+fn st_json_skip_value(xs: Slice<u8>, pos: usize, depth: usize) -> JsonSkip {
+  if depth > 64 {
+    return JsonSkip { next_pos: pos, ok: false }
+  }
+  let p = json_skip_ws(xs, pos)
+  if p >= xs.len {
+    return JsonSkip { next_pos: p, ok: false }
+  }
+  let b = xs[p]
+
+  // String
+  if b == b'"' {
+    let end = st_scan_string_end(xs, p)
+    if end >= xs.len {
+      return JsonSkip { next_pos: end, ok: false }
+    }
+    return JsonSkip { next_pos: end + 1, ok: true }
+  }
+
+  // Object
+  if b == b'{' {
+    let mut cur = json_skip_ws(xs, p + 1)
+    if cur >= xs.len {
+      return JsonSkip { next_pos: cur, ok: false }
+    }
+    if xs[cur] == b'}' {
+      return JsonSkip { next_pos: cur + 1, ok: true }
+    }
+    while true {
+      if cur >= xs.len {
+        return JsonSkip { next_pos: cur, ok: false }
+      }
+      if xs[cur] != b'"' {
+        return JsonSkip { next_pos: cur, ok: false }
+      }
+      let kend = st_scan_string_end(xs, cur)
+      if kend >= xs.len {
+        return JsonSkip { next_pos: kend, ok: false }
+      }
+      cur = json_skip_ws(xs, kend + 1)
+      if cur >= xs.len {
+        return JsonSkip { next_pos: cur, ok: false }
+      }
+      if xs[cur] != b':' {
+        return JsonSkip { next_pos: cur, ok: false }
+      }
+      let val = st_json_skip_value(xs, cur + 1, depth + 1)
+      if !val.ok {
+        return val
+      }
+      cur = json_skip_ws(xs, val.next_pos)
+      if cur >= xs.len {
+        return JsonSkip { next_pos: cur, ok: false }
+      }
+      let sep = xs[cur]
+      if sep == b',' {
+        cur = json_skip_ws(xs, cur + 1)
+        continue
+      }
+      if sep == b'}' {
+        return JsonSkip { next_pos: cur + 1, ok: true }
+      }
+      return JsonSkip { next_pos: cur, ok: false }
+    }
+    return JsonSkip { next_pos: cur, ok: false }
+  }
+
+  // Array
+  if b == b'[' {
+    let mut cur = json_skip_ws(xs, p + 1)
+    if cur >= xs.len {
+      return JsonSkip { next_pos: cur, ok: false }
+    }
+    if xs[cur] == b']' {
+      return JsonSkip { next_pos: cur + 1, ok: true }
+    }
+    while true {
+      let elem = st_json_skip_value(xs, cur, depth + 1)
+      if !elem.ok {
+        return elem
+      }
+      cur = json_skip_ws(xs, elem.next_pos)
+      if cur >= xs.len {
+        return JsonSkip { next_pos: cur, ok: false }
+      }
+      let sep = xs[cur]
+      if sep == b',' {
+        cur = json_skip_ws(xs, cur + 1)
+        continue
+      }
+      if sep == b']' {
+        return JsonSkip { next_pos: cur + 1, ok: true }
+      }
+      return JsonSkip { next_pos: cur, ok: false }
+    }
+    return JsonSkip { next_pos: cur, ok: false }
+  }
+
+  // Booleans / null
+  if b == b't' {
+    if st_match_literal(xs, p, "true") {
+      return JsonSkip { next_pos: p + 4, ok: true }
+    }
+    return JsonSkip { next_pos: p, ok: false }
+  }
+  if b == b'f' {
+    if st_match_literal(xs, p, "false") {
+      return JsonSkip { next_pos: p + 5, ok: true }
+    }
+    return JsonSkip { next_pos: p, ok: false }
+  }
+  if b == b'n' {
+    if st_match_literal(xs, p, "null") {
+      return JsonSkip { next_pos: p + 4, ok: true }
+    }
+    return JsonSkip { next_pos: p, ok: false }
+  }
+
+  // Number
+  if b == b'-' || (b >= b'0' && b <= b'9') {
+    let mut cur = p
+    if b == b'-' {
+      cur = cur + 1
+    }
+    let int_start = cur
+    while cur < xs.len {
+      let c = xs[cur]
+      if c < b'0' || c > b'9' {
+        break
+      }
+      cur = cur + 1
+    }
+    if cur == int_start {
+      return JsonSkip { next_pos: cur, ok: false }
+    }
+    if cur < xs.len {
+      if xs[cur] == b'.' {
+        cur = cur + 1
+        let frac_start = cur
+        while cur < xs.len {
+          let c = xs[cur]
+          if c < b'0' || c > b'9' {
+            break
+          }
+          cur = cur + 1
+        }
+        if cur == frac_start {
+          return JsonSkip { next_pos: cur, ok: false }
+        }
+      }
+    }
+    if cur < xs.len {
+      let ec = xs[cur]
+      if ec == b'e' || ec == b'E' {
+        cur = cur + 1
+        if cur < xs.len {
+          let sc = xs[cur]
+          if sc == b'+' || sc == b'-' {
+            cur = cur + 1
+          }
+        }
+        let exp_start = cur
+        while cur < xs.len {
+          let c = xs[cur]
+          if c < b'0' || c > b'9' {
+            break
+          }
+          cur = cur + 1
+        }
+        if cur == exp_start {
+          return JsonSkip { next_pos: cur, ok: false }
+        }
+      }
+    }
+    return JsonSkip { next_pos: cur, ok: true }
+  }
+
+  JsonSkip { next_pos: p, ok: false }
+}
+
+// ============================================================================
+// 4. Internal SafeTensors Storage & Hash Index Helpers
+// ============================================================================
+
+fn st_invalid() -> SafeTensors with { Alloc } {
+  let e = BufU64::new()
+  let s = BufU64::new()
+  let n = BufU8::new()
+  let h = BufU64::new()
+  SafeTensors {
+    valid: false,
+    header_len: 0,
+    data_base: 0,
+    data_len: 0,
+    count: 0,
+    prev_end: 0,
+    is_sorted: true,
+    entries: e,
+    shapes: s,
+    names: n,
+    hash: h,
+  }
+}
+
+fn st_alloc_empty(header: Slice<u8>, data_base: u64, data_len: u64) -> SafeTensors with { Alloc } {
+  let header_len: u64 = header.len
+  // Size initial buffers from `header_len` (each JSON tensor entry is >= ~80 bytes)
+  let mut ecap: usize = 16
+  let est: usize = header_len / 96
+  while ecap < est {
+    ecap = ecap * 2
+  }
+  let scap: usize = ecap * 2
+  let hcap: usize = ecap * 2
+
+  let entries = BufU64::with_cap(ecap * 4)
+  let shapes = BufU64::with_cap(scap)
+  let mut names = BufU8::with_cap(header.len)
+  names.extend_slice(header)
+  let hash = BufU64::zeros(hcap)
+
+  SafeTensors {
+    valid: true,
+    header_len: header_len,
+    data_base: data_base,
+    data_len: data_len,
+    count: 0,
+    prev_end: 0,
+    is_sorted: true,
+    entries: entries,
+    shapes: shapes,
+    names: names,
+    hash: hash,
+  }
+}
+
+// Fast 8-byte word hash with overlapping tail & avalanche finalizer.
+// Uses split lo/hi accumulation so all temporaries stay in caller-saved registers (0 stack frame).
+fn st_name_hash(xs: Slice<u8>) -> u64 {
+  let n = xs.len
+  let prime: u64 = 0x9e3779b185ebca87
+  let mut h: u64 = 0x517cc1b727220a95
+  let mut i: usize = 0
+  while i + 8 <= xs.len {
+    let mut lo: u64 = xs[i]
+    let b1: u64 = xs[i + 1]
+    lo = lo | (b1 << 8)
+    let b2: u64 = xs[i + 2]
+    lo = lo | (b2 << 16)
+    let b3: u64 = xs[i + 3]
+    lo = lo | (b3 << 24)
+    let mut hi: u64 = xs[i + 4]
+    let b5: u64 = xs[i + 5]
+    hi = hi | (b5 << 8)
+    let b6: u64 = xs[i + 6]
+    hi = hi | (b6 << 16)
+    let b7: u64 = xs[i + 7]
+    hi = hi | (b7 << 24)
+    let w: u64 = lo | (hi << 32)
+    h = (h ^ w) * prime
+    i = i + 8
+  }
+  let mut tail: u64 = 0
+  if i < xs.len {
+    if xs.len >= 8 {
+      let t = xs.len - 8
+      if t <= xs.len && t + 8 <= xs.len {
+        let mut lo: u64 = xs[t]
+        let b1: u64 = xs[t + 1]
+        lo = lo | (b1 << 8)
+        let b2: u64 = xs[t + 2]
+        lo = lo | (b2 << 16)
+        let b3: u64 = xs[t + 3]
+        lo = lo | (b3 << 24)
+        let mut hi: u64 = xs[t + 4]
+        let b5: u64 = xs[t + 5]
+        hi = hi | (b5 << 8)
+        let b6: u64 = xs[t + 6]
+        hi = hi | (b6 << 16)
+        let b7: u64 = xs[t + 7]
+        hi = hi | (b7 << 24)
+        tail = lo | (hi << 32)
+      }
+    } else {
+      let mut shift: u64 = 0
+      while i < xs.len {
+        let b: u64 = xs[i]
+        tail = tail | (b << shift)
+        shift = shift + 8
+        i = i + 1
+      }
+    }
+  }
+  h = (h ^ tail ^ n) * prime
+  h = (h ^ (h >> 33)) * prime
+  h ^ (h >> 32)
+}
+
+fn st_entry_name_eq(st: SafeTensors, idx: usize, name: Slice<u8>) -> bool {
+  let base = idx << 2
+  if base < st.entries.len {
+    let packed: u64 = st.entries[base]
+    let nlen: usize = packed & 4294967295
+    if nlen != name.len {
+      return false
+    }
+    let noff: usize = packed >> 32
+    if noff > st.names.len || nlen > st.names.len - noff {
+      return false
+    }
+    return st_slice_eq(st.names.slice(noff, noff + nlen), name)
+  }
+  false
+}
+
+fn st_hash_grow(inout st: SafeTensors) with { Alloc } {
+  let new_cap = st.hash.len * 2
+  let mut new_h = BufU64::zeros(new_cap)
+  if new_h.len == 0 {
+    new_h.free()
+    return
+  }
+  let mask = new_h.len - 1
+  for idx in 0..st.count {
+    let base = idx << 2
+    if base < st.entries.len {
+      let packed: u64 = st.entries[base]
+      let noff: usize = packed >> 32
+      let nlen: usize = packed & 4294967295
+      let nsl = st.names.slice(noff, noff + nlen)
+      let h = st_name_hash(nsl)
+      let tag32: u64 = h >> 32
+      let mut slot: usize = h & mask
+      while new_h[slot] != 0 {
+        slot = (slot + 1) & mask
+      }
+      new_h[slot] = (tag32 << 32) | (idx + 1)
+    }
+  }
+  st.hash.free()
+  st.hash = new_h
+}
+
+fn st_push_entry_hashed(
+  inout st: SafeTensors,
+  p0: u64,
+  p1: u64,
+  h: u64,
+  data_start: u64,
+  data_end: u64
+) -> bool with { Alloc } {
+  // Grow hash table BEFORE single-pass duplicate-check + insert (50% max load factor)
+  if ((st.count + 1) << 1) >= st.hash.len {
+    st_hash_grow(inout st)
+  }
+  if st.hash.len == 0 {
+    return false
+  }
+
+  let mask = st.hash.len - 1
+  let tag32: u64 = h >> 32
+  let mut slot: usize = h & mask
+  while true {
+    let v: u64 = st.hash[slot]
+    if v == 0 {
+      break
+    }
+    if (v >> 32) == tag32 {
+      let entry_p1: usize = v & 4294967295
+      let noff: usize = p0 >> 32
+      let nlen: usize = p0 & 4294967295
+      if noff <= st.names.len && nlen <= st.names.len - noff {
+        if st_entry_name_eq(st, entry_p1 - 1, st.names.slice(noff, noff + nlen)) {
+          return false
+        }
+      }
+    }
+    slot = (slot + 1) & mask
+  }
+
+  let idx = st.count
+  st.hash[slot] = (tag32 << 32) | (idx + 1)
+  st.entries.push(p0)
+  st.entries.push(p1)
+  st.entries.push(data_start)
+  st.entries.push(data_end)
+  st.count = idx + 1
+  if st.is_sorted && data_end > data_start {
+    if data_start < st.prev_end {
+      st.is_sorted = false
+    } else {
+      st.prev_end = data_end
+    }
+  }
+  true
+}
+
+fn st_entry_start(st: SafeTensors, idx: usize) -> u64 {
+  let pos = (idx << 2) + 2
+  if pos < st.entries.len {
+    return st.entries[pos]
+  }
+  0
+}
+
+fn st_entry_end(st: SafeTensors, idx: usize) -> u64 {
+  let pos = (idx << 2) + 3
+  if pos < st.entries.len {
+    return st.entries[pos]
+  }
+  0
+}
+
+fn st_sift_down(st: SafeTensors, inout arr: Buf<u64>, start_i: usize, end_i: usize) {
+  if end_i >= arr.len {
+    return
+  }
+  let mut root = start_i
+  while root * 2 + 1 <= end_i {
+    if root >= arr.len {
+      return
+    }
+    let left = root * 2 + 1
+    if left >= arr.len {
+      return
+    }
+    let mut swap_i = root
+    let root_idx: usize = arr[root]
+    let left_idx: usize = arr[left]
+    let mut swap_idx: usize = root_idx
+    if st_entry_start(st, swap_idx) < st_entry_start(st, left_idx) {
+      swap_i = left
+      swap_idx = left_idx
+    }
+    if left + 1 <= end_i {
+      let right = left + 1
+      if right < arr.len {
+        let right_idx: usize = arr[right]
+        if st_entry_start(st, swap_idx) < st_entry_start(st, right_idx) {
+          swap_i = right
+          swap_idx = right_idx
+        }
+      }
+    }
+    if swap_i == root {
+      return
+    }
+    if swap_i < arr.len {
+      arr[root] = swap_idx
+      arr[swap_i] = root_idx
+    }
+    root = swap_i
+  }
+}
+
+// O(N log N) heapsort overlap validation: no two non-empty tensors may share byte ranges.
+fn st_check_no_overlaps(st: SafeTensors) -> bool with { Alloc } {
+  if st.count <= 1 {
+    return true
+  }
+  let mut arr = BufU64::with_cap(st.count)
+  for i in 0..st.count {
+    if st_entry_end(st, i) > st_entry_start(st, i) {
+      arr.push(i)
+    }
+  }
+  let n = arr.len
+  if n <= 1 {
+    arr.free()
+    return true
+  }
+
+  // Build max-heap
+  let mut start_i = n / 2
+  while start_i > 0 {
+    start_i = start_i - 1
+    st_sift_down(st, inout arr, start_i, n - 1)
+  }
+
+  // Heapsort ascending by data_start
+  let z: usize = 0
+  let mut end_i = n - 1
+  while end_i > 0 {
+    if z < arr.len && end_i < arr.len {
+      let a = arr[z]
+      let b = arr[end_i]
+      arr[z] = b
+      arr[end_i] = a
+    }
+    end_i = end_i - 1
+    st_sift_down(st, inout arr, 0, end_i)
+  }
+
+  let mut ok = true
+  let mut prev_end: u64 = 0
+  for k in 0..arr.len {
+    let tidx: usize = arr[k]
+    let s = st_entry_start(st, tidx)
+    let e = st_entry_end(st, tidx)
+    if k > 0 && s < prev_end {
+      ok = false
+      break
+    }
+    prev_end = e
+  }
+
+  arr.free()
+  ok
+}
+
+// ============================================================================
+// 5. Public Safetensors Parser, Lookup, Zero-Copy Slice, and Destructor
+// ============================================================================
+
+// General fallback tensor descriptor parser (arbitrary field order, whitespace, extra fields).
+// Returns `next_pos > 0` on success, or `0` on failure.
+fn st_parse_tensor_entry_slow(inout st: SafeTensors, header: Slice<u8>, noff: usize, nlen: usize, name_hash: u64, start_pos: usize) -> usize with { Alloc } {
+  let mut pos = start_pos
+  if pos < header.len && header[pos] <= b' ' {
+    pos = st_skip_ws_slow(header, pos)
+  }
+  if pos >= header.len || header[pos] != b'{' {
+    return 0
+  }
+  pos = pos + 1
+  if pos < header.len && header[pos] <= b' ' {
+    pos = st_skip_ws_slow(header, pos)
+  }
+
+  let mut has_dtype = false
+  let mut has_shape = false
+  let mut has_offsets = false
+  let mut dtype: u64 = 0
+  let mut elem_size: u64 = 0
+  let mut shape_off: usize = st.shapes.len
+  let mut ndim: usize = 0
+  let mut numel: u64 = 1
+  let mut data_start: u64 = 0
+  let mut data_end: u64 = 0
+  let u64_max: u64 = 18446744073709551615
+
+  if pos >= header.len || header[pos] == b'}' {
+    return 0
+  }
+
+  while true {
+    if pos >= header.len || header[pos] != b'"' {
+      return 0
+    }
+    let kend = st_scan_string_end_short(header, pos)
+    if kend >= header.len {
+      return 0
+    }
+    let fkey = st_subslice(header, pos + 1, kend - (pos + 1))
+    pos = st_skip_ws_slow(header, kend + 1)
+    if pos >= header.len || header[pos] != b':' {
+      return 0
+    }
+    pos = st_skip_ws_slow(header, pos + 1)
+
+    if slice_eq(fkey, "dtype") {
+      if has_dtype { return 0 }
+      let dt_packed = st_parse_quoted_dtype(header, pos)
+      if dt_packed == 0 { return 0 }
+      elem_size = dt_packed >> 13
+      dtype = (dt_packed >> 5) & 255
+      pos = pos + ((dt_packed & 31) as usize)
+      has_dtype = true
+    } else if slice_eq(fkey, "shape") {
+      if has_shape { return 0 }
+      if pos >= header.len || header[pos] != b'[' { return 0 }
+      let open_br = pos
+      pos = st_skip_ws_slow(header, open_br + 1)
+      shape_off = st.shapes.len
+      ndim = 0
+      numel = 1
+      if pos >= header.len { return 0 }
+      if header[pos] == b']' {
+        let close_br = pos
+        if st_verify_shape_empty_bytes(header, open_br, close_br) == 0 { return 0 }
+        pos = close_br + 1
+      } else {
+        let mut dim_los = BufU64::new()
+        let mut dim_his = BufU64::new()
+        let mut commas = BufU64::new()
+        let mut shape_ok = true
+        let mut close_br: usize = 0
+        while true {
+          let d_lo = pos
+          let num = st_parse_u64_strict(header, d_lo)
+          if !num.ok {
+            shape_ok = false
+            break
+          }
+          let dim = num.val
+          dim_los.push(d_lo as u64)
+          dim_his.push(num.next_pos as u64)
+          st.shapes.push(dim)
+          ndim = ndim + 1
+          if dim == 0 {
+            numel = 0
+          } else if dim >= 1 {
+            if numel != 0 {
+              if numel > u64_max / dim {
+                shape_ok = false
+                break
+              }
+              numel = numel * dim
+            }
+          }
+          pos = st_skip_ws_slow(header, num.next_pos)
+          if pos >= header.len {
+            shape_ok = false
+            break
+          }
+          let sep = header[pos]
+          if sep == b',' {
+            commas.push(pos as u64)
+            pos = st_skip_ws_slow(header, pos + 1)
+            continue
+          }
+          if sep == b']' {
+            close_br = pos
+            pos = close_br + 1
+            break
+          }
+          shape_ok = false
+          break
+        }
+        if shape_ok {
+          if shape_off <= st.shapes.len && ndim <= st.shapes.len - shape_off {
+            if st_verify_shape_bytes(
+              header,
+              open_br,
+              dim_los.slice(0, dim_los.len),
+              dim_his.slice(0, dim_his.len),
+              st.shapes.slice(shape_off, shape_off + ndim),
+              commas.slice(0, commas.len),
+              close_br
+            ) == 0 {
+              shape_ok = false
+            }
+          } else {
+            shape_ok = false
+          }
+        }
+        dim_los.free()
+        dim_his.free()
+        commas.free()
+        if !shape_ok { return 0 }
+      }
+      has_shape = true
+    } else if slice_eq(fkey, "data_offsets") {
+      if has_offsets { return 0 }
+      if pos >= header.len || header[pos] != b'[' { return 0 }
+      let open_br = pos
+      let s_lo = st_skip_ws_slow(header, open_br + 1)
+      let p0 = st_parse_u64_strict(header, s_lo)
+      if !p0.ok { return 0 }
+      let s_hi = p0.next_pos
+      let comma_pos = st_skip_ws_slow(header, s_hi)
+      if comma_pos >= header.len || header[comma_pos] != b',' { return 0 }
+      let e_lo = st_skip_ws_slow(header, comma_pos + 1)
+      let p1 = st_parse_u64_strict(header, e_lo)
+      if !p1.ok { return 0 }
+      let e_hi = p1.next_pos
+      let close_br = st_skip_ws_slow(header, e_hi)
+      if close_br >= header.len || header[close_br] != b']' { return 0 }
+      if st_verify_data_offsets_bytes(header, open_br, s_lo, s_hi, p0.val, comma_pos, e_lo, e_hi, p1.val, close_br) == 0 {
+        return 0
+      }
+      data_start = p0.val
+      data_end = p1.val
+      has_offsets = true
+      pos = close_br + 1
+    } else {
+      let sk = st_json_skip_value(header, pos, 0)
+      if !sk.ok { return 0 }
+      pos = sk.next_pos
+    }
+
+    pos = st_skip_ws_slow(header, pos)
+    if pos >= header.len { return 0 }
+    let sep = header[pos]
+    if sep == b',' {
+      pos = st_skip_ws_slow(header, pos + 1)
+      continue
+    }
+    if sep == b'}' {
+      pos = pos + 1
+      break
+    }
+    return 0
+  }
+
+  if !has_dtype || !has_shape || !has_offsets { return 0 }
+  if data_start > data_end || data_end > st.data_len { return 0 }
+  if !st_check_bit_span(numel, elem_size, data_end - data_start) { return 0 }
+  let p0: u64 = (noff << 32) | nlen
+  let p1: u64 = (shape_off << 35) | (ndim << 6) | dtype
+  if !st_push_entry_hashed(inout st, p0, p1, name_hash, data_start, data_end) {
+    return 0
+  }
+  pos
+}
+
+// Fast path for canonical compact HuggingFace tensor descriptors (0D, 1D, 2D):
+//   {"dtype":"<DT>","shape":[...],"data_offsets":[<start>,<end>]}
+// Keeps shape dims in registers until fully validated (ZERO rollback bloat!).
+// Returns `next_pos > 0` on success, or `0` to let `st_parse` fall back to `st_parse_tensor_entry_slow`.
+fn st_parse_tensor_entry_fast(inout st: SafeTensors, header: Slice<u8>, p0: u64, name_hash: u64, start_pos: usize) -> usize with { Alloc } {
+  let mut pos = start_pos
+  // Check exact `{"dtype":` (9 bytes) inline
+  let mut hdr_ok = false
+  if pos <= header.len && pos + 9 <= header.len {
+    hdr_ok = header[pos] == b'{' && header[pos + 1] == b'"' && header[pos + 2] == b'd' && header[pos + 3] == b't' && header[pos + 4] == b'y' && header[pos + 5] == b'p' && header[pos + 6] == b'e' && header[pos + 7] == b'"' && header[pos + 8] == b':'
+  }
+  if !hdr_ok {
+    return 0
+  }
+  pos = pos + 9
+
+  let dt_packed = st_parse_quoted_dtype(header, pos)
+  if dt_packed == 0 {
+    return 0
+  }
+  let elem_size: u64 = dt_packed >> 13
+  let dtype: u64 = (dt_packed >> 5) & 255
+  pos = pos + ((dt_packed & 31) as usize)
+
+  // Check exact `,"shape":[` (10 bytes) inline
+  let mut shp_ok = false
+  if pos <= header.len && pos + 10 <= header.len {
+    shp_ok = header[pos] == b',' && header[pos + 1] == b'"' && header[pos + 2] == b's' && header[pos + 3] == b'h' && header[pos + 4] == b'a' && header[pos + 5] == b'p' && header[pos + 6] == b'e' && header[pos + 7] == b'"' && header[pos + 8] == b':' && header[pos + 9] == b'['
+  }
+  if !shp_ok {
+    return 0
+  }
+  let shape_open_br = pos + 9
+  pos = pos + 10
+
+  // Parse 0D, 1D, or 2D shape in a single verified byte-exact pass (3D+ / whitespace falls back to general parser)
+  let mut ndim: usize = 0
+  let mut d0: u64 = 0
+  let mut d1: u64 = 0
+  let mut numel: u64 = 1
+
+  if pos >= header.len {
+    return 0
+  }
+  if header[pos] == b']' {
+    let shape_close_br = pos
+    if st_verify_shape_empty_bytes(header, shape_open_br, shape_close_br) == 0 {
+      return 0
+    }
+    pos = pos + 1
+  } else {
+    let end0 = st_parse_dec_single_pass(header, pos, inout d0)
+    if end0 == 0 || end0 >= header.len {
+      return 0
+    }
+    let sep0 = header[end0]
+    if sep0 == b']' {
+      pos = end0 + 1
+      ndim = 1
+      numel = d0
+    } else if sep0 == b',' {
+      let end1 = st_parse_dec_single_pass(header, end0 + 1, inout d1)
+      if end1 == 0 || end1 >= header.len || header[end1] != b']' {
+        return 0
+      }
+      pos = end1 + 1
+      ndim = 2
+      if d0 == 0 || d1 == 0 {
+        numel = 0
+      } else if d1 >= 1 {
+        if ((d0 | d1) >> 32) == 0 {
+          numel = d0 * d1
+        } else {
+          let u64_max: u64 = 18446744073709551615
+          if d0 > u64_max / d1 {
+            return 0
+          }
+          numel = d0 * d1
+        }
+      }
+    } else {
+      return 0
+    }
+  }
+
+  // Check exact `,"data_offsets":[` (17 bytes) inline using NEON u8x16 + '['
+  let mut off_ok = false
+  if pos <= header.len && pos + 17 <= header.len {
+    let pat = ",\"data_offsets\":"
+    let z: usize = 0
+    if z + 16 <= pat.len {
+      if u8x16::load(header, pos).eq(u8x16::load(pat, z)).count() == 16 {
+        off_ok = header[pos + 16] == b'['
+      }
+    }
+  }
+  if !off_ok {
+    return 0
+  }
+  let open_br = pos + 16
+
+  // Parse data_offsets `[data_start,data_end]` in a single verified byte-exact pass
+  let mut data_start: u64 = 0
+  let mut data_end: u64 = 0
+  let mut off_comma: usize = 0
+  let close_br = st_parse_compact_u64_pair(header, open_br, inout data_start, inout off_comma, inout data_end)
+  if close_br == 0 {
+    return 0
+  }
+  pos = close_br + 1
+  if pos >= header.len || header[pos] != b'}' {
+    return 0
+  }
+  pos = pos + 1
+
+  // Validate byte bounds & exact bit-based size `(numel * elem_bits) == (data_end - data_start) * 8`
+  if data_start > data_end || data_end > st.data_len {
+    return 0
+  }
+  if !st_check_bit_span(numel, elem_size, data_end - data_start) {
+    return 0
+  }
+
+  // Commit shape dims & entry (only after 100% validation succeeds!)
+  let shape_off = st.shapes.len
+  if ndim >= 1 {
+    st.shapes.push(d0)
+    if ndim == 2 {
+      st.shapes.push(d1)
+    }
+  }
+  let p1: u64 = (shape_off << 35) | (ndim << 6) | dtype
+  if !st_push_entry_hashed(inout st, p0, p1, name_hash, data_start, data_end) {
+    return 0
+  }
+  pos
+}
+
+fn st_parse(buf: Slice<u8>) -> SafeTensors with { Alloc } {
+  // 1-2. Verified byte-exact 8-byte LE header length framing (2 <= header_len <= 100_000_000 && 8 + header_len <= buf.len)
+  let header_len = st_parse_header_frame(buf)
+  if header_len == 0 {
+    return st_invalid()
+  }
+
+  let data_base: u64 = 8 + header_len
+  let data_len: u64 = buf.len - data_base
+  let header = st_subslice(buf, 8, header_len)
+
+  // 2b. Validate strict RFC 3629 UTF-8 across the entire JSON header
+  if !st_validate_utf8(header) {
+    return st_invalid()
+  }
+
+  // 3. Top-level JSON header must be `{ ... }`
+  let mut pos: usize = 0
+  if pos < header.len && header[pos] <= b' ' {
+    pos = st_skip_ws_slow(header, pos)
+  }
+  if pos >= header.len {
+    return st_invalid()
+  }
+  if header[pos] != b'{' {
+    return st_invalid()
+  }
+  let open_brace_pos = pos
+  pos = pos + 1
+  if pos < header.len && header[pos] <= b' ' {
+    pos = st_skip_ws_slow(header, pos)
+  }
+
+  let mut st = st_alloc_empty(header, data_base, data_len)
+
+  if pos >= header.len {
+    st.valid = false
+    return st
+  }
+
+  // Empty header `{}` is valid (0 tensors)
+  if header[pos] == b'}' {
+    if st_verify_header_open_close(header, open_brace_pos, pos) == 0 {
+      st.valid = false
+    }
+    return st
+  }
+
+  // 4. Parse all key-value pairs in header object, tracking sortedness for O(N) overlap fast path
+  let mut parse_ok = true
+  let mut seen_meta = false
+  let mut close_brace_pos: usize = 0
+  while true {
+    if pos >= header.len {
+      parse_ok = false
+      break
+    }
+    if header[pos] != b'"' {
+      parse_ok = false
+      break
+    }
+    let key_open_q = pos
+    let raw_kstart = pos + 1
+    let mut kstart = raw_kstart
+    let mut klen: usize = 0
+    let mut kend: usize = 0
+    let fast_colon = st_scan_plain_key_colon(header, key_open_q, inout kend)
+    if fast_colon != 0 {
+      klen = kend - raw_kstart
+      pos = fast_colon + 1
+    } else {
+      kend = st_scan_string_end(header, pos)
+      if kend >= header.len {
+        parse_ok = false
+        break
+      }
+      klen = kend - raw_kstart
+      if st_slice_has_backslash(header, raw_kstart, kend) {
+        let dec_off = st.names.len
+        if !st_decode_json_string(header, raw_kstart, kend, inout st.names) {
+          parse_ok = false
+          break
+        }
+        kstart = dec_off
+        klen = st.names.len - dec_off
+      }
+      pos = kend + 1
+      if pos < header.len && header[pos] <= b' ' {
+        pos = st_skip_ws_slow(header, pos)
+      }
+      if pos >= header.len {
+        parse_ok = false
+        break
+      }
+      if header[pos] != b':' {
+        parse_ok = false
+        break
+      }
+      if st_verify_key_colon_span(header, key_open_q, kend, pos) == 0 {
+        parse_ok = false
+        break
+      }
+      pos = pos + 1
+    }
+    if pos < header.len && header[pos] <= b' ' {
+      pos = st_skip_ws_slow(header, pos)
+    }
+
+    let mut is_meta = false
+    if klen == 12 && kstart <= st.names.len && klen <= st.names.len - kstart {
+      is_meta = slice_eq(st.names.slice(kstart, kstart + klen), "__metadata__")
+    }
+    if is_meta {
+      // Reject duplicate `__metadata__`, accept ONLY `null` or `{ string: string, ... }`
+      if seen_meta {
+        parse_ok = false
+        break
+      }
+      seen_meta = true
+      let sk = st_parse_metadata_strict(header, pos)
+      if !sk.ok {
+        parse_ok = false
+        break
+      }
+      pos = sk.next_pos
+    } else {
+      let mut khash: u64 = 0
+      if kstart <= st.names.len && klen <= st.names.len - kstart {
+        khash = st_name_hash(st.names.slice(kstart, kstart + klen))
+      }
+      let p0: u64 = (kstart << 32) | klen
+      let mut next_p = st_parse_tensor_entry_fast(inout st, header, p0, khash, pos)
+      if next_p == 0 {
+        next_p = st_parse_tensor_entry_slow(inout st, header, kstart, klen, khash, pos)
+        if next_p == 0 {
+          parse_ok = false
+          break
+        }
+      }
+      pos = next_p
+    }
+
+    if pos < header.len && header[pos] <= b' ' {
+      pos = st_skip_ws_slow(header, pos)
+    }
+    if pos >= header.len {
+      parse_ok = false
+      break
+    }
+    let sep = header[pos]
+    if sep == b',' {
+      pos = pos + 1
+      if pos < header.len && header[pos] <= b' ' {
+        pos = st_skip_ws_slow(header, pos)
+      }
+      continue
+    }
+    if sep == b'}' {
+      close_brace_pos = pos
+      pos = pos + 1
+      break
+    }
+    parse_ok = false
+    break
+  }
+
+  if !parse_ok {
+    st.valid = false
+    return st
+  }
+
+  // Only trailing ASCII whitespace (e.g. 8-byte alignment space padding) is allowed after `}`
+  if st_verify_header_open_close(header, open_brace_pos, close_brace_pos) == 0 {
+    st.valid = false
+    return st
+  }
+
+  // 5. Reject overlapping non-empty tensor byte ranges (O(N) fast path when already sorted, O(N log N) fallback)
+  if !st.is_sorted {
+    if !st_check_no_overlaps(st) {
+      st.valid = false
+      return st
+    }
+  }
+
+  st
+}
+
+fn st_tensor_at(st: SafeTensors, idx: usize) -> TensorInfo {
+  if !st.valid || idx >= st.count {
+    return tensor_info_none()
+  }
+  let base = idx << 2
+  if base <= st.entries.len {
+    if base + 4 <= st.entries.len {
+      let p0: u64 = st.entries[base]
+      let p1: u64 = st.entries[base + 1]
+      let dstart: u64 = st.entries[base + 2]
+      let dend: u64 = st.entries[base + 3]
+
+      let noff: usize = p0 >> 32
+      let nlen: usize = p0 & 4294967295
+      let dtype: u64 = p1 & 63
+      let ndim: usize = (p1 >> 6) & 536870911
+      let soff: usize = p1 >> 35
+
+      let mut d0: u64 = 0
+      let mut d1: u64 = 0
+      let mut d2: u64 = 0
+      let mut d3: u64 = 0
+      if ndim > 0 && soff < st.shapes.len {
+        d0 = st.shapes[soff]
+        if ndim > 1 && soff + 1 < st.shapes.len {
+          d1 = st.shapes[soff + 1]
+          if ndim > 2 && soff + 2 < st.shapes.len {
+            d2 = st.shapes[soff + 2]
+            if ndim > 3 && soff + 3 < st.shapes.len {
+              d3 = st.shapes[soff + 3]
+            }
+          }
+        }
+      }
+
+      return TensorInfo {
+        name_off: noff,
+        name_len: nlen,
+        dtype: dtype,
+        ndim: ndim,
+        shape_off: soff,
+        dim0: d0,
+        dim1: d1,
+        dim2: d2,
+        dim3: d3,
+        data_start: dstart,
+        data_end: dend,
+        ok: true,
+      }
+    }
+  }
+  tensor_info_none()
+}
+
+fn st_find(st: SafeTensors, name: Slice<u8>) -> TensorInfo {
+  if !st.valid || st.hash.len == 0 {
+    return tensor_info_none()
+  }
+  let mask = st.hash.len - 1
+  let h = st_name_hash(name)
+  let tag32: u64 = h >> 32
+  let mut slot: usize = h & mask
+  while true {
+    let v: u64 = st.hash[slot]
+    if v == 0 {
+      return tensor_info_none()
+    }
+    if (v >> 32) == tag32 {
+      let idx: usize = (v & 4294967295) - 1
+      let base = idx << 2
+      if base <= st.entries.len && base + 4 <= st.entries.len {
+        let p0: u64 = st.entries[base]
+        let nlen: usize = p0 & 4294967295
+        if nlen == name.len {
+          let noff: usize = p0 >> 32
+          if noff <= st.names.len && nlen <= st.names.len - noff {
+            if st_slice_eq(st.names.slice(noff, noff + nlen), name) {
+              let p1: u64 = st.entries[base + 1]
+              let dstart: u64 = st.entries[base + 2]
+              let dend: u64 = st.entries[base + 3]
+              let dtype: u64 = p1 & 63
+              let ndim: usize = (p1 >> 6) & 536870911
+              let soff: usize = p1 >> 35
+              let mut d0: u64 = 0
+              let mut d1: u64 = 0
+              let mut d2: u64 = 0
+              let mut d3: u64 = 0
+              if ndim > 0 && soff < st.shapes.len {
+                d0 = st.shapes[soff]
+                if ndim > 1 && soff + 1 < st.shapes.len {
+                  d1 = st.shapes[soff + 1]
+                  if ndim > 2 && soff + 2 < st.shapes.len {
+                    d2 = st.shapes[soff + 2]
+                    if ndim > 3 && soff + 3 < st.shapes.len {
+                      d3 = st.shapes[soff + 3]
+                    }
+                  }
+                }
+              }
+              return TensorInfo {
+                name_off: noff,
+                name_len: nlen,
+                dtype: dtype,
+                ndim: ndim,
+                shape_off: soff,
+                dim0: d0,
+                dim1: d1,
+                dim2: d2,
+                dim3: d3,
+                data_start: dstart,
+                data_end: dend,
+                ok: true,
+              }
+            }
+          }
+        }
+      }
+    }
+    slot = (slot + 1) & mask
+  }
+  tensor_info_none()
+}
+
+fn st_tensor_name(st: SafeTensors, info: TensorInfo) -> Slice<u8> {
+  if !st.valid || !info.ok {
+    return ""
+  }
+  if info.name_off > st.names.len || info.name_len > st.names.len - info.name_off {
+    return ""
+  }
+  st.names.slice(info.name_off, info.name_off + info.name_len)
+}
+
+fn st_shape_dim(st: SafeTensors, info: TensorInfo, axis: usize) -> u64 {
+  if !st.valid || !info.ok || axis >= info.ndim {
+    return 0
+  }
+  let idx = info.shape_off + axis
+  if idx >= st.shapes.len {
+    return 0
+  }
+  st.shapes[idx]
+}
+
+fn st_tensor_nbytes(info: TensorInfo) -> u64 {
+  if !info.ok || info.data_end < info.data_start {
+    return 0
+  }
+  info.data_end - info.data_start
+}
+
+fn st_tensor_numel(st: SafeTensors, info: TensorInfo) -> u64 {
+  if !st.valid || !info.ok {
+    return 0
+  }
+  let mut acc: u64 = 1
+  for i in 0..info.ndim {
+    acc = acc * st_shape_dim(st, info, i)
+  }
+  acc
+}
+
+// Zero-copy slice directly into `buf` at `[8 + header_len + data_start .. 8 + header_len + data_end]`.
+fn st_tensor_slice(st: SafeTensors, buf: Slice<u8>, info: TensorInfo) -> Slice<u8> {
+  if !st.valid || !info.ok {
+    return ""
+  }
+  if info.data_start > info.data_end || info.data_end > st.data_len {
+    return ""
+  }
+  if st.data_base > buf.len {
+    return ""
+  }
+  if info.data_end > buf.len - st.data_base {
+    return ""
+  }
+  let abs_start: u64 = st.data_base + info.data_start
+  let abs_end: u64 = st.data_base + info.data_end
+  st_subslice(buf, abs_start, abs_end - abs_start)
+}
+
+fn st_free(move st: SafeTensors) with { Alloc } {
+  st.entries.free()
+  st.shapes.free()
+  st.names.free()
+  st.hash.free()
+  consume(move st)
+}
+
+// ============================================================================
+// 6. Sharded `model.safetensors.index.json` Zero-Copy Shard Lookup (pure)
+// ============================================================================
+
+// Parses HuggingFace `model.safetensors.index.json` `"weight_map"` and returns
+// the zero-copy shard filename slice for `tensor_name` (or `""` if absent/malformed).
+fn st_index_find_shard(index_json: Slice<u8>, tensor_name: Slice<u8>) -> Slice<u8> {
+  let mut pos = json_skip_ws(index_json, 0)
+  if pos >= index_json.len {
+    return ""
+  }
+  if index_json[pos] != b'{' {
+    return ""
+  }
+  pos = json_skip_ws(index_json, pos + 1)
+  if pos >= index_json.len {
+    return ""
+  }
+  if index_json[pos] == b'}' {
+    return ""
+  }
+
+  while true {
+    if pos >= index_json.len {
+      return ""
+    }
+    if index_json[pos] != b'"' {
+      return ""
+    }
+    let kend = st_scan_string_end(index_json, pos)
+    if kend >= index_json.len {
+      return ""
+    }
+    let top_key = st_subslice(index_json, pos + 1, kend - (pos + 1))
+    pos = json_skip_ws(index_json, kend + 1)
+    if pos >= index_json.len {
+      return ""
+    }
+    if index_json[pos] != b':' {
+      return ""
+    }
+    pos = json_skip_ws(index_json, pos + 1)
+
+    if slice_eq(top_key, "weight_map") {
+      if pos >= index_json.len {
+        return ""
+      }
+      if index_json[pos] != b'{' {
+        return ""
+      }
+      pos = json_skip_ws(index_json, pos + 1)
+      if pos >= index_json.len {
+        return ""
+      }
+      if index_json[pos] == b'}' {
+        return ""
+      }
+      while true {
+        if pos >= index_json.len {
+          return ""
+        }
+        if index_json[pos] != b'"' {
+          return ""
+        }
+        let tk_end = st_scan_string_end(index_json, pos)
+        if tk_end >= index_json.len {
+          return ""
+        }
+        let tname = st_subslice(index_json, pos + 1, tk_end - (pos + 1))
+        pos = json_skip_ws(index_json, tk_end + 1)
+        if pos >= index_json.len {
+          return ""
+        }
+        if index_json[pos] != b':' {
+          return ""
+        }
+        pos = json_skip_ws(index_json, pos + 1)
+        if pos >= index_json.len {
+          return ""
+        }
+        if index_json[pos] != b'"' {
+          return ""
+        }
+        let val_end = st_scan_string_end(index_json, pos)
+        if val_end >= index_json.len {
+          return ""
+        }
+        if slice_eq(tname, tensor_name) {
+          return st_subslice(index_json, pos + 1, val_end - (pos + 1))
+        }
+        pos = json_skip_ws(index_json, val_end + 1)
+        if pos >= index_json.len {
+          return ""
+        }
+        let sep = index_json[pos]
+        if sep == b',' {
+          pos = json_skip_ws(index_json, pos + 1)
+          continue
+        }
+        if sep == b'}' {
+          return ""
+        }
+        return ""
+      }
+      return ""
+    } else {
+      let sk = st_json_skip_value(index_json, pos, 0)
+      if !sk.ok {
+        return ""
+      }
+      pos = json_skip_ws(index_json, sk.next_pos)
+      if pos >= index_json.len {
+        return ""
+      }
+      let sep = index_json[pos]
+      if sep == b',' {
+        pos = json_skip_ws(index_json, pos + 1)
+        continue
+      }
+      if sep == b'}' {
+        return ""
+      }
+      return ""
+    }
+  }
+  ""
+}

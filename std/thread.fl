@@ -1,0 +1,84 @@
+// std/thread.fl — Composable POSIX pthread mutex & condvar primitives (`0` Unsafe).
+// Uses typed `extern "C" fn` bindings gated by the `Thread` effect and linear structs
+// to guarantee `pthread_mutex_destroy` / `pthread_cond_destroy` teardown.
+
+@link_name("pthread_mutex_init")
+extern "C" fn posix_mutex_init(mtx: u64, attr: u64) -> i64 with { Thread }
+
+@link_name("pthread_mutex_lock")
+extern "C" fn posix_mutex_lock(mtx: u64) -> i64 with { Thread }
+
+@link_name("pthread_mutex_unlock")
+extern "C" fn posix_mutex_unlock(mtx: u64) -> i64 with { Thread }
+
+@link_name("pthread_mutex_destroy")
+extern "C" fn posix_mutex_destroy(mtx: u64) -> i64 with { Thread }
+
+@link_name("pthread_cond_init")
+extern "C" fn posix_cond_init(cv: u64, attr: u64) -> i64 with { Thread }
+
+@link_name("pthread_cond_wait")
+extern "C" fn posix_cond_wait(cv: u64, mtx: u64) -> i64 with { Thread }
+
+@link_name("pthread_cond_signal")
+extern "C" fn posix_cond_signal(cv: u64) -> i64 with { Thread }
+
+@link_name("pthread_cond_broadcast")
+extern "C" fn posix_cond_broadcast(cv: u64) -> i64 with { Thread }
+
+@link_name("pthread_cond_destroy")
+extern "C" fn posix_cond_destroy(cv: u64) -> i64 with { Thread }
+
+linear struct Mutex {
+  // 64 bytes covers both macOS ARM64 (`sizeof(pthread_mutex_t)=64`) and Linux x86-64 (`40`).
+  storage: Buf<u8>,
+}
+
+linear struct CondVar {
+  // 64 bytes covers both macOS ARM64 (`sizeof(pthread_cond_t)=48`) and Linux x86-64 (`48`).
+  storage: Buf<u8>,
+}
+
+fn mutex_new() -> Mutex with { Thread, Alloc } {
+  let storage = BufU8::zeros(64)
+  let _ = posix_mutex_init(Ffi.buf_ptr(storage), 0)
+  Mutex { storage: storage }
+}
+
+fn mutex_lock(inout m: Mutex) -> i64 with { Thread } {
+  posix_mutex_lock(Ffi.buf_ptr(m.storage))
+}
+
+fn mutex_unlock(inout m: Mutex) -> i64 with { Thread } {
+  posix_mutex_unlock(Ffi.buf_ptr(m.storage))
+}
+
+fn mutex_free(move m: Mutex) with { Thread, Alloc } {
+  let _ = posix_mutex_destroy(Ffi.buf_ptr(m.storage))
+  m.storage.free()
+  consume(move m)
+}
+
+fn condvar_new() -> CondVar with { Thread, Alloc } {
+  let storage = BufU8::zeros(64)
+  let _ = posix_cond_init(Ffi.buf_ptr(storage), 0)
+  CondVar { storage: storage }
+}
+
+fn condvar_wait(inout cv: CondVar, inout m: Mutex) -> i64 with { Thread } {
+  posix_cond_wait(Ffi.buf_ptr(cv.storage), Ffi.buf_ptr(m.storage))
+}
+
+fn condvar_signal(inout cv: CondVar) -> i64 with { Thread } {
+  posix_cond_signal(Ffi.buf_ptr(cv.storage))
+}
+
+fn condvar_broadcast(inout cv: CondVar) -> i64 with { Thread } {
+  posix_cond_broadcast(Ffi.buf_ptr(cv.storage))
+}
+
+fn condvar_free(move cv: CondVar) with { Thread, Alloc } {
+  let _ = posix_cond_destroy(Ffi.buf_ptr(cv.storage))
+  cv.storage.free()
+  consume(move cv)
+}

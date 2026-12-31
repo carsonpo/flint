@@ -1,0 +1,5 @@
+fn f(a: u32) -> u32
+  requires a >= 1
+  ensures result >= a
+{ a * 65537 } proof { omega }
+fn main() with { Fs } { Fs.print_u64(f(65536) as u64) }

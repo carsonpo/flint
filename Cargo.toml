@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/flint-core",
+    "crates/flint-syntax",
+    "crates/flint-check",
+    "crates/flint-proof",
+    "crates/flint-check-proof",
+    "crates/flint-ir",
+    "crates/flint-arm64",
+    "crates/flint-x86_64",
+    "crates/flint-wasm",
+    "crates/flint",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/carsonpo/flint"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+collapsible_if = "allow"
+only_used_in_recursion = "allow"

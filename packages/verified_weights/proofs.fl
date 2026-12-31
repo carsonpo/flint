@@ -1,0 +1,1851 @@
+// packages/verified_weights/proofs.fl
+// Machine-checked formal proofs for Zero-Copy Safetensors + GGUF v2/v3 weight loaders.
+// Zero `sorry`, zero `Unsafe`, zero `@trusted`, zero external SMT solvers.
+//
+// Proof coverage by category:
+//   - Soundness + completeness (`result == 1 <=> spec`):
+//       `vw_verify_unique_sorted_keys`, `vw_verify_order_bijection`, `vw_verify_ranges_permutation`,
+//       `st_verify_raw_frame`, `st_verify_tensor_entry`, `st_verify_table_aligned`,
+//       `st_verify_shape_product`, `st_verify_table_entries`, `st_verify_table_contiguous_disjoint`,
+//       `st_verify_end_to_end`, `gguf_verify_header_frame`, `gguf_parse_nonempty_str_end`,
+//       `gguf_parse_str_end`, `gguf_parse_tensor_body_end`, `gguf_verify_tensor_tail`,
+//       `gguf_verify_outer_product`, `gguf_verify_quant_row_bytes`, `gguf_verify_table_quant_rows`,
+//       `gguf_verify_table_packed_aligned`, `gguf_verify_layout_end_to_end`.
+//   - Soundness (`result == 1 => spec`):
+//       `st_verify_table_shapes`, `gguf_verify_table_outer_products`,
+//       `gguf_verify_tensor_dims_bytes`, `gguf_verify_tensor_info_bytes`.
+//   - Exact specification proofs (all 37 live `llama.cpp` GGML quantization types + 0 otherwise):
+//       `gguf_quant_block_elems`, `gguf_quant_block_bytes`.
+//   - Byte-exact little-endian readers & Peano induction theorems/lemmas:
+//       `vw_mul_div_bound_no_overflow`, `vw_u32_le_roundtrip`, `vw_u64_le_roundtrip`,
+//       `vw_read_u32_le`, `vw_read_u64_le`, `gguf_parse_tensor_dim`, `vw_span_adj_step`,
+//       `vw_spans_pairwise_disjoint`, `vw_zero_sized_tensor_tiling`, `vw_strict_sorted_step`,
+//       `vw_sorted_keys_pairwise_unique`, `vw_gguf_adj_step`, `vw_gguf_pairwise_disjoint`,
+//       `gguf_align_offset`, `gguf_align_idempotent_check`.
+
+// ============================================================================
+// 0. Canonical Inductive Product Spec & Shared Arithmetic / Induction Theorems
+// ============================================================================
+
+pub spec fn slice_prod(xs: Slice<u64>, lo: usize, hi: usize) -> u64 {
+  let mut p: u64 = 1
+  for i in lo..hi {
+    if i < xs.len {
+      p = p * xs[i]
+    }
+  }
+  p
+}
+
+pub lemma vw_mul_div_bound_no_overflow(a: u64, b: u64, limit: u64)
+  requires b >= 1
+  requires a <= limit / b
+  ensures a * b <= limit
+{
+  omega
+}
+
+// Little-endian 4-byte uniqueness theorem: `b0 + b1*256 + b2*65536 + b3*16777216` uniquely
+// determines all 4 bytes (`"GGUF"` == 0x46554747 <=> [71, 71, 85, 70]) and round-trips bit-exact.
+pub theorem vw_u32_le_roundtrip(b0: u64, b1: u64, b2: u64, b3: u64)
+  requires b0 <= 255 && b1 <= 255 && b2 <= 255 && b3 <= 255
+  ensures (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) % 256 == b0
+  ensures ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) / 256) % 256 == b1
+  ensures ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) / 65536) % 256 == b2
+  ensures (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) / 16777216 == b3
+{
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) / 16777216 == b3
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) / 65536 == b2 + b3 * 256
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) / 256 == b1 + b2 * 256 + b3 * 65536
+  omega
+}
+
+// Little-endian 8-byte uniqueness theorem: `b0 + b1*256 + ... + b7*2^56` uniquely
+// determines all 8 bytes and round-trips bit-exact.
+pub theorem vw_u64_le_roundtrip(b0: u64, b1: u64, b2: u64, b3: u64, b4: u64, b5: u64, b6: u64, b7: u64)
+  requires b0 <= 255 && b1 <= 255 && b2 <= 255 && b3 <= 255
+  requires b4 <= 255 && b5 <= 255 && b6 <= 255 && b7 <= 255
+  ensures (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) % 256 == b0
+  ensures ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 256) % 256 == b1
+  ensures ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 65536) % 256 == b2
+  ensures ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 16777216) % 256 == b3
+  ensures ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 4294967296) % 256 == b4
+  ensures ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 1099511627776) % 256 == b5
+  ensures ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 281474976710656) % 256 == b6
+  ensures (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 72057594037927936 == b7
+{
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 72057594037927936 == b7
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 281474976710656 == b6 + b7 * 256
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 1099511627776 == b5 + b6 * 256 + b7 * 65536
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 4294967296 == b4 + b5 * 256 + b6 * 65536 + b7 * 16777216
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 16777216 == b3 + b4 * 256 + b5 * 65536 + b6 * 16777216 + b7 * 4294967296
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 65536 == b2 + b3 * 256 + b4 * 65536 + b5 * 16777216 + b6 * 4294967296 + b7 * 1099511627776
+  assert (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936) / 256 == b1 + b2 * 256 + b3 * 65536 + b4 * 16777216 + b5 * 4294967296 + b6 * 1099511627776 + b7 * 281474976710656
+  omega
+}
+
+// Byte-exact little-endian `u32` reader proved equal to `buf[off] + buf[off+1]*256 + ... + buf[off+3]*2^24`.
+@inline
+pub fn vw_read_u32_le(buf: Slice<u8>, off: usize) -> u32
+  requires off <= buf.len && 4 <= buf.len - off
+  ensures (result as u64) == buf.load_u32_le(off)
+  ensures (result as u64) == (buf[off] as u64) + (buf[off + 1] as u64) * 256 + (buf[off + 2] as u64) * 65536 + (buf[off + 3] as u64) * 16777216
+{
+  let b0: u64 = buf[off] as u64
+  let b1: u64 = buf[off + 1] as u64
+  let b2: u64 = buf[off + 2] as u64
+  let b3: u64 = buf[off + 3] as u64
+  (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) as u32
+} proof {
+  omega
+}
+
+// Byte-exact little-endian `u64` reader proved equal to `buf[off] + buf[off+1]*256 + ... + buf[off+7]*2^56`.
+@inline
+pub fn vw_read_u64_le(buf: Slice<u8>, off: usize) -> u64
+  requires off <= buf.len && 8 <= buf.len - off
+  ensures result == buf.load_u64_le(off)
+  ensures result == (buf[off] as u64) + (buf[off + 1] as u64) * 256 + (buf[off + 2] as u64) * 65536 + (buf[off + 3] as u64) * 16777216 + (buf[off + 4] as u64) * 4294967296 + (buf[off + 5] as u64) * 1099511627776 + (buf[off + 6] as u64) * 281474976710656 + (buf[off + 7] as u64) * 72057594037927936
+{
+  let b0: u64 = buf[off] as u64
+  let b1: u64 = buf[off + 1] as u64
+  let b2: u64 = buf[off + 2] as u64
+  let b3: u64 = buf[off + 3] as u64
+  let b4: u64 = buf[off + 4] as u64
+  let b5: u64 = buf[off + 5] as u64
+  let b6: u64 = buf[off + 6] as u64
+  let b7: u64 = buf[off + 7] as u64
+  b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936
+} proof {
+  omega
+}
+
+// Inductive step for pairwise disjointness of sorted valid intervals `[starts[k], ends[k])`
+// (including zero-sized tensors where `starts[k] == ends[k]`!).
+pub theorem vw_span_adj_step(starts: Slice<u64>, ends: Slice<u64>, i: usize, d: usize)
+  requires starts.len == ends.len
+  requires i + d + 1 < starts.len
+  requires forall k in 0..starts.len: starts[k] <= ends[k]
+  requires forall k in 0..starts.len - 1: ends[k] <= starts[k + 1]
+  ensures ends[i] <= starts[i + d + 1]
+{
+  induction d {
+    omega
+  } step {
+    assert starts[i + d + 1] <= ends[i + d + 1]
+    assert ends[i + d + 1] <= starts[i + d + 2]
+    omega
+  }
+}
+
+// Pairwise disjointness theorem: adjacent non-overlap + valid spans => `forall i < j: ends[i] <= starts[j]`.
+pub theorem vw_spans_pairwise_disjoint(starts: Slice<u64>, ends: Slice<u64>)
+  requires starts.len == ends.len
+  requires forall k in 0..starts.len: starts[k] <= ends[k]
+  requires forall k in 0..starts.len - 1: ends[k] <= starts[k + 1]
+  ensures forall i in 0..starts.len: forall j in i + 1..starts.len: ends[i] <= starts[j]
+{
+  intro i
+  intro j
+  use_lemma vw_span_adj_step(starts, ends, i, j - i - 1)
+  omega
+}
+
+// Zero-sized tensor tiling theorem: inserting any zero-sized interval `[p, p)` between `[s0, p)` and
+// `[p, e1)` preserves complete coverage, disjointness, and total byte sum `(p - s0) + 0 + (e1 - p) == e1 - s0`.
+pub theorem vw_zero_sized_tensor_tiling(s0: u64, p: u64, e1: u64, payload_len: u64)
+  requires s0 <= p && p <= e1 && e1 <= payload_len
+  ensures s0 <= p && p <= p && p <= e1
+  ensures (p - s0) + (p - p) + (e1 - p) == e1 - s0
+{
+  omega
+}
+
+// Strictly increasing keys => pairwise distinct keys (uniqueness by induction).
+pub theorem vw_strict_sorted_step(keys: Slice<u64>, i: usize, d: usize)
+  requires i + d + 1 < keys.len
+  requires forall k in 0..keys.len - 1: keys[k] < keys[k + 1]
+  ensures keys[i] < keys[i + d + 1]
+{
+  induction d {
+    omega
+  } step {
+    assert keys[i + d + 1] < keys[i + d + 2]
+    omega
+  }
+}
+
+pub theorem vw_sorted_keys_pairwise_unique(keys: Slice<u64>)
+  requires forall k in 0..keys.len - 1: keys[k] < keys[k + 1]
+  ensures forall i in 0..keys.len: forall j in i + 1..keys.len: keys[i] != keys[j]
+{
+  intro i
+  intro j
+  use_lemma vw_strict_sorted_step(keys, i, j - i - 1)
+  omega
+}
+
+// Verified unique-keys checker (soundness + completeness):
+// `result == 1 <=> forall k in 0..keys.len - 1: keys[k] < keys[k + 1]` (and implies pairwise distinctness).
+pub fn vw_verify_unique_sorted_keys(keys: Slice<u64>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall i in 0..keys.len: forall j in i + 1..keys.len: keys[i] != keys[j])
+  ensures (forall k in 0..keys.len - 1: keys[k] < keys[k + 1]) => (result == 1)
+{
+  if keys.len <= 1 {
+    return 1
+  }
+  let lim = keys.len - 1
+  let mut i: usize = 0
+  while i < lim && i + 1 < keys.len
+    invariant i <= lim
+    invariant lim + 1 == keys.len
+    invariant forall k in 0..i: keys[k] < keys[k + 1]
+    decreases lim - i
+  {
+    if keys[i] >= keys[i + 1] {
+      return 0
+    }
+    i = i + 1
+  }
+  use_lemma vw_sorted_keys_pairwise_unique(keys)
+  1
+} proof {
+  omega
+}
+
+// Inductive step for GGUF `(offsets[k], sizes[k])` pairwise non-overlap.
+pub theorem vw_gguf_adj_step(offsets: Slice<u64>, sizes: Slice<u64>, i: usize, d: usize)
+  requires offsets.len == sizes.len
+  requires i + d + 1 < offsets.len
+  requires forall k in 0..offsets.len - 1: offsets[k] + sizes[k] <= offsets[k + 1]
+  ensures offsets[i] + sizes[i] <= offsets[i + d + 1]
+{
+  induction d {
+    omega
+  } step {
+    assert offsets[i + d + 1] + sizes[i + d + 1] <= offsets[i + d + 2]
+    omega
+  }
+}
+
+pub theorem vw_gguf_pairwise_disjoint(offsets: Slice<u64>, sizes: Slice<u64>)
+  requires offsets.len == sizes.len
+  requires forall k in 0..offsets.len - 1: offsets[k] + sizes[k] <= offsets[k + 1]
+  ensures forall i in 0..offsets.len: forall j in i + 1..offsets.len: offsets[i] + sizes[i] <= offsets[j]
+{
+  intro i
+  intro j
+  use_lemma vw_gguf_adj_step(offsets, sizes, i, j - i - 1)
+  omega
+}
+
+// ============================================================================
+// 1. Verified O(n) Bijection / Permutation Certificate Checker
+//    Links parsed tensor arrays (`raw_*`) to sorted checked arrays (`s_*`)!
+// ============================================================================
+
+// Proves `order` and `inv_order` form an exact bijection on `0..order.len` AND
+// that `(s_starts[k], s_ends[k]) == (raw_starts[order[k]], raw_ends[order[k]])`
+// (soundness + completeness). Because `inv_order[i]` is the inverse of `order`,
+// every parsed tensor `i` maps uniquely to checked sorted slot `inv_order[i]`!
+pub fn vw_verify_order_bijection(order: Slice<u64>, inv_order: Slice<u64>) -> u64
+  requires order.len == inv_order.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    forall k in 0..order.len:
+    order[k] < order.len
+    && inv_order[k] < order.len
+    && inv_order[order[k]] == k
+    && order[inv_order[k]] == k
+  )
+  ensures (
+    forall k in 0..order.len:
+    order[k] < order.len
+    && inv_order[k] < order.len
+    && inv_order[order[k]] == k
+    && order[inv_order[k]] == k
+  ) => (result == 1)
+{
+  let n = order.len
+  let mut i: usize = 0
+  while i < n
+    invariant i <= n && n == order.len
+    invariant forall k in 0..i:
+      order[k] < n
+      && inv_order[k] < n
+      && inv_order[order[k]] == k
+      && order[inv_order[k]] == k
+    decreases n - i
+  {
+    let o = order[i] as usize
+    let iv = inv_order[i] as usize
+    if o >= inv_order.len {
+      return 0
+    }
+    if iv >= order.len {
+      return 0
+    }
+    if inv_order[o] != (i as u64) {
+      return 0
+    }
+    if order[iv] != (i as u64) {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Proves sorted `(s_starts, s_ends)` is an exact permutation of parsed `(raw_starts, raw_ends)`
+// via bijection `(order, inv_order)` (soundness + completeness), AND deduces the inverse relation:
+// every parsed tensor `i` has `(raw_starts[i], raw_ends[i]) == (s_starts[inv_order[i]], s_ends[inv_order[i]])`!
+pub fn vw_verify_ranges_permutation(
+  order: Slice<u64>,
+  inv_order: Slice<u64>,
+  raw_starts: Slice<u64>,
+  raw_ends: Slice<u64>,
+  s_starts: Slice<u64>,
+  s_ends: Slice<u64>
+) -> u64
+  requires order.len == inv_order.len
+  requires order.len == raw_starts.len
+  requires order.len == raw_ends.len
+  requires order.len == s_starts.len
+  requires order.len == s_ends.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    (forall k in 0..order.len:
+      order[k] < order.len
+      && inv_order[k] < order.len
+      && inv_order[order[k]] == k
+      && order[inv_order[k]] == k
+      && s_starts[k] == raw_starts[order[k]]
+      && s_ends[k] == raw_ends[order[k]])
+    && (forall i in 0..order.len:
+      raw_starts[i] == s_starts[inv_order[i]]
+      && raw_ends[i] == s_ends[inv_order[i]])
+  )
+  ensures (
+    forall k in 0..order.len:
+    order[k] < order.len
+    && inv_order[k] < order.len
+    && inv_order[order[k]] == k
+    && order[inv_order[k]] == k
+    && s_starts[k] == raw_starts[order[k]]
+    && s_ends[k] == raw_ends[order[k]]
+  ) => (result == 1)
+{
+  let bij_ok = vw_verify_order_bijection(order, inv_order)
+  if bij_ok == 0 {
+    return 0
+  }
+  let n = order.len
+  let mut i: usize = 0
+  while i < n
+    invariant i <= n && n == order.len
+    invariant forall k in 0..n:
+      order[k] < n && inv_order[k] < n && inv_order[order[k]] == k && order[inv_order[k]] == k
+    invariant forall k in 0..i:
+      s_starts[k] == raw_starts[order[k]] && s_ends[k] == raw_ends[order[k]]
+    decreases n - i
+  {
+    let o = order[i] as usize
+    if s_starts[i] != raw_starts[o] {
+      return 0
+    }
+    if s_ends[i] != raw_ends[o] {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// ============================================================================
+// 2. Formally Verified Safetensors Framing, Sub-Byte Bit Sizing, Shape Product,
+//    Complete Zero-Hole Coverage, Disjointness & Completeness
+// ============================================================================
+
+// Verifies raw Safetensors 8-byte little-endian header framing directly on `raw: Slice<u8>`
+// (soundness + completeness; matches HuggingFace `MAX_HEADER_SIZE = 100_000_000`).
+pub fn st_verify_raw_frame(raw: Slice<u8>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    raw.len >= 8
+    && raw.load_u64_le(0) == (raw[0] as u64) + (raw[1] as u64) * 256 + (raw[2] as u64) * 65536 + (raw[3] as u64) * 16777216 + (raw[4] as u64) * 4294967296 + (raw[5] as u64) * 1099511627776 + (raw[6] as u64) * 281474976710656 + (raw[7] as u64) * 72057594037927936
+    && raw.load_u64_le(0) >= 2
+    && raw.load_u64_le(0) <= 100000000
+    && raw.load_u64_le(0) <= raw.len - 8
+    && 8 + raw.load_u64_le(0) <= raw.len
+  )
+  ensures (
+    raw.len >= 8
+    && raw.load_u64_le(0) >= 2
+    && raw.load_u64_le(0) <= 100000000
+    && 8 + raw.load_u64_le(0) <= raw.len
+  ) => (result == 1)
+{
+  if raw.len < 8 {
+    return 0
+  }
+  let hdr_len = vw_read_u64_le(raw, 0)
+  if hdr_len < 2 {
+    return 0
+  }
+  if hdr_len > 100000000 {
+    return 0
+  }
+  let max_hdr = raw.len - 8
+  if hdr_len > max_hdr {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verifies one Safetensors tensor entry across ALL 21 HuggingFace `safetensors 0.8.0` dtypes
+// (4-bit `F4`, 6-bit `F6_E2M3`/`F6_E3M2`, 8-bit `BOOL`..`F8_E4M3FNUZ`, 16-bit, 32-bit, 64-bit `I64`/`U64`/`F64`/`C64`):
+//   - valid `dtype_bits` in `{4, 6, 8, 16, 32, 64}`
+//   - valid span `[start, end)` within `payload_len` (zero-sized `start == end` allowed)
+//   - exact byte-aligned bit size: `elem_count * dtype_bits == (end - start) * 8` (overflow-free!)
+//   - BOTH soundness AND completeness (`result == 1 <=> spec`)!
+pub fn st_verify_tensor_entry(
+  elem_count: u64,
+  dtype_bits: u64,
+  start: u64,
+  end: u64,
+  payload_len: u64
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    (dtype_bits == 4 || dtype_bits == 6 || dtype_bits == 8 || dtype_bits == 16 || dtype_bits == 32 || dtype_bits == 64)
+    && start <= end
+    && end <= payload_len
+    && elem_count * dtype_bits == (end - start) * 8
+  )
+  ensures (
+    (dtype_bits == 4 || dtype_bits == 6 || dtype_bits == 8 || dtype_bits == 16 || dtype_bits == 32 || dtype_bits == 64)
+    && start <= end
+    && end <= payload_len
+    && elem_count * dtype_bits == (end - start) * 8
+  ) => (result == 1)
+{
+  if start > end {
+    return 0
+  }
+  if end > payload_len {
+    return 0
+  }
+  let span = end - start
+  if dtype_bits == 4 {
+    if elem_count % 2 != 0 {
+      return 0
+    }
+    if elem_count / 2 != span {
+      return 0
+    }
+    return 1
+  }
+  if dtype_bits == 6 {
+    if elem_count % 4 != 0 {
+      return 0
+    }
+    let groups = elem_count / 4
+    if groups * 3 != span {
+      return 0
+    }
+    return 1
+  }
+  if dtype_bits != 8 && dtype_bits != 16 && dtype_bits != 32 && dtype_bits != 64 {
+    return 0
+  }
+  let mut dtype_bytes: u64 = 1
+  if dtype_bits == 16 { dtype_bytes = 2 }
+  if dtype_bits == 32 { dtype_bytes = 4 }
+  if dtype_bits == 64 { dtype_bytes = 8 }
+  let max_elems = span / dtype_bytes
+  if elem_count > max_elems {
+    return 0
+  }
+  use_lemma vw_mul_div_bound_no_overflow(elem_count, dtype_bytes, span)
+  if elem_count * dtype_bytes != span {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified Safetensors dtype alignment checker (soundness + completeness):
+// proves every byte-sized tensor's `starts[k]` and `ends[k]` are multiples of `dtype_bits[k] / 8`
+// (sub-byte `4`/`6`-bit dtypes have byte alignment `1`).
+pub fn st_verify_table_aligned(
+  starts: Slice<u64>,
+  ends: Slice<u64>,
+  dtype_bits: Slice<u64>
+) -> u64
+  requires starts.len == ends.len
+  requires starts.len == dtype_bits.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    forall k in 0..starts.len:
+    dtype_bits[k] >= 1
+    && ((dtype_bits[k] >= 8) => (starts[k] % (dtype_bits[k] / 8) == 0 && ends[k] % (dtype_bits[k] / 8) == 0))
+  )
+  ensures (
+    forall k in 0..starts.len:
+    dtype_bits[k] >= 1
+    && ((dtype_bits[k] >= 8) => (starts[k] % (dtype_bits[k] / 8) == 0 && ends[k] % (dtype_bits[k] / 8) == 0))
+  ) => (result == 1)
+{
+  let mut i: usize = 0
+  while i < starts.len && i < ends.len && i < dtype_bits.len
+    invariant i <= starts.len
+    invariant forall k in 0..i:
+      dtype_bits[k] >= 1
+      && ((dtype_bits[k] >= 8) => (starts[k] % (dtype_bits[k] / 8) == 0 && ends[k] % (dtype_bits[k] / 8) == 0))
+    decreases starts.len - i
+  {
+    let dbits = dtype_bits[i]
+    if dbits == 0 {
+      return 0
+    }
+    if dbits >= 8 {
+      let dsz = dbits / 8
+      if starts[i] % dsz != 0 {
+        return 0
+      }
+      if ends[i] % dsz != 0 {
+        return 0
+      }
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Loop-verified overflow-free arbitrary-rank shape product check matching `safetensors 0.8.0`:
+//   - Accepts `[1, 0]` and `[2^63, 0]` (zero after non-zero dim), rejects `[2^63, 2^63, 0]` (intermediate u64 overflow)
+//   - Proves exact `slice_prod(dims, start, start + ndim) == want_elems` AND `want_elems * dtype_bits == span_bytes * 8`!
+//   - Proves completeness: any valid non-overflowing shape with matching bit-span returns `1`!
+pub fn st_verify_shape_product(
+  dims: Slice<u64>,
+  start: usize,
+  ndim: usize,
+  dtype_bits: u64,
+  span_bytes: u64,
+  want_elems: u64
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    start <= dims.len
+    && ndim <= dims.len - start
+    && (dtype_bits == 4 || dtype_bits == 6 || dtype_bits == 8 || dtype_bits == 16 || dtype_bits == 32 || dtype_bits == 64)
+    && slice_prod(dims, start, start + ndim) == want_elems
+    && want_elems * dtype_bits == span_bytes * 8
+  )
+  ensures (
+    start <= dims.len
+    && ndim <= dims.len - start
+    && (dtype_bits == 4 || dtype_bits == 6 || dtype_bits == 8 || dtype_bits == 16 || dtype_bits == 32 || dtype_bits == 64)
+    && (forall k in 0..ndim: slice_prod(dims, start, start + k) <= 18446744073709551615 && slice_prod(dims, start, start + k + 1) <= 18446744073709551615)
+    && slice_prod(dims, start, start + ndim) == want_elems
+    && want_elems * dtype_bits == span_bytes * 8
+  ) => (result == 1)
+{
+  if start > dims.len {
+    return 0
+  }
+  if ndim > dims.len - start {
+    return 0
+  }
+  let ent_ok = st_verify_tensor_entry(want_elems, dtype_bits, 0, span_bytes, span_bytes)
+  if ent_ok == 0 {
+    return 0
+  }
+  let mut prod: u64 = 1
+  let mut k: usize = 0
+  while k < ndim && start + k < dims.len
+    invariant k <= ndim
+    invariant start <= dims.len
+    invariant ndim <= dims.len - start
+    invariant start + k <= dims.len
+    invariant (dtype_bits == 4 || dtype_bits == 6 || dtype_bits == 8 || dtype_bits == 16 || dtype_bits == 32 || dtype_bits == 64)
+    invariant want_elems * dtype_bits == span_bytes * 8
+    invariant prod == slice_prod(dims, start, start + k)
+    decreases ndim - k
+  {
+    let d = dims[start + k]
+    if d == 0 {
+      prod = 0
+    } else if prod > 0 {
+      let cap = 18446744073709551615 / d
+      if prod > cap {
+        return 0
+      }
+      use_lemma vw_mul_div_bound_no_overflow(prod, d, 18446744073709551615)
+      prod = prod * d
+    }
+    k = k + 1
+  }
+  if prod != want_elems {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified table-level shape product checker (soundness; delegates per-tensor soundness +
+// completeness to `st_verify_shape_product`): proves for EVERY tensor `k` that
+// `elem_counts[k] == slice_prod(dims, shape_offs[k], shape_offs[k] + ndims[k])`
+// and `elem_counts[k] * dtype_bits[k] == (ends[k] - starts[k]) * 8`.
+pub fn st_verify_table_shapes(
+  dims: Slice<u64>,
+  shape_offs: Slice<u64>,
+  ndims: Slice<u64>,
+  starts: Slice<u64>,
+  ends: Slice<u64>,
+  elem_counts: Slice<u64>,
+  dtype_bits: Slice<u64>
+) -> u64
+  requires shape_offs.len == ndims.len
+  requires shape_offs.len == starts.len
+  requires shape_offs.len == ends.len
+  requires shape_offs.len == elem_counts.len
+  requires shape_offs.len == dtype_bits.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    forall k in 0..starts.len:
+    starts[k] <= ends[k]
+    && shape_offs[k] <= dims.len
+    && ndims[k] <= dims.len - shape_offs[k]
+    && slice_prod(dims, shape_offs[k], shape_offs[k] + ndims[k]) == elem_counts[k]
+    && elem_counts[k] * dtype_bits[k] == (ends[k] - starts[k]) * 8
+  )
+{
+  let mut i: usize = 0
+  while i < starts.len
+    && i < ends.len
+    && i < shape_offs.len
+    && i < ndims.len
+    && i < elem_counts.len
+    && i < dtype_bits.len
+    invariant i <= starts.len
+    invariant forall k in 0..i:
+      starts[k] <= ends[k]
+      && shape_offs[k] <= dims.len
+      && ndims[k] <= dims.len - shape_offs[k]
+      && slice_prod(dims, shape_offs[k], shape_offs[k] + ndims[k]) == elem_counts[k]
+      && elem_counts[k] * dtype_bits[k] == (ends[k] - starts[k]) * 8
+    decreases starts.len - i
+  {
+    if starts[i] > ends[i] {
+      return 0
+    }
+    let span = ends[i] - starts[i]
+    let ok = st_verify_shape_product(
+      dims,
+      shape_offs[i] as usize,
+      ndims[i] as usize,
+      dtype_bits[i],
+      span,
+      elem_counts[i]
+    )
+    if ok == 0 {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified per-tensor Safetensors entry checker (soundness + completeness):
+// bounds + overflow-free `elem_counts[k] * dtype_bits[k] == (ends[k] - starts[k]) * 8`.
+pub fn st_verify_table_entries(
+  starts: Slice<u64>,
+  ends: Slice<u64>,
+  elem_counts: Slice<u64>,
+  dtype_bits: Slice<u64>,
+  payload_len: u64
+) -> u64
+  requires starts.len == ends.len
+  requires starts.len == elem_counts.len
+  requires starts.len == dtype_bits.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    forall k in 0..starts.len:
+    starts[k] <= ends[k]
+    && ends[k] <= payload_len
+    && dtype_bits[k] >= 4
+    && dtype_bits[k] <= 64
+    && elem_counts[k] * dtype_bits[k] == (ends[k] - starts[k]) * 8
+  )
+  ensures (
+    forall k in 0..starts.len:
+    starts[k] <= ends[k]
+    && ends[k] <= payload_len
+    && (dtype_bits[k] == 4 || dtype_bits[k] == 6 || dtype_bits[k] == 8 || dtype_bits[k] == 16 || dtype_bits[k] == 32 || dtype_bits[k] == 64)
+    && elem_counts[k] * dtype_bits[k] == (ends[k] - starts[k]) * 8
+  ) => (result == 1)
+{
+  let mut i: usize = 0
+  while i < starts.len && i < ends.len && i < elem_counts.len && i < dtype_bits.len
+    invariant i <= starts.len
+    invariant forall k in 0..i:
+      starts[k] <= ends[k]
+      && ends[k] <= payload_len
+      && dtype_bits[k] >= 4
+      && dtype_bits[k] <= 64
+      && elem_counts[k] * dtype_bits[k] == (ends[k] - starts[k]) * 8
+    decreases starts.len - i
+  {
+    let ok = st_verify_tensor_entry(elem_counts[i], dtype_bits[i], starts[i], ends[i], payload_len)
+    if ok == 0 {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified Safetensors complete payload coverage (ZERO holes) + pairwise disjointness checker
+// (soundness + completeness, zero redundant guards!).
+pub fn st_verify_table_contiguous_disjoint(
+  starts: Slice<u64>,
+  ends: Slice<u64>,
+  payload_len: u64
+) -> u64
+  requires starts.len == ends.len
+  requires forall k in 0..starts.len: starts[k] <= ends[k]
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    ((starts.len == 0) => (payload_len == 0))
+    && ((starts.len > 0) => (starts[0] == 0 && ends[starts.len - 1] == payload_len))
+    && (forall k in 0..starts.len - 1: ends[k] == starts[k + 1])
+    && (forall i in 0..starts.len: forall j in i + 1..starts.len: ends[i] <= starts[j])
+  )
+  ensures (
+    ((starts.len == 0) => (payload_len == 0))
+    && ((starts.len > 0) => (starts[0] == 0 && ends[starts.len - 1] == payload_len))
+    && (forall k in 0..starts.len - 1: ends[k] == starts[k + 1])
+  ) => (result == 1)
+{
+  if starts.len == 0 {
+    if payload_len != 0 {
+      return 0
+    }
+    return 1
+  }
+  if starts[0] != 0 {
+    return 0
+  }
+  let lim = starts.len - 1
+  let mut i: usize = 0
+  while i < lim
+    invariant i <= lim
+    invariant lim + 1 == starts.len
+    invariant starts[0] == 0
+    invariant forall k in 0..i: ends[k] == starts[k + 1]
+    decreases lim - i
+  {
+    if ends[i] != starts[i + 1] {
+      return 0
+    }
+    i = i + 1
+  }
+  if ends[lim] != payload_len {
+    return 0
+  }
+  use_lemma vw_spans_pairwise_disjoint(starts, ends)
+  1
+} proof {
+  omega
+}
+
+// Verified Safetensors table validator composing raw byte framing + entry sizing +
+// complete zero-hole coverage + optional dtype alignment + pairwise disjointness
+// (soundness + completeness; paired with `st_verify_table_shapes` and `vw_verify_ranges_permutation`).
+pub fn st_verify_end_to_end(
+  raw: Slice<u8>,
+  starts: Slice<u64>,
+  ends: Slice<u64>,
+  elem_counts: Slice<u64>,
+  dtype_bits: Slice<u64>,
+  require_align: u64
+) -> u64
+  requires starts.len == ends.len
+  requires starts.len == elem_counts.len
+  requires starts.len == dtype_bits.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    raw.len >= 8
+    && raw.load_u64_le(0) >= 2
+    && raw.load_u64_le(0) <= 100000000
+    && 8 + raw.load_u64_le(0) <= raw.len
+    && ((starts.len == 0) => (raw.len - 8 - raw.load_u64_le(0) == 0))
+    && ((starts.len > 0) => (starts[0] == 0 && ends[starts.len - 1] == raw.len - 8 - raw.load_u64_le(0)))
+    && (forall k in 0..starts.len:
+      starts[k] <= ends[k]
+      && 8 + raw.load_u64_le(0) + ends[k] <= raw.len
+      && elem_counts[k] * dtype_bits[k] == (ends[k] - starts[k]) * 8)
+    && (forall k in 0..starts.len - 1: ends[k] == starts[k + 1])
+    && (forall i in 0..starts.len: forall j in i + 1..starts.len: ends[i] <= starts[j])
+    && ((require_align == 1) => (forall k in 0..starts.len:
+      (dtype_bits[k] >= 8) => (starts[k] % (dtype_bits[k] / 8) == 0 && ends[k] % (dtype_bits[k] / 8) == 0)))
+  )
+  ensures (
+    raw.len >= 8
+    && raw.load_u64_le(0) >= 2
+    && raw.load_u64_le(0) <= 100000000
+    && 8 + raw.load_u64_le(0) <= raw.len
+    && ((starts.len == 0) => (raw.len - 8 - raw.load_u64_le(0) == 0))
+    && ((starts.len > 0) => (starts[0] == 0 && ends[starts.len - 1] == raw.len - 8 - raw.load_u64_le(0)))
+    && (forall k in 0..starts.len:
+      starts[k] <= ends[k]
+      && ends[k] <= raw.len - 8 - raw.load_u64_le(0)
+      && elem_counts[k] * dtype_bits[k] == (ends[k] - starts[k]) * 8)
+    && (forall k in 0..starts.len:
+      dtype_bits[k] == 4 || dtype_bits[k] == 6 || dtype_bits[k] == 8 || dtype_bits[k] == 16 || dtype_bits[k] == 32 || dtype_bits[k] == 64)
+    && (forall k in 0..starts.len - 1: ends[k] == starts[k + 1])
+    && ((require_align == 1) => (forall k in 0..starts.len:
+      (dtype_bits[k] >= 8) => (starts[k] % (dtype_bits[k] / 8) == 0 && ends[k] % (dtype_bits[k] / 8) == 0)))
+  ) => (result == 1)
+{
+  let frame_ok = st_verify_raw_frame(raw)
+  if frame_ok == 0 || raw.len < 8 {
+    return 0
+  }
+  let hdr_len = raw.load_u64_le(0)
+  let payload_len = raw.len - 8 - hdr_len
+  let ent_ok = st_verify_table_entries(starts, ends, elem_counts, dtype_bits, payload_len)
+  if ent_ok == 0 {
+    return 0
+  }
+  let cov_ok = st_verify_table_contiguous_disjoint(starts, ends, payload_len)
+  if cov_ok == 0 {
+    return 0
+  }
+  if require_align == 1 {
+    let align_ok = st_verify_table_aligned(starts, ends, dtype_bits)
+    if align_ok == 0 {
+      return 0
+    }
+  }
+  1
+} proof {
+  omega
+}
+
+// ============================================================================
+// 3. Verified GGUF v2/v3: Framing, Arbitrary Alignment, 37 Live GGML Types,
+//    4D Row-Divisible Quantization + Outer Product, Strict Packed Layout & Completeness
+// ============================================================================
+
+// Verifies raw GGUF binary header directly on `raw: Slice<u8>` (soundness + completeness):
+//   - `raw.len >= 24`, exact ASCII `"GGUF"`, version (`raw[4..8]` LE) == `2` or `3`,
+//     bounded `tensor_count` (`raw[8..16]` LE) and `kv_count` (`raw[16..24]` LE).
+pub fn gguf_verify_header_frame(raw: Slice<u8>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    raw.len >= 24
+    && raw.load_u32_le(0) == 1179993927
+    && raw[0] == 71
+    && raw[1] == 71
+    && raw[2] == 85
+    && raw[3] == 70
+    && (raw.load_u32_le(4) == 2 || raw.load_u32_le(4) == 3)
+    && raw.load_u32_le(4) == (raw[4] as u64) + (raw[5] as u64) * 256 + (raw[6] as u64) * 65536 + (raw[7] as u64) * 16777216
+    && raw.load_u64_le(8) <= 1048576
+    && raw.load_u64_le(8) == (raw[8] as u64) + (raw[9] as u64) * 256 + (raw[10] as u64) * 65536 + (raw[11] as u64) * 16777216 + (raw[12] as u64) * 4294967296 + (raw[13] as u64) * 1099511627776 + (raw[14] as u64) * 281474976710656 + (raw[15] as u64) * 72057594037927936
+    && raw.load_u64_le(16) <= 1048576
+    && raw.load_u64_le(16) == (raw[16] as u64) + (raw[17] as u64) * 256 + (raw[18] as u64) * 65536 + (raw[19] as u64) * 16777216 + (raw[20] as u64) * 4294967296 + (raw[21] as u64) * 1099511627776 + (raw[22] as u64) * 281474976710656 + (raw[23] as u64) * 72057594037927936
+  )
+  ensures (
+    raw.len >= 24
+    && raw.load_u32_le(0) == 1179993927
+    && (raw.load_u32_le(4) == 2 || raw.load_u32_le(4) == 3)
+    && raw.load_u64_le(8) <= 1048576
+    && raw.load_u64_le(16) <= 1048576
+  ) => (result == 1)
+{
+  if raw.len < 24 {
+    return 0
+  }
+  let magic = vw_read_u32_le(raw, 0)
+  if magic != 1179993927 {
+    return 0
+  }
+  let ver = vw_read_u32_le(raw, 4)
+  if ver != 2 && ver != 3 {
+    return 0
+  }
+  let tensor_count = vw_read_u64_le(raw, 8)
+  if tensor_count > 1048576 {
+    return 0
+  }
+  let kv_count = vw_read_u64_le(raw, 16)
+  if kv_count > 1048576 {
+    return 0
+  }
+  assert raw[3] == 70
+  assert raw[2] == 85
+  assert raw[1] == 71
+  assert raw[0] == 71
+  1
+} proof {
+  omega
+}
+
+// Verified GGUF non-empty, non-NUL string cursor parser (used for KV keys & tensor names).
+// Soundness + completeness: returns `pos + 8 + raw.load_u64_le(pos)` iff valid, else `0`.
+pub fn gguf_parse_nonempty_str_end(raw: Slice<u8>, pos: usize, max_len: u64) -> usize
+  ensures result == 0 || (result > pos && result <= raw.len)
+  ensures (result > 0) => (
+    pos <= raw.len
+    && 8 <= raw.len - pos
+    && raw.load_u64_le(pos) >= 1
+    && raw.load_u64_le(pos) <= max_len
+    && raw.load_u64_le(pos) <= raw.len - pos - 8
+    && result == pos + 8 + raw.load_u64_le(pos)
+    && (forall k in pos + 8..result: raw[k] != 0)
+  )
+  ensures (
+    pos <= raw.len
+    && 8 <= raw.len - pos
+    && raw.load_u64_le(pos) >= 1
+    && raw.load_u64_le(pos) <= max_len
+    && raw.load_u64_le(pos) <= raw.len - pos - 8
+    && (forall k in pos + 8..pos + 8 + raw.load_u64_le(pos): raw[k] != 0)
+  ) => (result == pos + 8 + raw.load_u64_le(pos))
+{
+  if pos > raw.len || 8 > raw.len - pos {
+    return 0
+  }
+  let slen = raw.load_u64_le(pos)
+  let p_str = pos + 8
+  if slen == 0 || slen > max_len || slen > (raw.len - p_str) as u64 {
+    return 0
+  }
+  let end = p_str + (slen as usize)
+  let mut i = p_str
+  while i < end
+    invariant p_str <= i && i <= end && end <= raw.len
+    invariant forall k in p_str..i: raw[k] != 0
+    decreases end - i
+  {
+    if raw[i] == 0 {
+      return 0
+    }
+    i = i + 1
+  }
+  end
+} proof {
+  omega
+}
+
+// Verified GGUF arbitrary-length string cursor parser (used for metadata STRING values, allows empty).
+// Soundness + completeness: returns `pos + 8 + raw.load_u64_le(pos)` iff valid, else `0`.
+@inline
+pub fn gguf_parse_str_end(raw: Slice<u8>, pos: usize) -> usize
+  ensures result == 0 || (result >= pos + 8 && result <= raw.len)
+  ensures (result > 0) => (
+    pos <= raw.len
+    && 8 <= raw.len - pos
+    && raw.load_u64_le(pos) <= raw.len - pos - 8
+    && result == pos + 8 + raw.load_u64_le(pos)
+  )
+  ensures (
+    pos <= raw.len
+    && 8 <= raw.len - pos
+    && raw.load_u64_le(pos) <= raw.len - pos - 8
+  ) => (result == pos + 8 + raw.load_u64_le(pos))
+{
+  if pos > raw.len || 8 > raw.len - pos {
+    return 0
+  }
+  let slen = raw.load_u64_le(pos)
+  let p_str = pos + 8
+  if slen > (raw.len - p_str) as u64 {
+    return 0
+  }
+  p_str + (slen as usize)
+} proof {
+  omega
+}
+
+// Verified GGUF tensor descriptor body cursor advance from `p_ndims` (`n_dims: u32` + `dims[0..n_dims]` + `ggml_type: u32` + `offset: u64`).
+// Soundness + completeness: returns exact `p_ndims + 16 + 8 * n_dims` iff valid, else `0`.
+@inline
+pub fn gguf_parse_tensor_body_end(raw: Slice<u8>, p_ndims: usize) -> usize
+  ensures result == 0 || (result > p_ndims && result <= raw.len)
+  ensures (result > 0) => (
+    p_ndims <= raw.len
+    && 4 <= raw.len - p_ndims
+    && raw.load_u32_le(p_ndims) >= 1
+    && raw.load_u32_le(p_ndims) <= 4
+    && 8 * raw.load_u32_le(p_ndims) + 12 <= raw.len - (p_ndims + 4)
+    && result == p_ndims + 16 + 8 * raw.load_u32_le(p_ndims)
+  )
+  ensures (
+    p_ndims <= raw.len
+    && 4 <= raw.len - p_ndims
+    && raw.load_u32_le(p_ndims) >= 1
+    && raw.load_u32_le(p_ndims) <= 4
+    && 8 * raw.load_u32_le(p_ndims) + 12 <= raw.len - (p_ndims + 4)
+  ) => (result == p_ndims + 16 + 8 * raw.load_u32_le(p_ndims))
+{
+  if p_ndims > raw.len || 4 > raw.len - p_ndims {
+    return 0
+  }
+  let n_dims = raw.load_u32_le(p_ndims) as usize
+  if n_dims == 0 || n_dims > 4 {
+    return 0
+  }
+  let p_dims = p_ndims + 4
+  let tail_bytes = n_dims * 8 + 12
+  if tail_bytes > raw.len - p_dims {
+    return 0
+  }
+  p_dims + tail_bytes
+} proof {
+  omega
+}
+
+// Verified GGUF tensor dimension reader: returns exact `u64` LE at `p_dims + axis * 8` for `axis < n_dims`, else `1`.
+@inline
+pub fn gguf_parse_tensor_dim(raw: Slice<u8>, p_dims: usize, n_dims: usize, axis: usize) -> u64
+  requires n_dims >= 1 && n_dims <= 4 && axis < 4
+  requires p_dims <= raw.len && n_dims * 8 <= raw.len - p_dims
+  ensures (axis < n_dims) => (result == raw.load_u64_le(p_dims + axis * 8))
+  ensures (axis >= n_dims) => (result == 1)
+{
+  if axis < n_dims {
+    return vw_read_u64_le(raw, p_dims + axis * 8)
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified GGUF tensor `n_dims` + 4D dimension byte-exactness gate.
+pub fn gguf_verify_tensor_dims_bytes(
+  raw: Slice<u8>,
+  p_ndims: usize,
+  n_dims: usize,
+  d0: u64,
+  d1: u64,
+  d2: u64,
+  d3: u64,
+  p_tail: usize
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    p_ndims <= raw.len
+    && 4 <= raw.len - p_ndims
+    && n_dims == raw.load_u32_le(p_ndims)
+    && n_dims >= 1 && n_dims <= 4
+    && 8 * n_dims <= raw.len - (p_ndims + 4)
+    && d0 == raw.load_u64_le(p_ndims + 4)
+    && ((n_dims >= 2) => (d1 == raw.load_u64_le(p_ndims + 12)))
+    && ((n_dims < 2) => (d1 == 1))
+    && ((n_dims >= 3) => (d2 == raw.load_u64_le(p_ndims + 20)))
+    && ((n_dims < 3) => (d2 == 1))
+    && ((n_dims >= 4) => (d3 == raw.load_u64_le(p_ndims + 28)))
+    && ((n_dims < 4) => (d3 == 1))
+    && p_tail == p_ndims + 4 + 8 * n_dims
+    && p_tail <= raw.len
+  )
+{
+  if p_ndims > raw.len || 4 > raw.len - p_ndims {
+    return 0
+  }
+  let raw_ndims = vw_read_u32_le(raw, p_ndims) as usize
+  if n_dims != raw_ndims || n_dims == 0 || n_dims > 4 {
+    return 0
+  }
+  let p_dims = p_ndims + 4
+  if n_dims * 8 > raw.len - p_dims {
+    return 0
+  }
+  if p_tail != p_dims + n_dims * 8 {
+    return 0
+  }
+  if d0 != gguf_parse_tensor_dim(raw, p_dims, n_dims, 0) { return 0 }
+  if d1 != gguf_parse_tensor_dim(raw, p_dims, n_dims, 1) { return 0 }
+  if d2 != gguf_parse_tensor_dim(raw, p_dims, n_dims, 2) { return 0 }
+  if d3 != gguf_parse_tensor_dim(raw, p_dims, n_dims, 3) { return 0 }
+  1
+} proof {
+  omega
+}
+
+// Verified GGUF tensor tail (`ggml_type: u32` LE + `offset: u64` LE + exact 12-byte cursor advance).
+// Soundness + completeness.
+pub fn gguf_verify_tensor_tail(
+  raw: Slice<u8>,
+  p_tail: usize,
+  ggml_type: u64,
+  offset: u64,
+  next_pos: usize
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    p_tail <= raw.len
+    && 12 <= raw.len - p_tail
+    && ggml_type == raw.load_u32_le(p_tail)
+    && offset == raw.load_u64_le(p_tail + 4)
+    && next_pos == p_tail + 12
+    && next_pos <= raw.len
+  )
+  ensures (
+    p_tail <= raw.len
+    && 12 <= raw.len - p_tail
+    && ggml_type == raw.load_u32_le(p_tail)
+    && offset == raw.load_u64_le(p_tail + 4)
+    && next_pos == p_tail + 12
+  ) => (result == 1)
+{
+  if p_tail > raw.len || 12 > raw.len - p_tail {
+    return 0
+  }
+  if ggml_type != (vw_read_u32_le(raw, p_tail) as u64) {
+    return 0
+  }
+  if offset != vw_read_u64_le(raw, p_tail + 4) {
+    return 0
+  }
+  if next_pos != p_tail + 12 {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified end-to-end GGUF tensor-info descriptor byte-exactness gate:
+// composes string length + non-NUL name bytes + `n_dims` + `d0..d3` + `ggml_type` + `offset`
+// and proves exact cursor advancement `next_pos == pos + 24 + nlen + 8 * n_dims <= raw.len`.
+pub fn gguf_verify_tensor_info_bytes(
+  raw: Slice<u8>,
+  pos: usize,
+  nlen: u64,
+  p_ndims: usize,
+  n_dims: usize,
+  d0: u64,
+  d1: u64,
+  d2: u64,
+  d3: u64,
+  ggml_type: u64,
+  offset: u64,
+  next_pos: usize
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    pos <= raw.len
+    && 8 <= raw.len - pos
+    && nlen == raw.load_u64_le(pos)
+    && nlen >= 1 && nlen <= 65536
+    && p_ndims == pos + 8 + nlen
+    && p_ndims <= raw.len
+    && (forall k in pos + 8..p_ndims: raw[k] != 0)
+    && 4 <= raw.len - p_ndims
+    && n_dims == raw.load_u32_le(p_ndims)
+    && n_dims >= 1 && n_dims <= 4
+    && 8 * n_dims + 12 <= raw.len - (p_ndims + 4)
+    && d0 == raw.load_u64_le(p_ndims + 4)
+    && ((n_dims >= 2) => (d1 == raw.load_u64_le(p_ndims + 12)))
+    && ((n_dims < 2) => (d1 == 1))
+    && ((n_dims >= 3) => (d2 == raw.load_u64_le(p_ndims + 20)))
+    && ((n_dims < 3) => (d2 == 1))
+    && ((n_dims >= 4) => (d3 == raw.load_u64_le(p_ndims + 28)))
+    && ((n_dims < 4) => (d3 == 1))
+    && ggml_type == raw.load_u32_le(p_ndims + 4 + 8 * n_dims)
+    && offset == raw.load_u64_le(p_ndims + 8 + 8 * n_dims)
+    && next_pos == p_ndims + 16 + 8 * n_dims
+    && next_pos == pos + 24 + nlen + 8 * n_dims
+    && next_pos <= raw.len
+  )
+{
+  let end_str = gguf_parse_nonempty_str_end(raw, pos, 65536)
+  if end_str == 0 || end_str != p_ndims {
+    return 0
+  }
+  let raw_nlen = vw_read_u64_le(raw, pos)
+  if nlen != raw_nlen {
+    return 0
+  }
+  if 4 > raw.len - p_ndims {
+    return 0
+  }
+  let raw_ndims = vw_read_u32_le(raw, p_ndims) as usize
+  if n_dims != raw_ndims || n_dims == 0 || n_dims > 4 {
+    return 0
+  }
+  let p_dims = p_ndims + 4
+  if 8 * n_dims > raw.len - p_dims {
+    return 0
+  }
+  let p_tail = p_dims + 8 * n_dims
+  if gguf_verify_tensor_dims_bytes(raw, p_ndims, n_dims, d0, d1, d2, d3, p_tail) == 0 {
+    return 0
+  }
+  gguf_verify_tensor_tail(raw, p_tail, ggml_type, offset, next_pos)
+} proof {
+  omega
+}
+
+// Verified alignment round-up for any GGUF `general.alignment >= 1` (supports > 4096):
+// Proves `result >= pos`, `result < pos + align`, `result % align == 0`, AND idempotence.
+pub fn gguf_align_offset(pos: u64, align: u64) -> u64
+  requires align >= 1
+  requires pos <= 18446744073709551615 - align
+  ensures result >= pos
+  ensures result < pos + align
+  ensures result % align == 0
+  ensures (pos % align == 0) => (result == pos)
+{
+  if align == 0 {
+    return pos
+  }
+  let rem = pos % align
+  if rem == 0 {
+    return pos
+  }
+  pos + (align - rem)
+} proof {
+  omega
+}
+
+// Verified alignment idempotence: aligning an already-aligned offset returns the exact same offset.
+pub fn gguf_align_idempotent_check(pos: u64, align: u64) -> u64
+  requires align >= 1
+  requires pos <= 18446744073709551615 - align - align
+  ensures result == 1
+{
+  let a1 = gguf_align_offset(pos, align)
+  let a2 = gguf_align_offset(a1, align)
+  assert a1 == a2
+  1
+} proof {
+  omega
+}
+
+// GGML block element counts for all 37 live `llama.cpp` GGUF tensor quantization types
+// (types 0..=43 excluding removed 4, 5, 31, 32, 33, 36, 37, 38, plus 143 `PTQ1_0`).
+// Contract proves the exact written `llama.cpp` specification for EVERY type ID (`0..=u64::MAX`),
+// including `result == 0` for every removed/unsupported/out-of-range ID.
+pub fn gguf_quant_block_elems(ggml_type: u64) -> u64
+  ensures result == 0 || result == 1 || result == 32 || result == 64 || result == 128 || result == 256
+  ensures (ggml_type == 0) => (result == 1)  // F32
+  ensures (ggml_type == 1) => (result == 1)  // F16
+  ensures (ggml_type == 2) => (result == 32)  // Q4_0
+  ensures (ggml_type == 3) => (result == 32)  // Q4_1
+  ensures (ggml_type == 6) => (result == 32)  // Q5_0
+  ensures (ggml_type == 7) => (result == 32)  // Q5_1
+  ensures (ggml_type == 8) => (result == 32)  // Q8_0
+  ensures (ggml_type == 9) => (result == 32)  // Q8_1
+  ensures (ggml_type == 10) => (result == 256)  // Q2_K
+  ensures (ggml_type == 11) => (result == 256)  // Q3_K
+  ensures (ggml_type == 12) => (result == 256)  // Q4_K
+  ensures (ggml_type == 13) => (result == 256)  // Q5_K
+  ensures (ggml_type == 14) => (result == 256)  // Q6_K
+  ensures (ggml_type == 15) => (result == 256)  // Q8_K
+  ensures (ggml_type == 16) => (result == 256)  // IQ2_XXS
+  ensures (ggml_type == 17) => (result == 256)  // IQ2_XS
+  ensures (ggml_type == 18) => (result == 256)  // IQ3_XXS
+  ensures (ggml_type == 19) => (result == 256)  // IQ1_S
+  ensures (ggml_type == 20) => (result == 32)  // IQ4_NL
+  ensures (ggml_type == 21) => (result == 256)  // IQ3_S
+  ensures (ggml_type == 22) => (result == 256)  // IQ2_S
+  ensures (ggml_type == 23) => (result == 256)  // IQ4_XS
+  ensures (ggml_type == 24) => (result == 1)  // I8
+  ensures (ggml_type == 25) => (result == 1)  // I16
+  ensures (ggml_type == 26) => (result == 1)  // I32
+  ensures (ggml_type == 27) => (result == 1)  // I64
+  ensures (ggml_type == 28) => (result == 1)  // F64
+  ensures (ggml_type == 29) => (result == 256)  // IQ1_M
+  ensures (ggml_type == 30) => (result == 1)  // BF16
+  ensures (ggml_type == 34) => (result == 256)  // TQ1_0
+  ensures (ggml_type == 35) => (result == 256)  // TQ2_0
+  ensures (ggml_type == 39) => (result == 32)  // MXFP4
+  ensures (ggml_type == 40) => (result == 64)  // NVFP4
+  ensures (ggml_type == 41) => (result == 128)  // Q1_0
+  ensures (ggml_type == 42) => (result == 64)  // Q2_0
+  ensures (ggml_type == 43) => (result == 1)  // F8_E4M3
+  ensures (ggml_type == 143) => (result == 128)  // PTQ1_0
+  ensures (
+    ggml_type != 0 && ggml_type != 1 && ggml_type != 2 && ggml_type != 3
+    && ggml_type != 6 && ggml_type != 7 && ggml_type != 8 && ggml_type != 9
+    && ggml_type != 10 && ggml_type != 11 && ggml_type != 12 && ggml_type != 13
+    && ggml_type != 14 && ggml_type != 15 && ggml_type != 16 && ggml_type != 17
+    && ggml_type != 18 && ggml_type != 19 && ggml_type != 20 && ggml_type != 21
+    && ggml_type != 22 && ggml_type != 23 && ggml_type != 24 && ggml_type != 25
+    && ggml_type != 26 && ggml_type != 27 && ggml_type != 28 && ggml_type != 29
+    && ggml_type != 30 && ggml_type != 34 && ggml_type != 35 && ggml_type != 39
+    && ggml_type != 40 && ggml_type != 41 && ggml_type != 42 && ggml_type != 43
+    && ggml_type != 143
+  ) => (result == 0)
+{
+  if ggml_type == 0 || ggml_type == 1 || ggml_type == 24 || ggml_type == 25 || ggml_type == 26
+    || ggml_type == 27 || ggml_type == 28 || ggml_type == 30 || ggml_type == 43
+  {
+    return 1
+  }
+  if ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 7
+    || ggml_type == 8 || ggml_type == 9 || ggml_type == 20 || ggml_type == 39
+  {
+    return 32
+  }
+  if ggml_type == 40 || ggml_type == 42 { return 64 }
+  if ggml_type == 41 || ggml_type == 143 { return 128 }
+  if ggml_type == 10 || ggml_type == 11 || ggml_type == 12 || ggml_type == 13
+    || ggml_type == 14 || ggml_type == 15 || ggml_type == 16 || ggml_type == 17
+    || ggml_type == 18 || ggml_type == 19 || ggml_type == 21 || ggml_type == 22
+    || ggml_type == 23 || ggml_type == 29 || ggml_type == 34 || ggml_type == 35
+  {
+    return 256
+  }
+  0
+} proof {
+  omega
+}
+
+// GGML block byte sizes for all 37 live `llama.cpp` GGUF tensor quantization types.
+// Contract proves the exact written `llama.cpp` specification for EVERY type ID (`0..=u64::MAX`),
+// including `result == 0` for every removed/unsupported/out-of-range ID.
+pub fn gguf_quant_block_bytes(ggml_type: u64) -> u64
+  ensures result <= 292
+  ensures (ggml_type == 0) => (result == 4)  // F32
+  ensures (ggml_type == 1) => (result == 2)  // F16
+  ensures (ggml_type == 2) => (result == 18)  // Q4_0
+  ensures (ggml_type == 3) => (result == 20)  // Q4_1
+  ensures (ggml_type == 6) => (result == 22)  // Q5_0
+  ensures (ggml_type == 7) => (result == 24)  // Q5_1
+  ensures (ggml_type == 8) => (result == 34)  // Q8_0
+  ensures (ggml_type == 9) => (result == 36)  // Q8_1
+  ensures (ggml_type == 10) => (result == 84)  // Q2_K
+  ensures (ggml_type == 11) => (result == 110)  // Q3_K
+  ensures (ggml_type == 12) => (result == 144)  // Q4_K
+  ensures (ggml_type == 13) => (result == 176)  // Q5_K
+  ensures (ggml_type == 14) => (result == 210)  // Q6_K
+  ensures (ggml_type == 15) => (result == 292)  // Q8_K
+  ensures (ggml_type == 16) => (result == 66)  // IQ2_XXS
+  ensures (ggml_type == 17) => (result == 74)  // IQ2_XS
+  ensures (ggml_type == 18) => (result == 98)  // IQ3_XXS
+  ensures (ggml_type == 19) => (result == 50)  // IQ1_S
+  ensures (ggml_type == 20) => (result == 18)  // IQ4_NL
+  ensures (ggml_type == 21) => (result == 110)  // IQ3_S
+  ensures (ggml_type == 22) => (result == 82)  // IQ2_S
+  ensures (ggml_type == 23) => (result == 136)  // IQ4_XS
+  ensures (ggml_type == 24) => (result == 1)  // I8
+  ensures (ggml_type == 25) => (result == 2)  // I16
+  ensures (ggml_type == 26) => (result == 4)  // I32
+  ensures (ggml_type == 27) => (result == 8)  // I64
+  ensures (ggml_type == 28) => (result == 8)  // F64
+  ensures (ggml_type == 29) => (result == 56)  // IQ1_M
+  ensures (ggml_type == 30) => (result == 2)  // BF16
+  ensures (ggml_type == 34) => (result == 54)  // TQ1_0
+  ensures (ggml_type == 35) => (result == 66)  // TQ2_0
+  ensures (ggml_type == 39) => (result == 17)  // MXFP4
+  ensures (ggml_type == 40) => (result == 36)  // NVFP4
+  ensures (ggml_type == 41) => (result == 18)  // Q1_0
+  ensures (ggml_type == 42) => (result == 18)  // Q2_0
+  ensures (ggml_type == 43) => (result == 1)  // F8_E4M3
+  ensures (ggml_type == 143) => (result == 28)  // PTQ1_0
+  ensures (
+    ggml_type != 0 && ggml_type != 1 && ggml_type != 2 && ggml_type != 3
+    && ggml_type != 6 && ggml_type != 7 && ggml_type != 8 && ggml_type != 9
+    && ggml_type != 10 && ggml_type != 11 && ggml_type != 12 && ggml_type != 13
+    && ggml_type != 14 && ggml_type != 15 && ggml_type != 16 && ggml_type != 17
+    && ggml_type != 18 && ggml_type != 19 && ggml_type != 20 && ggml_type != 21
+    && ggml_type != 22 && ggml_type != 23 && ggml_type != 24 && ggml_type != 25
+    && ggml_type != 26 && ggml_type != 27 && ggml_type != 28 && ggml_type != 29
+    && ggml_type != 30 && ggml_type != 34 && ggml_type != 35 && ggml_type != 39
+    && ggml_type != 40 && ggml_type != 41 && ggml_type != 42 && ggml_type != 43
+    && ggml_type != 143
+  ) => (result == 0)
+{
+  if ggml_type == 0 { return 4 }  // F32
+  if ggml_type == 1 { return 2 }  // F16
+  if ggml_type == 2 { return 18 }  // Q4_0
+  if ggml_type == 3 { return 20 }  // Q4_1
+  if ggml_type == 6 { return 22 }  // Q5_0
+  if ggml_type == 7 { return 24 }  // Q5_1
+  if ggml_type == 8 { return 34 }  // Q8_0
+  if ggml_type == 9 { return 36 }  // Q8_1
+  if ggml_type == 10 { return 84 }  // Q2_K
+  if ggml_type == 11 { return 110 }  // Q3_K
+  if ggml_type == 12 { return 144 }  // Q4_K
+  if ggml_type == 13 { return 176 }  // Q5_K
+  if ggml_type == 14 { return 210 }  // Q6_K
+  if ggml_type == 15 { return 292 }  // Q8_K
+  if ggml_type == 16 { return 66 }  // IQ2_XXS
+  if ggml_type == 17 { return 74 }  // IQ2_XS
+  if ggml_type == 18 { return 98 }  // IQ3_XXS
+  if ggml_type == 19 { return 50 }  // IQ1_S
+  if ggml_type == 20 { return 18 }  // IQ4_NL
+  if ggml_type == 21 { return 110 }  // IQ3_S
+  if ggml_type == 22 { return 82 }  // IQ2_S
+  if ggml_type == 23 { return 136 }  // IQ4_XS
+  if ggml_type == 24 { return 1 }  // I8
+  if ggml_type == 25 { return 2 }  // I16
+  if ggml_type == 26 { return 4 }  // I32
+  if ggml_type == 27 { return 8 }  // I64
+  if ggml_type == 28 { return 8 }  // F64
+  if ggml_type == 29 { return 56 }  // IQ1_M
+  if ggml_type == 30 { return 2 }  // BF16
+  if ggml_type == 34 { return 54 }  // TQ1_0
+  if ggml_type == 35 { return 66 }  // TQ2_0
+  if ggml_type == 39 { return 17 }  // MXFP4
+  if ggml_type == 40 { return 36 }  // NVFP4
+  if ggml_type == 41 { return 18 }  // Q1_0
+  if ggml_type == 42 { return 18 }  // Q2_0
+  if ggml_type == 43 { return 1 }  // F8_E4M3
+  if ggml_type == 143 { return 28 }  // PTQ1_0
+  0
+} proof {
+  omega
+}
+
+// Verified GGUF 4D outer-product & `INT64_MAX` element-count checker (soundness + completeness):
+// proves `d0..d3 <= i64::MAX`, left-to-right `d0 * d1`, `(d0 * d1) * d2`, `((d0 * d1) * d2) * d3 <= i64::MAX`
+// (matching `llama.cpp`'s `gguf_init_from_reader` overflow checks), and `outer == (d1 * d2) * d3`.
+pub fn gguf_verify_outer_product(d0: u64, d1: u64, d2: u64, d3: u64, outer: u64) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    d0 <= 9223372036854775807
+    && d1 <= 9223372036854775807
+    && d2 <= 9223372036854775807
+    && d3 <= 9223372036854775807
+    && d0 * d1 <= 9223372036854775807
+    && (d0 * d1) * d2 <= 9223372036854775807
+    && ((d0 * d1) * d2) * d3 <= 9223372036854775807
+    && (d1 * d2) * d3 == outer
+  )
+  ensures (
+    d0 <= 9223372036854775807
+    && d1 <= 9223372036854775807
+    && d2 <= 9223372036854775807
+    && d3 <= 9223372036854775807
+    && d0 * d1 <= 9223372036854775807
+    && (d0 * d1) * d2 <= 9223372036854775807
+    && ((d0 * d1) * d2) * d3 <= 9223372036854775807
+    && d1 * d2 <= 18446744073709551615
+    && (d1 * d2) * d3 == outer
+  ) => (result == 1)
+{
+  let i64_max: u64 = 9223372036854775807
+  if d0 > i64_max || d1 > i64_max || d2 > i64_max || d3 > i64_max {
+    return 0
+  }
+  // Match `llama.cpp` left-to-right `INT64_MAX` element overflow check on `d0 * d1 * d2 * d3`
+  let mut ne: u64 = d0
+  if d1 == 0 {
+    ne = 0
+  } else if ne > 0 {
+    if ne > i64_max / d1 {
+      return 0
+    }
+    use_lemma vw_mul_div_bound_no_overflow(ne, d1, i64_max)
+    ne = ne * d1
+  }
+  if d2 == 0 {
+    ne = 0
+  } else if ne > 0 {
+    if ne > i64_max / d2 {
+      return 0
+    }
+    use_lemma vw_mul_div_bound_no_overflow(ne, d2, i64_max)
+    ne = ne * d2
+  }
+  if d3 == 0 {
+    ne = 0
+  } else if ne > 0 {
+    if ne > i64_max / d3 {
+      return 0
+    }
+    use_lemma vw_mul_div_bound_no_overflow(ne, d3, i64_max)
+    ne = ne * d3
+  }
+  let _ = ne
+  // Compute overflow-free `outer = (d1 * d2) * d3`
+  let u64_max: u64 = 18446744073709551615
+  let mut d12: u64 = 0
+  if d1 == 0 || d2 == 0 {
+    d12 = 0
+  } else {
+    if d1 > u64_max / d2 {
+      return 0
+    }
+    use_lemma vw_mul_div_bound_no_overflow(d1, d2, u64_max)
+    d12 = d1 * d2
+  }
+  let mut d123: u64 = 0
+  if d12 == 0 || d3 == 0 {
+    d123 = 0
+  } else {
+    if d12 > u64_max / d3 {
+      return 0
+    }
+    use_lemma vw_mul_div_bound_no_overflow(d12, d3, u64_max)
+    d123 = d12 * d3
+  }
+  if d123 != outer {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified GGUF row-divisible quantized tensor byte sizing (soundness + completeness):
+//   - `block_elems >= 1 && block_bytes >= 1`
+//   - `dim0 % block_elems == 0` (blocks never cross rows, even when `outer_elems == 0`!)
+//   - overflow-free `((dim0 / block_elems) * outer_elems) * block_bytes == span_bytes <= max_payload`
+pub fn gguf_verify_quant_row_bytes(
+  dim0: u64,
+  outer_elems: u64,
+  block_elems: u64,
+  block_bytes: u64,
+  span_bytes: u64,
+  max_payload: u64
+) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    block_elems >= 1
+    && block_bytes >= 1
+    && dim0 % block_elems == 0
+    && ((dim0 / block_elems) * outer_elems) * block_bytes == span_bytes
+    && span_bytes <= max_payload
+  )
+  ensures (
+    block_elems >= 1
+    && block_bytes >= 1
+    && dim0 % block_elems == 0
+    && ((dim0 / block_elems) * outer_elems) * block_bytes == span_bytes
+    && span_bytes <= max_payload
+  ) => (result == 1)
+{
+  if block_elems == 0 || block_bytes == 0 {
+    return 0
+  }
+  if dim0 % block_elems != 0 {
+    return 0
+  }
+  if span_bytes > max_payload {
+    return 0
+  }
+  let row_blocks = dim0 / block_elems
+  let max_blocks = span_bytes / block_bytes
+  if outer_elems == 0 {
+    if span_bytes != 0 {
+      return 0
+    }
+    assert row_blocks * outer_elems == 0
+    assert (row_blocks * outer_elems) * block_bytes == 0
+    return 1
+  }
+  let max_row_blocks = max_blocks / outer_elems
+  if row_blocks > max_row_blocks {
+    return 0
+  }
+  use_lemma vw_mul_div_bound_no_overflow(row_blocks, outer_elems, max_blocks)
+  let total_blocks = row_blocks * outer_elems
+  use_lemma vw_mul_div_bound_no_overflow(total_blocks, block_bytes, span_bytes)
+  if total_blocks * block_bytes != span_bytes {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified GGUF table-level outer-product & `INT64_MAX` checker (soundness; delegates per-tensor
+// soundness + completeness to `gguf_verify_outer_product`).
+pub fn gguf_verify_table_outer_products(
+  d0s: Slice<u64>,
+  d1s: Slice<u64>,
+  d2s: Slice<u64>,
+  d3s: Slice<u64>,
+  outer_elems: Slice<u64>
+) -> u64
+  requires d0s.len == d1s.len
+  requires d0s.len == d2s.len
+  requires d0s.len == d3s.len
+  requires d0s.len == outer_elems.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    forall k in 0..d0s.len:
+    d0s[k] <= 9223372036854775807
+    && d1s[k] <= 9223372036854775807
+    && d2s[k] <= 9223372036854775807
+    && d3s[k] <= 9223372036854775807
+    && d0s[k] * d1s[k] <= 9223372036854775807
+    && (d0s[k] * d1s[k]) * d2s[k] <= 9223372036854775807
+    && ((d0s[k] * d1s[k]) * d2s[k]) * d3s[k] <= 9223372036854775807
+    && (d1s[k] * d2s[k]) * d3s[k] == outer_elems[k]
+  )
+{
+  let mut i: usize = 0
+  while i < d0s.len && i < d1s.len && i < d2s.len && i < d3s.len && i < outer_elems.len
+    invariant i <= d0s.len
+    invariant forall k in 0..i:
+      d0s[k] <= 9223372036854775807
+      && d1s[k] <= 9223372036854775807
+      && d2s[k] <= 9223372036854775807
+      && d3s[k] <= 9223372036854775807
+      && d0s[k] * d1s[k] <= 9223372036854775807
+      && (d0s[k] * d1s[k]) * d2s[k] <= 9223372036854775807
+      && ((d0s[k] * d1s[k]) * d2s[k]) * d3s[k] <= 9223372036854775807
+      && (d1s[k] * d2s[k]) * d3s[k] == outer_elems[k]
+    decreases d0s.len - i
+  {
+    let ok = gguf_verify_outer_product(d0s[i], d1s[i], d2s[i], d3s[i], outer_elems[i])
+    if ok == 0 {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified GGUF innermost-row block quantization checker (soundness + completeness):
+// proves `dim0s[k] % block_elems[k] == 0` and `((dim0s[k] / block_elems[k]) * outer_elems[k]) * block_bytes[k] == sizes[k]`.
+pub fn gguf_verify_table_quant_rows(
+  sizes: Slice<u64>,
+  dim0s: Slice<u64>,
+  outer_elems: Slice<u64>,
+  block_elems: Slice<u64>,
+  block_bytes: Slice<u64>
+) -> u64
+  requires sizes.len == dim0s.len
+  requires sizes.len == outer_elems.len
+  requires sizes.len == block_elems.len
+  requires sizes.len == block_bytes.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    forall k in 0..sizes.len:
+    block_elems[k] >= 1
+    && block_bytes[k] >= 1
+    && dim0s[k] % block_elems[k] == 0
+    && ((dim0s[k] / block_elems[k]) * outer_elems[k]) * block_bytes[k] == sizes[k]
+  )
+  ensures (
+    forall k in 0..sizes.len:
+    block_elems[k] >= 1
+    && block_bytes[k] >= 1
+    && dim0s[k] % block_elems[k] == 0
+    && ((dim0s[k] / block_elems[k]) * outer_elems[k]) * block_bytes[k] == sizes[k]
+  ) => (result == 1)
+{
+  let mut i: usize = 0
+  while i < sizes.len
+    && i < dim0s.len
+    && i < outer_elems.len
+    && i < block_elems.len
+    && i < block_bytes.len
+    invariant i <= sizes.len
+    invariant forall k in 0..i:
+      block_elems[k] >= 1
+      && block_bytes[k] >= 1
+      && dim0s[k] % block_elems[k] == 0
+      && ((dim0s[k] / block_elems[k]) * outer_elems[k]) * block_bytes[k] == sizes[k]
+    decreases sizes.len - i
+  {
+    let sz = sizes[i]
+    let qok = gguf_verify_quant_row_bytes(dim0s[i], outer_elems[i], block_elems[i], block_bytes[i], sz, sz)
+    if qok == 0 {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified GGUF strict sequential packed-aligned layout checker matching `llama.cpp`:
+//   - Zero-tensor files: `data_base <= file_len` (no trailing padding required!)
+//   - Non-empty files: `data_base % align == 0`, `offsets[0] == 0`,
+//     every `offsets[k] % align == 0` and `data_base + offsets[k] + sizes[k] <= file_len`,
+//     every `offsets[k + 1] == align_up(offsets[k] + sizes[k], align)` (zero gaps, in-order!),
+//     and full pairwise disjointness `forall i < j: offsets[i] + sizes[i] <= offsets[j]` by induction!
+//   - BOTH soundness AND completeness!
+pub fn gguf_verify_table_packed_aligned(
+  file_len: u64,
+  data_base: u64,
+  align: u64,
+  offsets: Slice<u64>,
+  sizes: Slice<u64>
+) -> u64
+  requires offsets.len == sizes.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    align >= 1
+    && data_base <= file_len
+    && ((offsets.len > 0) => (data_base % align == 0 && offsets[0] == 0))
+    && (forall k in 0..offsets.len:
+      offsets[k] % align == 0
+      && offsets[k] <= file_len - data_base
+      && sizes[k] <= file_len - data_base - offsets[k]
+      && data_base + offsets[k] + sizes[k] <= file_len)
+    && (forall k in 0..offsets.len - 1:
+      offsets[k] + sizes[k] <= offsets[k + 1]
+      && offsets[k + 1] < offsets[k] + sizes[k] + align)
+    && (forall i in 0..offsets.len:
+      forall j in i + 1..offsets.len:
+      offsets[i] + sizes[i] <= offsets[j])
+  )
+  ensures (
+    align >= 1
+    && data_base <= file_len
+    && ((offsets.len > 0) => (data_base % align == 0 && offsets[0] == 0))
+    && (forall k in 0..offsets.len:
+      offsets[k] % align == 0
+      && offsets[k] <= file_len - data_base
+      && sizes[k] <= file_len - data_base - offsets[k])
+    && (forall k in 0..offsets.len - 1:
+      offsets[k] + sizes[k] <= offsets[k + 1]
+      && offsets[k + 1] < offsets[k] + sizes[k] + align
+      && offsets[k] + sizes[k] <= 18446744073709551615 - align)
+  ) => (result == 1)
+{
+  if align == 0 {
+    return 0
+  }
+  if data_base > file_len {
+    return 0
+  }
+  if offsets.len == 0 {
+    return 1
+  }
+  if data_base % align != 0 {
+    return 0
+  }
+  let payload_len = file_len - data_base
+  let mut expected: u64 = 0
+  let mut i: usize = 0
+  while i < offsets.len
+    invariant i <= offsets.len
+    invariant align >= 1
+    invariant data_base <= file_len && data_base % align == 0
+    invariant data_base + payload_len == file_len
+    invariant (i == 0) => (expected == 0)
+    invariant (i > 0) => (offsets[0] == 0)
+    invariant (i > 0 && i < offsets.len) => (
+      expected % align == 0
+      && offsets[i - 1] + sizes[i - 1] <= expected
+      && expected < offsets[i - 1] + sizes[i - 1] + align
+    )
+    invariant forall k in 0..i:
+      offsets[k] % align == 0
+      && offsets[k] <= payload_len
+      && sizes[k] <= payload_len - offsets[k]
+      && data_base + offsets[k] + sizes[k] <= file_len
+    invariant forall k in 0..i - 1:
+      offsets[k] + sizes[k] <= offsets[k + 1]
+      && offsets[k + 1] < offsets[k] + sizes[k] + align
+    decreases offsets.len - i
+  {
+    let off = offsets[i]
+    let sz = sizes[i]
+    if off != expected {
+      return 0
+    }
+    if off > payload_len {
+      return 0
+    }
+    if sz > payload_len - off {
+      return 0
+    }
+    if i + 1 < offsets.len {
+      let end_i = off + sz
+      if end_i > 18446744073709551615 - align {
+        return 0
+      }
+      expected = gguf_align_offset(end_i, align)
+    }
+    i = i + 1
+  }
+  use_lemma vw_gguf_pairwise_disjoint(offsets, sizes)
+  1
+} proof {
+  omega
+}
+
+// Verified GGUF v2/v3 layout validator composing raw header framing + strict sequential packed
+// alignment + payload bounds + pairwise non-overlap (soundness + completeness; paired with
+// `gguf_verify_table_outer_products` and `gguf_verify_table_quant_rows`).
+pub fn gguf_verify_layout_end_to_end(
+  raw: Slice<u8>,
+  data_base: u64,
+  align: u64,
+  offsets: Slice<u64>,
+  sizes: Slice<u64>
+) -> u64
+  requires offsets.len == sizes.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    raw.len >= 24
+    && raw.load_u32_le(0) == 1179993927
+    && raw[0] == 71 && raw[1] == 71 && raw[2] == 85 && raw[3] == 70
+    && (raw.load_u32_le(4) == 2 || raw.load_u32_le(4) == 3)
+    && align >= 1
+    && data_base <= raw.len
+    && ((offsets.len > 0) => (data_base % align == 0 && offsets[0] == 0))
+    && (forall k in 0..offsets.len:
+      offsets[k] % align == 0
+      && data_base + offsets[k] + sizes[k] <= raw.len)
+    && (forall k in 0..offsets.len - 1:
+      offsets[k] + sizes[k] <= offsets[k + 1]
+      && offsets[k + 1] < offsets[k] + sizes[k] + align)
+    && (forall i in 0..offsets.len:
+      forall j in i + 1..offsets.len:
+      offsets[i] + sizes[i] <= offsets[j])
+  )
+  ensures (
+    raw.len >= 24
+    && raw.load_u32_le(0) == 1179993927
+    && (raw.load_u32_le(4) == 2 || raw.load_u32_le(4) == 3)
+    && raw.load_u64_le(8) <= 1048576
+    && raw.load_u64_le(16) <= 1048576
+    && align >= 1
+    && data_base <= raw.len
+    && ((offsets.len > 0) => (data_base % align == 0 && offsets[0] == 0))
+    && (forall k in 0..offsets.len:
+      offsets[k] % align == 0
+      && offsets[k] <= raw.len - data_base
+      && sizes[k] <= raw.len - data_base - offsets[k])
+    && (forall k in 0..offsets.len - 1:
+      offsets[k] + sizes[k] <= offsets[k + 1]
+      && offsets[k + 1] < offsets[k] + sizes[k] + align
+      && offsets[k] + sizes[k] <= 18446744073709551615 - align)
+  ) => (result == 1)
+{
+  let hdr_ok = gguf_verify_header_frame(raw)
+  if hdr_ok == 0 {
+    return 0
+  }
+  let p_ok = gguf_verify_table_packed_aligned(raw.len, data_base, align, offsets, sizes)
+  if p_ok == 0 {
+    return 0
+  }
+  1
+} proof {
+  omega
+}

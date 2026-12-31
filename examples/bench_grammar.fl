@@ -1,0 +1,136 @@
+// bench_grammar.fl — Real-world constrained decoding mask generation benchmark.
+// Builds a 2,048-token `TokTrie` from a `.tiktoken` vocab file, compiles a structured
+// JSON Schema FSM (`{"ok": <bool>, "count": <int>, "tag": "fast"|"safe", "score": <int>}`),
+// and runs 1,000 full step-by-step constrained decode episodes (computing exact `TokTrie`
+// bitmasks and advancing through tokens at every step).
+// Prints:
+//   <total_allowed_bits_sum>
+//   <fnv1a_mask_checksum>
+//   <kernel_ns>
+
+use "std/mem.fl"
+use "std/bytes.fl"
+use "std/vec.fl"
+use "std/base64.fl"
+use "pkg:grammar/fsm.fl"
+
+fn load_tiktoken_into_trie(inout tr: TokTrie, data: Slice<u8>) -> usize with { Alloc } {
+  let mut i: usize = 0
+  let mut loaded: usize = 0
+  while i < data.len {
+    let b64_start = i
+    while i < data.len {
+      let c = data[i]
+      if c == b' ' || c == b'\n' || c == b'\r' {
+        break
+      }
+      i = i + 1
+    }
+    let b64_end = i
+    if i < data.len {
+      let sp = data[i]
+      if sp == b' ' {
+        i = i + 1
+        let mut rank: u32 = 0
+        let mut has_digit = false
+        while i < data.len {
+          let d = data[i]
+          if d < b'0' || d > b'9' {
+            break
+          }
+          rank = rank * 10 + (d - b'0')
+          has_digit = true
+          i = i + 1
+        }
+        if has_digit && b64_end > b64_start {
+          let b64_s = slice_sub(data, b64_start, b64_end)
+          let dec = base64_decode(b64_s)
+          let ds = bytes_as_slice(dec)
+          if ds.len > 0 {
+            trie_add_token(inout tr, rank, ds)
+            loaded = loaded + 1
+          }
+          bytes_free(move dec)
+        }
+      }
+    }
+    while i < data.len {
+      let c2 = data[i]
+      if c2 == b'\n' {
+        break
+      }
+      i = i + 1
+    }
+    if i < data.len {
+      let c3 = data[i]
+      if c3 == b'\n' {
+        i = i + 1
+      }
+    }
+  }
+  loaded
+}
+
+fn hash_mask_words(mask: VecU64, h_in: u64) -> u64 {
+  let mut h = h_in
+  for w in 0..mask.buf.len {
+    h = (h ^ mask.buf[w]) * 0x100000001b3
+  }
+  h
+}
+
+fn main() with { Alloc, Clock, Fs, Env } {
+  let path = Args.file_path()
+  let vocab_data = Fs.mmap(path)
+
+  let eos_id: u32 = 2048
+  let mut tr = trie_new(eos_id)
+  let _ = load_tiktoken_into_trie(inout tr, vocab_data)
+
+  let schema = "{\"type\":\"object\",\"required\":[\"ok\",\"count\",\"tag\",\"score\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"},\"count\":{\"type\":\"integer\"},\"tag\":{\"type\":\"string\",\"enum\":[\"fast\",\"safe\"]},\"score\":{\"type\":\"integer\"}}}"
+
+  let mut fsm = fsm_from_json_schema(schema)
+  let mut mask = mask_new(tr)
+
+  // Target sequence of ASCII bytes for a valid constrained generation:
+  // `{"ok": true, "count": 42, "tag": "fast", "score": 99}`
+  let sample: Slice<u8> = "{\"ok\": true, \"count\": 42, \"tag\": \"fast\", \"score\": 99}"
+
+  // Warmup 10 episodes
+  for _w in 0..10 {
+    fsm_reset(inout fsm)
+    for j in 0..sample.len {
+      let _ = fsm_compute_mask(fsm, tr, inout mask)
+      let tid: u32 = sample[j]
+      let _ = fsm_advance_token(inout fsm, tr, tid)
+    }
+    let _ = fsm_compute_mask(fsm, tr, inout mask)
+  }
+
+  let t0 = Clock.now_ns()
+  let mut total_allowed: u64 = 0
+  let mut h: u64 = 0xcbf29ce484222325
+  // 200 full 55-step episodes = 11,200 full TokTrie mask computations over the 2,049-token vocab!
+  for _ep in 0..200 {
+    fsm_reset(inout fsm)
+    for j in 0..sample.len {
+      let pop = fsm_compute_mask(fsm, tr, inout mask)
+      total_allowed = total_allowed + pop
+      h = hash_mask_words(mask, h)
+      let tid: u32 = sample[j]
+      let _ = fsm_advance_token(inout fsm, tr, tid)
+    }
+    let pop_end = fsm_compute_mask(fsm, tr, inout mask)
+    total_allowed = total_allowed + pop_end
+    h = hash_mask_words(mask, h)
+  }
+  let t1 = Clock.now_ns()
+
+  mask_free(move mask)
+  fsm_free(move fsm)
+  trie_free(move tr)
+
+  Fs.print_u64(total_allowed)
+  Fs.print_u64(h)
+  Fs.print_u64(t1 - t0)
+}

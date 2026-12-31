@@ -1,0 +1,933 @@
+// verified_simd_rules.fl — Machine-checked proofs of all 11 SIMD symbolic rules
+// directly from exact byte-level (`0..=255`) arithmetic & bitwise semantics.
+//
+// Zero SIMD axioms are trusted in ANY theorem, lemma, or verified `fn` in this file!
+// Every rule from `crates/flint-proof/src/vcg/simd.rs` and
+// `crates/flint-check-proof/src/source/simd.rs` (listed in `examples/verified_simd_kernels.fl`)
+// is proved here from first principles and independently checked by
+// `flint-check-proof --source --strict-termination` (0 `sorry`, 0 `Unsafe`, 0 `@trusted`):
+//
+//   Rule 1  (`u8xN::lanes()`):          `1 <= L <= 64` for NEON/WASM128/SSE2 (16), AVX2 (32),
+//                                       AVX-512 (64); strict loop termination & bit-index bounds.
+//   Rule 2  (`u8xN::load(xs, base)`):   bounds precondition `base + L <= xs.len` ensures every
+//                                       lane `k in 0..L` reads in-bounds `xs[base + k] in 0..=255`.
+//   Rule 3  (`u8xN::splat(v)`):         constant lane projection `lane(k) == v in 0..=255`,
+//                                       nonzero `<=> v >= 1`, MSB `<=> v >= 128`.
+//   Rule 4  (`eq` / `eq_mask`):         byte `eq` (`0xFF`/`0x00`) has `nonzero <=> msb <=> a == b`;
+//                                       bitmask `eq_mask` sets bit `k in 0..L` iff `lane_a == lane_b`
+//                                       and clears all higher bits `>= L` (proved for `1..=32` & `64`).
+//   Rule 5  (`a.and(b)`):               proved for ALL `a, b in 0..=255`:
+//                                       - mask `0` -> always 0; mask `255` -> identity;
+//                                       - ALL 7 high-bit masks `256 - 2^b` (`b in 1..=7`, i.e.
+//                                         `0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE`):
+//                                         `(t & mask) != 0 <=> t >= 2^b`;
+//                                       - ALL 7 low-bit masks `2^b - 1` (`b in 1..=7`, i.e.
+//                                         `0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F`):
+//                                         `(t & mask) == t % 2^b` and `(t & mask) != 0 <=> t % 2^b != 0`;
+//                                       - general MSB rule: `(a & b) >= 128 <=> (a >= 128 && b >= 128)`;
+//                                       - explicit counterexample proving why non-contiguous masks
+//                                         (e.g. `0x55`) are rejected by `vcg/simd.rs`.
+//   Rule 6  (`a.or(b)`):                proved for ALL `a, b in 0..=255`:
+//                                       `(a | b) != 0 <=> (a != 0 || b != 0)` and
+//                                       `(a | b) >= 128 <=> (a >= 128 || b >= 128)`,
+//                                       plus 4-way associative OR reduction (`simd_utf8_first_non_ascii`).
+//   Rule 7  (`a.xor(b)`):               proved for ALL `a, b in 0..=255`:
+//                                       `(a ^ b) != 0 <=> a != b`,
+//                                       `(a ^ b) >= 128 <=> (a >= 128) != (b >= 128)`,
+//                                       plus `a ^ a == 0`, `(a ^ b) ^ b == a`, `a ^ b == b ^ a`.
+//   Rule 8  (`v.movemask()` + `|`/`&`): MSB bit equivalence `(x >= 128) <=> ((x >> 7) == 1) <=> ((x & 128) != 0)`,
+//                                       scalar `movemask` bitmask construction (`1..=32`), and
+//                                       exact bit-level `m1 | m2` / `m1 & m2` mask combinators.
+//   Rule 9  (`trailing_zeros(m)`):      proved from bit-shifting for `1..=32` and `33..=64` (AVX-512):
+//                                       `(m == 0) => forall k in 0..L: !P(k)` and
+//                                       `(m != 0) => (0 <= tz < L && P(tz) && forall k in 0..tz: !P(k))`,
+//                                       plus end-to-end compositions with `eq_mask` & `movemask`.
+//   Rule 10 (`count_eq` / `popcount`):  proved directly that lane-wise `eq` counting (`1..=64`) and
+//                                       `popcount(eq_mask)` (`1..=32`) both equal
+//                                       `count_byte_spec(xs[base..(base + L)], needle)` (`0..=L`).
+//   Rule 11 (`v.any_nonzero()`):        proved for `1..=64`:
+//                                       `false <=> forall k in 0..L: lane(k) == 0` and
+//                                       `true  <=> !(forall k in 0..L: lane(k) == 0)`,
+//                                       plus compositions with `and(0x80)` and `xor`.
+//
+// Remaining Trusted Boundary (ISA Lowering Only):
+//   All mathematical, bitwise, quantifier, bitmask, `trailing_zeros`, `RangeCount`, and
+//   reduction semantics of the 11 rules are proved below with zero axioms. The ONLY remaining
+//   unproved assumption is that the target code generators (`flint-arm64`, `flint-x86_64`,
+//   `flint-wasm`) emit hardware instructions implementing lane-wise `u8` ops at width `L in {16,32,64}`
+//   (empirically cross-checked across all 5 SIMD targets in `e2e_verified_simd.rs` and in `test` below).
+
+spec fn count_byte_spec(xs: Slice<u8>, needle: u8) -> usize {
+  let mut n: usize = 0
+  for i in 0..xs.len {
+    if xs[i] == needle {
+      n = n + 1
+    }
+  }
+  n
+}
+
+spec fn lane_eq_byte(a: u8, b: u8) -> u8 {
+  if a == b { 255 } else { 0 }
+}
+
+// ============================================================================
+// Rule 1: `u8xN::lanes()` Width Bounds (`1 <= L <= 64`) & Progress
+// ============================================================================
+
+theorem simd_rule01_lanes_bounds(lanes: usize, i: usize, len: usize)
+  requires lanes == 16 || lanes == 32 || lanes == 64
+  requires i + lanes <= len
+  ensures lanes >= 1 && lanes <= 64
+  ensures lanes % 16 == 0
+  ensures len - (i + lanes) < len - i
+  ensures forall k in 0..lanes: (k < 64)
+{
+  omega
+}
+
+// ============================================================================
+// Rule 2: `u8xN::load(xs, base)` Lane Projection & Bounds Safety
+// ============================================================================
+
+theorem simd_rule02_load_bounds(xs: Slice<u8>, base: usize, lanes: usize)
+  requires lanes >= 1 && lanes <= 64
+  requires base + lanes <= xs.len
+  ensures forall k in 0..lanes: (base + k < xs.len && xs[base + k] <= 255)
+  ensures forall abs_k in base..(base + lanes): (abs_k < xs.len && xs[abs_k] <= 255)
+{
+  omega
+}
+
+fn simd_rule02_load_model(xs: Slice<u8>, base: usize, lanes: usize, inout out: [64]u8) -> usize
+  requires lanes >= 1 && lanes <= 64
+  requires base + lanes <= xs.len
+  ensures result == lanes
+  ensures forall k in 0..lanes: (out[k] == xs[base + k])
+{
+  let mut i: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 64 && base + lanes <= xs.len
+    invariant forall k in 0..i: (out[k] == xs[base + k])
+    decreases lanes - i
+  {
+    out[i] = xs[base + i]
+    i = i + 1
+  }
+  lanes
+} proof {
+  omega
+}
+
+// ============================================================================
+// Rule 3: `u8xN::splat(v)` Constant Lane Projection & Predicates
+// ============================================================================
+
+theorem simd_rule03_splat_semantics(v: u8)
+  ensures v <= 255
+  ensures (v != 0) => (v >= 1)
+  ensures (v >= 1) => (v != 0)
+  ensures (v >= 128) => ((v >> 7) == 1)
+  ensures ((v >> 7) == 1) => (v >= 128)
+  ensures (v >= 128) => ((v & 128) != 0)
+  ensures ((v & 128) != 0) => (v >= 128)
+{
+  omega
+}
+
+fn simd_rule03_splat_model(v: u8, lanes: usize, inout out: [64]u8) -> usize
+  requires lanes >= 1 && lanes <= 64
+  ensures result == lanes
+  ensures forall k in 0..lanes: (out[k] == v)
+{
+  let mut i: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 64
+    invariant forall k in 0..i: (out[k] == v)
+    decreases lanes - i
+  {
+    out[i] = v
+    i = i + 1
+  }
+  lanes
+} proof {
+  omega
+}
+
+// ============================================================================
+// Shared Bit-Level Lemmas for `u32` Bitmasks (`1 <= lanes <= 32`)
+// ============================================================================
+
+lemma bit_set_preserves_other(m: u32, k: usize, j: usize)
+  requires k < 32 && j < 32 && j != k
+  ensures (((m | (1 << k)) >> j) % 2) == ((m >> j) % 2)
+{
+  omega
+}
+
+lemma bit_set_sets_k(m: u32, k: usize)
+  requires k < 32
+  ensures (((m | (1 << k)) >> k) % 2) == 1
+{
+  omega
+}
+
+lemma mask_step_hi_zero(m: u32, nm: u32, i: usize)
+  requires i < 32 && nm == (m | (1 << i))
+  requires forall k in i..32: (((m >> k) % 2) == 0)
+  ensures forall k in (i + 1)..32: (((nm >> k) % 2) == 0)
+{
+  intro k
+  use_lemma bit_set_preserves_other(m, i, k)
+  omega
+}
+
+// ============================================================================
+// Rule 4: `eq` (`0xFF`/`0x00`) & `eq_mask` Bitmask Semantics
+// ============================================================================
+
+theorem simd_rule04_eq_byte_all_bytes(a: u8, b: u8)
+  ensures lane_eq_byte(a, b) == 0 || lane_eq_byte(a, b) == 255
+  ensures (lane_eq_byte(a, b) != 0) => (a == b)
+  ensures (a == b) => (lane_eq_byte(a, b) != 0)
+  ensures (lane_eq_byte(a, b) >= 128) => (a == b)
+  ensures (a == b) => (lane_eq_byte(a, b) >= 128)
+{
+  omega
+}
+
+lemma eq_mask_step_preserve(xs: Slice<u8>, base: usize, needle: u8, m: u32, nm: u32, i: usize, lanes: usize)
+  requires i < lanes && lanes <= 32 && base + lanes <= xs.len
+  requires xs[base + i] == needle
+  requires nm == (m | (1 << i))
+  requires forall k in 0..i: (((m >> k) % 2) == (if xs[base + k] == needle { 1 } else { 0 }))
+  requires forall k in i..32: (((m >> k) % 2) == 0)
+  ensures forall k in 0..(i + 1): (((nm >> k) % 2) == (if xs[base + k] == needle { 1 } else { 0 }))
+{
+  intro k
+  by_cases k == i {
+    use_lemma bit_set_sets_k(m, i)
+    omega
+  } else {
+    use_lemma bit_set_preserves_other(m, i, k)
+    omega
+  }
+}
+
+fn simd_rule04_eq_mask_u32(xs: Slice<u8>, base: usize, needle: u8, lanes: usize) -> u32
+  requires lanes >= 1 && lanes <= 32
+  requires base + lanes <= xs.len
+  ensures forall k in 0..lanes: (((result >> k) % 2) == (if xs[base + k] == needle { 1 } else { 0 }))
+  ensures forall k in lanes..32: (((result >> k) % 2) == 0)
+{
+  let mut m: u32 = 0
+  let mut i: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 32
+    invariant forall k in 0..i: (((m >> k) % 2) == (if xs[base + k] == needle { 1 } else { 0 }))
+    invariant forall k in i..32: (((m >> k) % 2) == 0)
+    decreases lanes - i
+  {
+    if xs[base + i] == needle {
+      let bit: u32 = (1 as u32) << (i as u32)
+      let nm: u32 = m | bit
+      use_lemma eq_mask_step_preserve(xs, base, needle, m, nm, i, lanes)
+      use_lemma mask_step_hi_zero(m, nm, i)
+      m = nm
+    }
+    i = i + 1
+  }
+  m
+} proof {
+  omega
+}
+
+lemma eq_mask_vec_step_preserve(xs: Slice<u8>, ys: Slice<u8>, base: usize, m: u32, nm: u32, i: usize, lanes: usize)
+  requires i < lanes && lanes <= 32 && base + lanes <= xs.len && base + lanes <= ys.len
+  requires xs[base + i] == ys[base + i]
+  requires nm == (m | (1 << i))
+  requires forall k in 0..i: (((m >> k) % 2) == (if xs[base + k] == ys[base + k] { 1 } else { 0 }))
+  requires forall k in i..32: (((m >> k) % 2) == 0)
+  ensures forall k in 0..(i + 1): (((nm >> k) % 2) == (if xs[base + k] == ys[base + k] { 1 } else { 0 }))
+{
+  intro k
+  by_cases k == i {
+    use_lemma bit_set_sets_k(m, i)
+    omega
+  } else {
+    use_lemma bit_set_preserves_other(m, i, k)
+    omega
+  }
+}
+
+fn simd_rule04_eq_mask_vec_u32(xs: Slice<u8>, ys: Slice<u8>, base: usize, lanes: usize) -> u32
+  requires lanes >= 1 && lanes <= 32
+  requires base + lanes <= xs.len && base + lanes <= ys.len
+  ensures forall k in 0..lanes: (((result >> k) % 2) == (if xs[base + k] == ys[base + k] { 1 } else { 0 }))
+  ensures forall k in lanes..32: (((result >> k) % 2) == 0)
+{
+  let mut m: u32 = 0
+  let mut i: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 32
+    invariant forall k in 0..i: (((m >> k) % 2) == (if xs[base + k] == ys[base + k] { 1 } else { 0 }))
+    invariant forall k in i..32: (((m >> k) % 2) == 0)
+    decreases lanes - i
+  {
+    if xs[base + i] == ys[base + i] {
+      let bit: u32 = (1 as u32) << (i as u32)
+      let nm: u32 = m | bit
+      use_lemma eq_mask_vec_step_preserve(xs, ys, base, m, nm, i, lanes)
+      use_lemma mask_step_hi_zero(m, nm, i)
+      m = nm
+    }
+    i = i + 1
+  }
+  m
+} proof {
+  omega
+}
+
+// 64-lane AVX-512 `eq_mask` split into `(lo: u32, hi: u32)` where `u64 = lo + (hi << 32)`.
+fn simd_rule04_eq_mask_64(xs: Slice<u8>, base: usize, needle: u8, inout out_halves: [2]u32) -> u64
+  requires base + 64 <= xs.len
+  ensures forall k in 0..32: (((out_halves[0] >> k) % 2) == (if xs[base + k] == needle { 1 } else { 0 }))
+  ensures forall k in 0..32: (((out_halves[1] >> k) % 2) == (if xs[base + 32 + k] == needle { 1 } else { 0 }))
+  ensures result == (out_halves[0] as u64) + ((out_halves[1] as u64) * 4294967296)
+{
+  let lo: u32 = simd_rule04_eq_mask_u32(xs, base, needle, 32)
+  let hi: u32 = simd_rule04_eq_mask_u32(xs, base + 32, needle, 32)
+  out_halves[0] = lo
+  out_halves[1] = hi
+  let res: u64 = (lo as u64) + ((hi as u64) * 4294967296)
+  res
+} proof {
+  omega
+}
+
+// ============================================================================
+// Rule 5: `a.and(b)` Lane Semantics — Proved for ALL Byte Values `0..=255`
+// ============================================================================
+
+theorem simd_rule05_and_mask0_and_255(t: u8)
+  ensures (t & 0) == 0
+  ensures (t & 255) == t
+  ensures ((t & 255) != 0) => (t != 0)
+  ensures (t != 0) => ((t & 255) != 0)
+{
+  omega
+}
+
+// Covers ALL 7 high-bit masks `256 - 2^b` (`b in 1..=7`): 0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE.
+theorem simd_rule05_and_high_mask_all_bytes(t: u8, b: u8)
+  requires b >= 1 && b <= 7
+  ensures ((t & (256 - (1 << b))) != 0) => (t >= (1 << b))
+  ensures (t >= (1 << b)) => ((t & (256 - (1 << b))) != 0)
+{
+  omega
+}
+
+// Covers ALL 7 low-bit masks `2^b - 1` (`b in 1..=7`): 0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F.
+theorem simd_rule05_and_low_mask_all_bytes(t: u8, b: u8)
+  requires b >= 1 && b <= 7
+  ensures (t & ((1 << b) - 1)) == (t % (1 << b))
+  ensures ((t & ((1 << b) - 1)) != 0) => ((t % (1 << b)) != 0)
+  ensures ((t % (1 << b)) != 0) => ((t & ((1 << b) - 1)) != 0)
+{
+  assert (1 << b) >= 2 && (1 << b) <= 128
+  assert (t / (1 << b)) * (1 << b) + (t % (1 << b)) == t && (t % (1 << b)) < (1 << b) && (t / (1 << b)) <= 255
+  assert ((t / (1 << b)) << b) == (t / (1 << b)) * (1 << b)
+  assert ((t / (1 << b)) << b) + (t % (1 << b)) == t
+  omega
+}
+
+// General byte-pair MSB rule for arbitrary `a, b: u8` (`0..=255`).
+theorem simd_rule05_and_msb_all_bytes(a: u8, b: u8)
+  ensures ((a & b) >= 128) => (a >= 128 && b >= 128)
+  ensures (a >= 128 && b >= 128) => ((a & b) >= 128)
+{
+  omega
+}
+
+// Slice-level lifting of Rule 5 across arbitrary lanes `k in 0..lanes`.
+theorem simd_rule05_and_slice_lanes(xs: Slice<u8>, ys: Slice<u8>, base: usize, lanes: usize)
+  requires lanes >= 1 && lanes <= 64
+  requires base + lanes <= xs.len && base + lanes <= ys.len
+  ensures forall k in 0..lanes: (
+    (((xs[base + k] & 128) != 0) => (xs[base + k] >= 128))
+    && ((xs[base + k] >= 128) => ((xs[base + k] & 128) != 0))
+    && (((xs[base + k] & ys[base + k]) >= 128) => (xs[base + k] >= 128 && ys[base + k] >= 128))
+    && ((xs[base + k] >= 128 && ys[base + k] >= 128) => ((xs[base + k] & ys[base + k]) >= 128))
+  )
+{
+  intro k
+  use_lemma simd_rule05_and_high_mask_all_bytes(xs[base + k], 7)
+  use_lemma simd_rule05_and_msb_all_bytes(xs[base + k], ys[base + k])
+  omega
+}
+
+// Exact edge-case proof: non-contiguous masks (e.g. 0x55 = 85) do NOT reduce to `t >= thresh`
+// or `t % d != 0`, justifying why `vcg/simd.rs` returns `None` outside `{0, 255, 256-2^b, 2^b-1}`.
+theorem simd_rule05_noncontiguous_mask_counterexample()
+  ensures ((2 as u8) & (85 as u8)) == 0 && (2 as u8) >= 1 && ((2 as u8) % 86) != 0
+{
+  omega
+}
+
+// ============================================================================
+// Rule 6: `a.or(b)` Lane Semantics — Proved for ALL Byte Values `0..=255`
+// ============================================================================
+
+theorem simd_rule06_or_all_bytes(a: u8, b: u8)
+  ensures ((a | b) != 0) => (a != 0 || b != 0)
+  ensures (a != 0 || b != 0) => ((a | b) != 0)
+  ensures ((a | b) >= 128) => (a >= 128 || b >= 128)
+  ensures (a >= 128 || b >= 128) => ((a | b) >= 128)
+{
+  omega
+}
+
+// 4-way associative OR reduction used in 4x-unrolled `simd_utf8_first_non_ascii`.
+theorem simd_rule06_or4_all_bytes(a: u8, b: u8, c: u8, d: u8)
+  ensures ((((a | b) | c) | d) >= 128) => (a >= 128 || b >= 128 || c >= 128 || d >= 128)
+  ensures (a >= 128 || b >= 128 || c >= 128 || d >= 128) => ((((a | b) | c) | d) >= 128)
+  ensures ((((a | b) | c) | d) != 0) => (a != 0 || b != 0 || c != 0 || d != 0)
+  ensures (a != 0 || b != 0 || c != 0 || d != 0) => ((((a | b) | c) | d) != 0)
+{
+  omega
+}
+
+theorem simd_rule06_or_slice_lanes(xs: Slice<u8>, ys: Slice<u8>, base: usize, lanes: usize)
+  requires lanes >= 1 && lanes <= 64
+  requires base + lanes <= xs.len && base + lanes <= ys.len
+  ensures forall k in 0..lanes: (
+    (((xs[base + k] | ys[base + k]) != 0) => (xs[base + k] != 0 || ys[base + k] != 0))
+    && ((xs[base + k] != 0 || ys[base + k] != 0) => ((xs[base + k] | ys[base + k]) != 0))
+    && (((xs[base + k] | ys[base + k]) >= 128) => (xs[base + k] >= 128 || ys[base + k] >= 128))
+    && ((xs[base + k] >= 128 || ys[base + k] >= 128) => ((xs[base + k] | ys[base + k]) >= 128))
+  )
+{
+  intro k
+  use_lemma simd_rule06_or_all_bytes(xs[base + k], ys[base + k])
+  omega
+}
+
+// ============================================================================
+// Rule 7: `a.xor(b)` Lane Semantics — Proved for ALL Byte Values `0..=255`
+// ============================================================================
+
+theorem simd_rule07_xor_all_bytes(a: u8, b: u8)
+  ensures ((a ^ b) != 0) => (a != b)
+  ensures (a != b) => ((a ^ b) != 0)
+  ensures ((a ^ b) >= 128) => ((a >= 128 && b < 128) || (a < 128 && b >= 128))
+  ensures ((a >= 128 && b < 128) || (a < 128 && b >= 128)) => ((a ^ b) >= 128)
+  ensures (a ^ a) == 0
+  ensures ((a ^ b) ^ b) == a
+  ensures (a ^ b) == (b ^ a)
+{
+  omega
+}
+
+theorem simd_rule07_xor_slice_lanes(xs: Slice<u8>, ys: Slice<u8>, base: usize, lanes: usize)
+  requires lanes >= 1 && lanes <= 64
+  requires base + lanes <= xs.len && base + lanes <= ys.len
+  ensures forall k in 0..lanes: (
+    (((xs[base + k] ^ ys[base + k]) != 0) => (xs[base + k] != ys[base + k]))
+    && ((xs[base + k] != ys[base + k]) => ((xs[base + k] ^ ys[base + k]) != 0))
+  )
+{
+  intro k
+  use_lemma simd_rule07_xor_all_bytes(xs[base + k], ys[base + k])
+  omega
+}
+
+// ============================================================================
+// Rule 8: `v.movemask()` & Mask Combinators (`m1 | m2`, `m1 & m2`)
+// ============================================================================
+
+theorem simd_rule08_msb_equiv_all_bytes(x: u8)
+  ensures (x >= 128) => ((x >> 7) == 1)
+  ensures ((x >> 7) == 1) => (x >= 128)
+  ensures (x >= 128) => ((x & 128) != 0)
+  ensures ((x & 128) != 0) => (x >= 128)
+{
+  omega
+}
+
+theorem simd_rule08_mask_or_and_bits(m1: u32, m2: u32, k: usize)
+  requires k < 32
+  ensures ((((m1 | m2) >> k) % 2) == 1) => ((((m1 >> k) % 2) == 1) || (((m2 >> k) % 2) == 1))
+  ensures ((((m1 >> k) % 2) == 1) || (((m2 >> k) % 2) == 1)) => ((((m1 | m2) >> k) % 2) == 1)
+  ensures ((((m1 & m2) >> k) % 2) == 1) => ((((m1 >> k) % 2) == 1) && (((m2 >> k) % 2) == 1))
+  ensures ((((m1 >> k) % 2) == 1) && (((m2 >> k) % 2) == 1)) => ((((m1 & m2) >> k) % 2) == 1)
+{
+  omega
+}
+
+lemma movemask_step_preserve(xs: Slice<u8>, base: usize, m: u32, nm: u32, i: usize, lanes: usize)
+  requires i < lanes && lanes <= 32 && base + lanes <= xs.len
+  requires xs[base + i] >= 128
+  requires nm == (m | (1 << i))
+  requires forall k in 0..i: (((m >> k) % 2) == (if xs[base + k] >= 128 { 1 } else { 0 }))
+  requires forall k in i..32: (((m >> k) % 2) == 0)
+  ensures forall k in 0..(i + 1): (((nm >> k) % 2) == (if xs[base + k] >= 128 { 1 } else { 0 }))
+{
+  intro k
+  by_cases k == i {
+    use_lemma bit_set_sets_k(m, i)
+    omega
+  } else {
+    use_lemma bit_set_preserves_other(m, i, k)
+    omega
+  }
+}
+
+fn simd_rule08_movemask_u32(xs: Slice<u8>, base: usize, lanes: usize) -> u32
+  requires lanes >= 1 && lanes <= 32
+  requires base + lanes <= xs.len
+  ensures forall k in 0..lanes: (((result >> k) % 2) == (if xs[base + k] >= 128 { 1 } else { 0 }))
+  ensures forall k in lanes..32: (((result >> k) % 2) == 0)
+{
+  let mut m: u32 = 0
+  let mut i: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 32
+    invariant forall k in 0..i: (((m >> k) % 2) == (if xs[base + k] >= 128 { 1 } else { 0 }))
+    invariant forall k in i..32: (((m >> k) % 2) == 0)
+    decreases lanes - i
+  {
+    if xs[base + i] >= 128 {
+      let bit: u32 = (1 as u32) << (i as u32)
+      let nm: u32 = m | bit
+      use_lemma movemask_step_preserve(xs, base, m, nm, i, lanes)
+      use_lemma mask_step_hi_zero(m, nm, i)
+      m = nm
+    }
+    i = i + 1
+  }
+  m
+} proof {
+  omega
+}
+
+// ============================================================================
+// Rule 9: `trailing_zeros(m)` Bitmask-to-Quantifier Soundness (`1..=32` & `64`)
+// ============================================================================
+
+lemma shr_bit_advance(m: u32, tz: usize)
+  requires tz < 31
+  ensures ((m >> tz) >> 1) == (m >> (tz + 1))
+{
+  omega
+}
+
+lemma shr31_le_1(m: u32, tz: usize)
+  requires tz == 31
+  ensures (m >> tz) <= 1
+{
+  omega
+}
+
+fn simd_rule09_ctz_u32(m: u32, lanes: usize) -> usize
+  requires lanes >= 1 && lanes <= 32
+  requires forall k in lanes..32: (((m >> k) % 2) == 0)
+  ensures (m == 0) => (result == lanes && (forall k in 0..lanes: (((m >> k) % 2) == 0)))
+  ensures (m != 0) => (result < lanes && (((m >> result) % 2) == 1) && (forall k in 0..result: (((m >> k) % 2) == 0)))
+{
+  if m == 0 {
+    return lanes
+  }
+  let mut cur: u32 = m
+  let mut tz: usize = 0
+  while (cur % 2) == 0
+    invariant tz < 32
+    invariant cur != 0
+    invariant cur == (m >> tz)
+    invariant forall k in 0..tz: (((m >> k) % 2) == 0)
+    decreases 31 - tz
+  {
+    assert cur >= 2
+    if tz < 31 {
+      use_lemma shr_bit_advance(m, tz)
+      cur = cur >> 1
+      tz = tz + 1
+    } else {
+      use_lemma shr31_le_1(m, tz)
+      return lanes
+    }
+  }
+  tz
+} proof {
+  omega
+}
+
+// 64-lane extension (AVX-512) via `(lo: u32, hi: u32)` halves (`33 <= lanes <= 64`).
+fn simd_rule09_ctz_64(lo: u32, hi: u32, lanes: usize) -> usize
+  requires lanes >= 33 && lanes <= 64
+  requires forall k in (lanes - 32)..32: (((hi >> k) % 2) == 0)
+  ensures (lo == 0 && hi == 0) => (
+    result == lanes
+    && (forall k in 0..32: (((lo >> k) % 2) == 0))
+    && (forall k in 0..(lanes - 32): (((hi >> k) % 2) == 0))
+  )
+  ensures (lo != 0) => (
+    result < 32 && (((lo >> result) % 2) == 1) && (forall k in 0..result: (((lo >> k) % 2) == 0))
+  )
+  ensures (lo == 0 && hi != 0) => (
+    result >= 32 && result < lanes
+    && (forall k in 0..32: (((lo >> k) % 2) == 0))
+    && (((hi >> (result - 32)) % 2) == 1)
+    && (forall k in 0..(result - 32): (((hi >> k) % 2) == 0))
+  )
+{
+  if lo != 0 {
+    return simd_rule09_ctz_u32(lo, 32)
+  }
+  let hi_tz: usize = simd_rule09_ctz_u32(hi, lanes - 32)
+  32 + hi_tz
+} proof {
+  omega
+}
+
+// End-to-end Rule 4 + Rule 9 composition (`SimdMaskSym::axioms_for` on `eq_mask`, ZERO SIMD axioms).
+fn simd_rule09_eq_mask_first_hit(xs: Slice<u8>, base: usize, needle: u8, lanes: usize) -> usize
+  requires lanes >= 1 && lanes <= 32
+  requires base + lanes <= xs.len
+  ensures result <= lanes
+  ensures (result == lanes) => (forall k in 0..lanes: xs[base + k] != needle)
+  ensures (result < lanes) => (xs[base + result] == needle && (forall k in 0..result: xs[base + k] != needle))
+{
+  let m: u32 = simd_rule04_eq_mask_u32(xs, base, needle, lanes)
+  let tz: usize = simd_rule09_ctz_u32(m, lanes)
+  tz
+} proof {
+  omega
+}
+
+lemma ne_at_shift(xs: Slice<u8>, base: usize, needle: u8, r1: usize, k: usize, d: usize)
+  requires d < r1 && r1 <= 32 && base + 64 <= xs.len && k == 32 + d
+  requires forall q in 0..r1: xs[(base + 32) + q] != needle
+  ensures xs[base + k] != needle
+{
+  omega
+}
+
+lemma ne_prefix_concat32(xs: Slice<u8>, base: usize, needle: u8, r1: usize)
+  requires r1 <= 32 && base + 64 <= xs.len
+  requires forall k in 0..32: xs[base + k] != needle
+  requires forall q in 0..r1: xs[(base + 32) + q] != needle
+  ensures forall k in 0..(32 + r1): xs[base + k] != needle
+{
+  intro k
+  by_cases k < 32 {
+    omega
+  } else {
+    use_lemma ne_at_shift(xs, base, needle, r1, k, k - 32)
+    omega
+  }
+}
+
+// End-to-end Rule 4 + Rule 9 composition for 64 lanes (AVX-512 split, ZERO SIMD axioms).
+fn simd_rule09_eq_mask_first_hit_64(xs: Slice<u8>, base: usize, needle: u8) -> usize
+  requires base + 64 <= xs.len
+  ensures result <= 64
+  ensures (result == 64) => (forall k in 0..64: xs[base + k] != needle)
+  ensures (result < 64) => (xs[base + result] == needle && (forall k in 0..result: xs[base + k] != needle))
+{
+  let r0: usize = simd_rule09_eq_mask_first_hit(xs, base, needle, 32)
+  if r0 < 32 {
+    return r0
+  }
+  let r1: usize = simd_rule09_eq_mask_first_hit(xs, base + 32, needle, 32)
+  use_lemma ne_prefix_concat32(xs, base, needle, r1)
+  32 + r1
+} proof {
+  omega
+}
+
+// End-to-end Rule 8 + Rule 9 composition (`SimdMaskSym::axioms_for` on `movemask`, ZERO SIMD axioms).
+fn simd_rule09_movemask_first_non_ascii(xs: Slice<u8>, base: usize, lanes: usize) -> usize
+  requires lanes >= 1 && lanes <= 32
+  requires base + lanes <= xs.len
+  ensures result <= lanes
+  ensures (result == lanes) => (forall k in 0..lanes: xs[base + k] < 128)
+  ensures (result < lanes) => (xs[base + result] >= 128 && (forall k in 0..result: xs[base + k] < 128))
+{
+  let m: u32 = simd_rule08_movemask_u32(xs, base, lanes)
+  let tz: usize = simd_rule09_ctz_u32(m, lanes)
+  tz
+} proof {
+  omega
+}
+
+// ============================================================================
+// Rule 10: `count_eq` & `popcount(eq_mask)` == `RangeCount` (`count_byte_spec`)
+// ============================================================================
+
+fn simd_rule10_count_eq_lanes(xs: Slice<u8>, base: usize, needle: u8, lanes: usize) -> usize
+  requires lanes >= 1 && lanes <= 64
+  requires base + lanes <= xs.len
+  ensures result == count_byte_spec(xs[base..(base + lanes)], needle)
+  ensures result <= lanes
+{
+  let mut i: usize = 0
+  let mut total: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 64
+    invariant total == count_byte_spec(xs[base..(base + i)], needle)
+    invariant total <= i
+    decreases lanes - i
+  {
+    if xs[base + i] == needle {
+      total = total + 1
+    }
+    i = i + 1
+  }
+  total
+} proof {
+  omega; simp
+}
+
+fn simd_rule10_popcount_eq_mask(xs: Slice<u8>, base: usize, needle: u8, lanes: usize, m: u32) -> usize
+  requires lanes >= 1 && lanes <= 32
+  requires base + lanes <= xs.len
+  requires forall k in 0..lanes: (((m >> k) % 2) == (if xs[base + k] == needle { 1 } else { 0 }))
+  ensures result == count_byte_spec(xs[base..(base + lanes)], needle)
+  ensures result <= lanes
+{
+  let mut i: usize = 0
+  let mut total: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 32
+    invariant total == count_byte_spec(xs[base..(base + i)], needle)
+    invariant total <= i
+    decreases lanes - i
+  {
+    let bit: u32 = (m >> (i as u32)) & 1
+    if bit == 1 {
+      total = total + 1
+    }
+    i = i + 1
+  }
+  total
+} proof {
+  omega; simp
+}
+
+// End-to-end Rule 4 + Rule 10 composition: `popcount(eq_mask(xs, base, needle, lanes)) == count_byte_spec`.
+fn simd_rule10_eq_mask_popcount(xs: Slice<u8>, base: usize, needle: u8, lanes: usize) -> usize
+  requires lanes >= 1 && lanes <= 32
+  requires base + lanes <= xs.len
+  ensures result == count_byte_spec(xs[base..(base + lanes)], needle)
+  ensures result <= lanes
+{
+  let m: u32 = simd_rule04_eq_mask_u32(xs, base, needle, lanes)
+  simd_rule10_popcount_eq_mask(xs, base, needle, lanes, m)
+} proof {
+  omega
+}
+
+// ============================================================================
+// Rule 11: `v.any_nonzero()` Reduction & Compositions (`and`, `xor`)
+// ============================================================================
+
+fn simd_rule11_any_nonzero_lanes(xs: Slice<u8>, base: usize, lanes: usize) -> u64
+  requires lanes >= 1 && lanes <= 64
+  requires base + lanes <= xs.len
+  ensures result == 0 || result == 1
+  ensures (result == 0) => (forall k in 0..lanes: xs[base + k] == 0)
+  ensures (result == 1) => !(forall k in 0..lanes: xs[base + k] == 0)
+{
+  let mut i: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 64
+    invariant forall k in 0..i: xs[base + k] == 0
+    decreases lanes - i
+  {
+    if xs[base + i] != 0 {
+      return 1
+    }
+    i = i + 1
+  }
+  0
+} proof {
+  omega
+}
+
+// Rule 5 + Rule 11: `chunk.and(splat(0x80)).any_nonzero()` <=> `!(forall k: xs[base+k] < 128)`.
+fn simd_rule11_any_nonzero_and_high_mask(xs: Slice<u8>, base: usize, lanes: usize) -> u64
+  requires lanes >= 1 && lanes <= 64
+  requires base + lanes <= xs.len
+  ensures result == 0 || result == 1
+  ensures (result == 0) => (forall k in 0..lanes: xs[base + k] < 128)
+  ensures (result == 1) => !(forall k in 0..lanes: xs[base + k] < 128)
+{
+  let mut i: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 64
+    invariant forall k in 0..i: xs[base + k] < 128
+    decreases lanes - i
+  {
+    let v: u8 = xs[base + i]
+    use_lemma simd_rule05_and_high_mask_all_bytes(v, 7)
+    if (v & 128) != 0 {
+      return 1
+    }
+    i = i + 1
+  }
+  0
+} proof {
+  omega
+}
+
+// Rule 7 + Rule 11: `a.xor(b).any_nonzero()` <=> `!(forall k: xs[base+k] == ys[base+k])`.
+fn simd_rule11_any_nonzero_xor(xs: Slice<u8>, ys: Slice<u8>, base: usize, lanes: usize) -> u64
+  requires lanes >= 1 && lanes <= 64
+  requires base + lanes <= xs.len && base + lanes <= ys.len
+  ensures result == 0 || result == 1
+  ensures (result == 0) => (forall k in 0..lanes: xs[base + k] == ys[base + k])
+  ensures (result == 1) => !(forall k in 0..lanes: xs[base + k] == ys[base + k])
+{
+  let mut i: usize = 0
+  while i < lanes
+    invariant i <= lanes && lanes <= 64
+    invariant forall k in 0..i: xs[base + k] == ys[base + k]
+    decreases lanes - i
+  {
+    let a: u8 = xs[base + i]
+    let b: u8 = ys[base + i]
+    use_lemma simd_rule07_xor_all_bytes(a, b)
+    if (a ^ b) != 0 {
+      return 1
+    }
+    i = i + 1
+  }
+  0
+} proof {
+  omega
+}
+
+// ============================================================================
+// Exhaustive Runtime Tests: All 256 x 256 = 65,536 Byte Pairs + Lane Models
+// ============================================================================
+
+test "exhaustive 256x256=65536 byte-pair check of all byte-level SIMD rules" {
+  // Single-byte exhaustive checks (all 256 values x all 16 contiguous AND masks)
+  for ti in 0..256 {
+    let t: u8 = ti as u8
+    // Rule 3 & Rule 8: MSB equivalences
+    check ((t >= 128) == ((t >> 7) == 1))
+    check ((t >= 128) == ((t & 128) != 0))
+    // Rule 5: mask 0 and mask 255
+    check ((t & 0) == 0)
+    check ((t & 255) == t)
+    // Rule 5: all 7 high-bit masks (256 - 2^b) and all 7 low-bit masks (2^b - 1)
+    for b in 1..8 {
+      let p: u64 = (1 as u64) << (b as u64)
+      let hi_m: u8 = (256 - p) as u8
+      let lo_m: u8 = (p - 1) as u8
+      if p > 0 {
+        check (((t & hi_m) != 0) == ((t as u64) >= p))
+        check (((t & lo_m) as u64) == ((t as u64) % p))
+        check (((t & lo_m) != 0) == (((t as u64) % p) != 0))
+      }
+    }
+  }
+
+  // All 256 x 256 = 65,536 byte pairs for Rules 4, 5, 6, 7
+  let mut pairs_checked: u64 = 0
+  for ai in 0..256 {
+    let a: u8 = ai as u8
+    for bi in 0..256 {
+      let b: u8 = bi as u8
+      // Rule 4: eq byte
+      let eqb: u8 = if a == b { 255 } else { 0 }
+      check ((eqb != 0) == (a == b))
+      check ((eqb >= 128) == (a == b))
+      // Rule 5: AND MSB
+      check (((a & b) >= 128) == (a >= 128 && b >= 128))
+      // Rule 6: OR nonzero + MSB
+      check (((a | b) != 0) == (a != 0 || b != 0))
+      check (((a | b) >= 128) == (a >= 128 || b >= 128))
+      // Rule 7: XOR nonzero + MSB + involution
+      check (((a ^ b) != 0) == (a != b))
+      check (((a ^ b) >= 128) == ((a >= 128) != (b >= 128)))
+      check (((a ^ b) ^ b) == a)
+      pairs_checked = pairs_checked + 1
+    }
+  }
+  check (pairs_checked == 65536)
+}
+
+test "verified scalar lane models match u8xN hardware SIMD across 16/32/64 lanes" {
+  provide { Alloc } {
+    let mut xs = BufU8::zeros(64)
+    let mut ys = BufU8::zeros(64)
+    if xs.len == 64 && ys.len == 64 {
+      for i in 0..64 {
+        xs[i] = (65 + (i % 26)) as u8
+        ys[i] = xs[i]
+      }
+      xs[11] = 34
+      ys[11] = 34
+      xs[29] = 0xE2
+      ys[29] = 0xE2
+      xs[47] = 34
+      ys[47] = 34
+      ys[19] = 90
+
+      let sx = xs.as_slice()
+      let sy = ys.as_slice()
+
+      // Rule 4 + Rule 9 + Rule 10 for 16 and 32 lanes
+      let m16 = simd_rule04_eq_mask_u32(sx, 0, 34, 16)
+      check (m16 == ((1 as u32) << 11))
+      check (simd_rule09_eq_mask_first_hit(sx, 0, 34, 16) == 11)
+      check (simd_rule10_eq_mask_popcount(sx, 0, 34, 16) == 1)
+      check (simd_rule10_count_eq_lanes(sx, 0, 34, 64) == 2)
+
+      // Rule 4 + Rule 9 for 64 lanes (AVX-512 split)
+      let mut halves: [2]u32 = [0, 0]
+      let m64 = simd_rule04_eq_mask_64(sx, 0, 34, inout halves)
+      check (m64 != 0)
+      check (simd_rule09_eq_mask_first_hit_64(sx, 0, 34) == 11)
+      xs[11] = 65
+      check (simd_rule09_eq_mask_first_hit_64(xs.as_slice(), 0, 34) == 47)
+      xs[11] = 34
+      let sx = xs.as_slice()
+
+      // Rule 8 + Rule 9: movemask first non-ASCII
+      let mm32 = simd_rule08_movemask_u32(sx, 0, 32)
+      check (mm32 == ((1 as u32) << 29))
+      check (simd_rule09_movemask_first_non_ascii(sx, 0, 32) == 29)
+      check (simd_rule09_movemask_first_non_ascii(sx, 0, 16) == 16)
+
+      // Rule 11: any_nonzero + high-mask + xor
+      check (simd_rule11_any_nonzero_and_high_mask(sx, 0, 16) == 0)
+      check (simd_rule11_any_nonzero_and_high_mask(sx, 0, 32) == 1)
+      check (simd_rule11_any_nonzero_xor(sx, sy, 0, 16) == 0)
+      check (simd_rule11_any_nonzero_xor(sx, sy, 0, 32) == 1)
+
+      // Cross-check against live hardware `u8xN` ops at native target width
+      let lanes = u8xN::lanes()
+      if lanes <= sx.len && lanes >= 1 && lanes <= 64 {
+        let v = u8xN::load(sx, 0)
+        let vq = u8xN::splat(34)
+        let vhi = u8xN::splat(128)
+        let hw_eq = v.eq_mask(vq)
+        let hw_mm = v.movemask()
+        let hw_cnt = v.count_eq(vq)
+        let hw_any = v.and(vhi).any_nonzero()
+        if lanes <= 32 {
+          check (hw_eq == (simd_rule04_eq_mask_u32(sx, 0, 34, lanes) as u64))
+          check (hw_mm == (simd_rule08_movemask_u32(sx, 0, lanes) as u64))
+        }
+        check (hw_cnt == simd_rule10_count_eq_lanes(sx, 0, 34, lanes))
+        check ((if hw_any { 1 } else { 0 }) == simd_rule11_any_nonzero_and_high_mask(sx, 0, lanes))
+      }
+    }
+
+    xs.free()
+    ys.free()
+  }
+}

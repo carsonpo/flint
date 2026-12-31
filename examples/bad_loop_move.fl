@@ -1,0 +1,12 @@
+// Negative control: moving an outer variable inside a loop MUST fail with F220!
+
+linear struct GpuBuf {
+  handle: u64,
+}
+
+fn bad_loop_move() {
+  let b = GpuBuf { handle: 9 }
+  for i in 0..4 {
+    consume(move b)
+  }
+}

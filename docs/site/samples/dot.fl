@@ -1,0 +1,16 @@
+@export
+fn dot(a: Slice<f32>, b: Slice<f32>) -> f32 {
+  let lanes = f32xN::lanes()
+  let mut acc = f32xN::splat(0.0)
+  let mut i: usize = 0
+  while i + lanes <= a.len && i + lanes <= b.len {
+    acc = acc.fma(f32xN::load(a, i), f32xN::load(b, i))
+    i = i + lanes
+  }
+  let mut sum = acc.hsum()
+  while i < a.len && i < b.len {
+    sum = fma(a[i], b[i], sum)
+    i = i + 1
+  }
+  sum
+}

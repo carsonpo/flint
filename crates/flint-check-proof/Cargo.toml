@@ -1,0 +1,12 @@
+[package]
+name = "flint-check-proof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Strictly zero dependencies: imports nothing from flint-proof, flint-check, or external crates.
+[dependencies]
+
+[lints]
+workspace = true

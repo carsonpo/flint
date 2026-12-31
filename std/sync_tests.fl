@@ -1,0 +1,558 @@
+// std/sync_tests.fl — Multi-threaded stress & correctness suite for `std/sync.fl` (`0` Unsafe).
+// Tests:
+//   1. `SpinLock` + `Mutex<u64>` under 4-thread x 25,000 increments = exact 100,000
+//   2. `WaitGroup` synchronizing 4 worker threads + concurrent waiters
+//   3. `Condvar` + `RawMutex` / `Mutex<u64>` producer/consumer ping-pong wakeup
+//   4. `Channel<u64>` 4-producer x 10,000 messages -> consumer (exact 40,000 msgs, exact sum, close -> None)
+//   5. `Channel<Job>` user struct payload + bounded backpressure + MPMC + auto-drop & explicit free
+
+use "std/sync.fl"
+
+struct Job {
+  id: u64,
+  score: i64,
+}
+
+// ---- Test 1 workers: SpinLock & Mutex<u64> ----
+
+fn spinlock_inc_worker(sl: SpinLock, shared: AtomicU64, iters: u64) -> u64 with { Thread } {
+  let mut i: u64 = 0
+  while i < iters {
+    sl.lock()
+    // Deliberate non-atomic RMW (load + add + store) — races unless SpinLock enforces mutual exclusion!
+    let cur = shared.load()
+    shared.store(cur + 1)
+    sl.unlock()
+    i = i + 1
+  }
+  iters
+}
+
+fn mutex_inc_worker(mtx: Mutex<u64>, iters: u64) -> u64 with { Alloc, Thread } {
+  let mut i: u64 = 0
+  while i < iters {
+    mtx.lock_raw()
+    let cur = mtx.get_copy_unlocked()
+    mtx.set_unlocked(cur + 1)
+    mtx.unlock_raw()
+    i = i + 1
+  }
+  iters
+}
+
+// ---- Test 2 worker: WaitGroup ----
+
+fn waitgroup_worker(wg: WaitGroup, finished: AtomicU32, tid: usize) -> u64 with { Thread } {
+  if tid < 4 {
+    // 4 worker threads do work, record completion, then signal `wg.done()`
+    let mut acc: u64 = 0
+    let mut i: u64 = 0
+    while i < 20000 {
+      acc = acc + ((i ^ (tid as u64)) & 7)
+      i = i + 1
+    }
+    let _ = finished.fetch_add(1 as u32)
+    wg.done()
+    acc
+  } else {
+    // Waiter threads block until all 4 workers call `done()`
+    wg.wait()
+    finished.load_acquire() as u64
+  }
+}
+
+// ---- Test 3 workers: Condvar ----
+
+fn condvar_pingpong_worker(mtx: Mutex<u64>, cv: Condvar, role: usize) -> u64 with { Alloc, Thread } {
+  let rounds: u64 = 100
+  if role == 0 {
+    // Producer: sets odd state `2*i + 1`, wakes consumer, waits for consumer to advance to even
+    let mut i: u64 = 0
+    while i < rounds {
+      mtx.lock_raw()
+      while (mtx.get_copy_unlocked() & 1) != 0 {
+        cv.wait_raw(mtx.raw_mutex_ptr())
+      }
+      mtx.set_unlocked((i * 2) + 1)
+      cv.notify_one()
+      mtx.unlock_raw()
+      i = i + 1
+    }
+    rounds
+  } else {
+    // Consumer: waits for odd state, accumulates value, advances to even, wakes producer
+    let mut sum: u64 = 0
+    let mut i: u64 = 0
+    while i < rounds {
+      mtx.lock_raw()
+      while (mtx.get_copy_unlocked() & 1) == 0 {
+        cv.wait_raw(mtx.raw_mutex_ptr())
+      }
+      let v = mtx.get_copy_unlocked()
+      sum = sum + v
+      mtx.set_unlocked(v + 1)
+      cv.notify_one()
+      mtx.unlock_raw()
+      i = i + 1
+    }
+    sum
+  }
+}
+
+fn raw_condvar_broadcast_worker(raw: RawMutex, cv: Condvar, state: AtomicU32) -> u64 with { Thread } {
+  // First 3 threads (slot 0,1,2) block on `cv.wait(raw)`; 4th thread (slot 3) waits until
+  // all 3 are registered (or ready) and broadcasts to wake all 3!
+  let slot = state.fetch_add(1 as u32)
+  if slot < (3 as u32) {
+    raw.lock()
+    while (state.load_acquire() & (16 as u32)) == (0 as u32) {
+      cv.wait(raw)
+    }
+    raw.unlock()
+    1
+  } else {
+    // Wait until at least all 4 threads entered, then set flag bit 4 (16) under lock and broadcast
+    raw.lock()
+    let _ = state.fetch_add(16 as u32)
+    cv.notify_all()
+    raw.unlock()
+    10
+  }
+}
+
+fn linear_chan_worker(ch: LinearChannel<Buf<u8>>, producers_left: AtomicU32, tid: usize) -> u64 with { Alloc, Thread } {
+  if tid < 4 {
+    let mut i: u64 = 0
+    while i < 200 {
+      let mut msg = BufU8::with_cap(4)
+      let tag = ((tid as u64) + 1) as u8
+      msg.push(tag)
+      msg.push((i & 255) as u8)
+      let ok = ch.send(move msg)
+      check ok
+      i = i + 1
+    }
+    if producers_left.fetch_sub(1 as u32) == (1 as u32) {
+      ch.close()
+    }
+    200
+  } else {
+    let mut count: u64 = 0
+    let mut tag_sum: u64 = 0
+    while let Some(buf) = ch.recv() {
+      if buf.len >= 2 {
+        tag_sum = tag_sum + (buf[0] as u64)
+      }
+      buf.free()
+      count = count + 1
+    }
+    check count == 800
+    // 200 msgs each with tag 1, 2, 3, 4 -> 200 * (1+2+3+4) = 2000
+    tag_sum
+  }
+}
+
+// ---- Test 4 worker: Channel<u64> 4-producer x 10,000 -> 1 consumer ----
+
+fn chan_u64_mpsc_worker(ch: Channel<u64>, producers_left: AtomicU32, tid: usize) -> u64 with { Alloc, Thread } {
+  if tid < 4 {
+    let base = (tid as u64) * 10000
+    let mut i: u64 = 0
+    while i < 10000 {
+      let ok = ch.send(base + i + 1)
+      check ok
+      i = i + 1
+    }
+    if producers_left.fetch_sub(1 as u32) == (1 as u32) {
+      ch.close()
+    }
+    10000
+  } else {
+    let mut count: u64 = 0
+    let mut sum: u64 = 0
+    while let Some(v) = ch.recv() {
+      count = count + 1
+      sum = sum + v
+    }
+    check count == 40000
+    sum
+  }
+}
+
+// ---- Test 5 workers: Channel<Job> struct payload + bounded backpressure + MPMC ----
+
+fn chan_job_mpsc_worker(ch: Channel<Job>, producers_left: AtomicU32, tid: usize) -> u64 with { Alloc, Thread } {
+  if tid < 4 {
+    let base = (tid as u64) * 2000
+    let mut i: u64 = 0
+    while i < 2000 {
+      let id = base + i + 1
+      let sc: i64 = if (id & 1) == 0 { (id as i64) } else { -(id as i64) }
+      let ok = ch.send(Job { id: id, score: sc })
+      check ok
+      i = i + 1
+    }
+    if producers_left.fetch_sub(1 as u32) == (1 as u32) {
+      ch.close()
+    }
+    2000
+  } else {
+    let mut count: u64 = 0
+    let mut id_sum: u64 = 0
+    let mut score_sum: i64 = 0
+    while let Some(job) = ch.recv() {
+      count = count + 1
+      id_sum = id_sum + job.id
+      score_sum = score_sum + job.score
+    }
+    check count == 8000
+    // Sum of (-1 + 2 - 3 + 4 ... - 7999 + 8000) = 4000 pairs of (+1) = +4000
+    check score_sum == 4000
+    id_sum
+  }
+}
+
+fn chan_bounded_job_worker(ch: Channel<Job>, producers_left: AtomicU32, tid: usize) -> u64 with { Alloc, Thread } {
+  if tid < 4 {
+    let base = (tid as u64) * 500
+    let mut i: u64 = 0
+    while i < 500 {
+      let id = base + i + 1
+      let ok = ch.send(Job { id: id, score: (id as i64) * 2 })
+      check ok
+      i = i + 1
+    }
+    if producers_left.fetch_sub(1 as u32) == (1 as u32) {
+      ch.close()
+    }
+    500
+  } else {
+    let mut count: u64 = 0
+    let mut id_sum: u64 = 0
+    while let Some(job) = ch.recv() {
+      check job.score == (job.id as i64) * 2
+      count = count + 1
+      id_sum = id_sum + job.id
+    }
+    check count == 2000
+    id_sum
+  }
+}
+
+fn chan_mpmc_worker(ch: Channel<u64>, producers_left: AtomicU32, tid: usize) -> u64 with { Alloc, Thread } {
+  if tid < 2 {
+    let base = (tid as u64) * 5000
+    let mut i: u64 = 0
+    while i < 5000 {
+      let ok = ch.send(base + i + 1)
+      check ok
+      i = i + 1
+    }
+    if producers_left.fetch_sub(1 as u32) == (1 as u32) {
+      ch.close()
+    }
+    5000
+  } else {
+    let mut sum: u64 = 0
+    while let Some(v) = ch.recv() {
+      sum = sum + v
+    }
+    sum
+  }
+}
+
+// ============================================================================
+// Test Suite
+// ============================================================================
+
+test "1. SpinLock and Mutex<u64>: 4-thread x 25,000 increments = exact 100,000" {
+  provide { Alloc, Thread, Tasks } {
+    // SpinLock single-thread sanity
+    let sl = SpinLock::new()
+    check !sl.is_locked()
+    check sl.try_lock()
+    check sl.is_locked()
+    check !sl.try_lock()
+    sl.unlock()
+    check !sl.is_locked()
+
+    // SpinLock 4-thread x 25,000 contention
+    let shared = AtomicU64::new(0)
+    defer { shared.free() }
+    let mut spin_res: [4]u64 = [0; 4]
+    scope {
+      for t in 0..4 {
+        spawn {
+          spin_res[t] = spinlock_inc_worker(sl, shared, 25000)
+        }
+      }
+    }
+    check spin_res[0] == 25000 && spin_res[1] == 25000 && spin_res[2] == 25000 && spin_res[3] == 25000
+    check shared.load() == 100000
+    sl.free()
+
+    // Mutex<u64> single-thread sanity (get_copy, set, try_lock_raw)
+    let mtx = Mutex::<u64>::new(0)
+    check mtx.get_copy() == 0
+    mtx.set(42)
+    check mtx.get_copy() == 42
+    check mtx.try_lock_raw()
+    check !mtx.try_lock_raw()
+    mtx.set_unlocked(0)
+    mtx.unlock_raw()
+    check mtx.get_copy() == 0
+
+    // Mutex<u64> 4-thread x 25,000 contention
+    let mut mtx_res: [4]u64 = [0; 4]
+    scope {
+      for t in 0..4 {
+        spawn {
+          mtx_res[t] = mutex_inc_worker(mtx, 25000)
+        }
+      }
+    }
+    check mtx_res[0] == 25000 && mtx_res[1] == 25000 && mtx_res[2] == 25000 && mtx_res[3] == 25000
+    check mtx.get_copy() == 100000
+    mtx.free()
+
+    // Mutex<Job> struct payload + automatic drop
+    let job_mtx = Mutex::<Job>::new(Job { id: 7, score: -99 })
+    let j1 = job_mtx.get_copy()
+    check j1.id == 7 && j1.score == -99
+    job_mtx.set(Job { id: 88, score: 1234 })
+    let j2 = job_mtx.get_copy()
+    check j2.id == 88 && j2.score == 1234
+    // `job_mtx` auto-dropped here!
+  }
+}
+
+test "2. WaitGroup synchronizing 4 worker threads + 2 concurrent waiters" {
+  provide { Alloc, Thread, Tasks } {
+    let wg = WaitGroup::new()
+    // Fast-path wait when count is already 0
+    wg.wait()
+    check wg.remaining() == (0 as u32)
+
+    wg.add(4 as u32)
+    check wg.remaining() == (4 as u32)
+    let finished = AtomicU32::new(0 as u32)
+    defer { finished.free() }
+    let mut res: [6]u64 = [0; 6]
+
+    scope {
+      for t in 0..6 {
+        spawn {
+          res[t] = waitgroup_worker(wg, finished, t)
+        }
+      }
+    }
+
+    // Both waiter threads (t=4, t=5) must observe all 4 workers completed!
+    check res[4] == 4
+    check res[5] == 4
+    check wg.remaining() == (0 as u32)
+    check finished.load() == (4 as u32)
+    wg.free()
+  }
+}
+
+test "3. Condvar producer/consumer ping-pong wakeup + RawMutex" {
+  provide { Alloc, Thread, Tasks } {
+    let mtx = Mutex::<u64>::new(0)
+    let cv = Condvar::new()
+    let mut res: [2]u64 = [0; 2]
+
+    scope {
+      for t in 0..2 {
+        spawn {
+          res[t] = condvar_pingpong_worker(mtx, cv, t)
+        }
+      }
+    }
+
+    // Consumer received 1 + 3 + 5 + ... + 199 = 100^2 = 10,000
+    check res[0] == 100
+    check res[1] == 10000
+    check mtx.get_copy() == 200
+    cv.free()
+    mtx.free()
+
+    // RawMutex + Condvar::wait(raw) + Condvar::notify_all() across 4 threads
+    let rm = RawMutex::new()
+    let cv2 = Condvar::new()
+    let state = AtomicU32::new(0 as u32)
+    defer { state.free() }
+    let mut bres: [4]u64 = [0; 4]
+    scope {
+      for t in 0..4 {
+        spawn {
+          bres[t] = raw_condvar_broadcast_worker(rm, cv2, state)
+        }
+      }
+    }
+    check bres[0] + bres[1] + bres[2] + bres[3] == 13
+    check rm.try_lock()
+    check !rm.try_lock()
+    rm.unlock()
+    // `cv2` and `rm` auto-dropped here!
+  }
+}
+
+test "4. Channel<u64>: 4-producer x 10,000 messages -> consumer (exact 40,000 & sum)" {
+  provide { Alloc, Thread, Tasks } {
+    let ch = Channel::<u64>::new()
+    check ch.is_empty()
+    check ch.len() == 0
+    check !ch.is_closed()
+    check ch.try_recv().is_none()
+
+    let producers_left = AtomicU32::new(4 as u32)
+    defer { producers_left.free() }
+    let mut res: [5]u64 = [0; 5]
+
+    scope {
+      for t in 0..5 {
+        spawn {
+          res[t] = chan_u64_mpsc_worker(ch, producers_left, t)
+        }
+      }
+    }
+
+    // Sum of 1..=40000 = 40000 * 40001 / 2 = 800,020,000
+    check res[0] == 10000 && res[1] == 10000 && res[2] == 10000 && res[3] == 10000
+    check res[4] == 800020000
+    check ch.is_closed()
+    check ch.is_empty()
+    check ch.len() == 0
+    check ch.recv().is_none()
+    check ch.try_recv().is_none()
+    check !ch.send(123)
+    ch.free()
+
+    // Verify FIFO ordering + try_recv + ring growth + auto-drop on non-empty channel
+    let fifo = Channel::<u64>::with_cap(4)
+    let mut i: u64 = 0
+    while i < 100 {
+      check fifo.send(i * 3)
+      i = i + 1
+    }
+    check fifo.len() == 100
+    let mut k: u64 = 0
+    while k < 80 {
+      let mut got: u64 = 999999
+      if let Some(v) = fifo.try_recv() {
+        got = v
+      }
+      check got == k * 3
+      k = k + 1
+    }
+    check fifo.len() == 20
+    // Leave 20 items in `fifo` and verify clean automatic drop!
+  }
+}
+
+test "5. Channel<Job> struct payload + bounded backpressure + MPMC" {
+  provide { Alloc, Thread, Tasks } {
+    // 5a. Unbounded Channel<Job>: 4 producers x 2,000 Jobs -> 1 consumer = 8,000 Jobs
+    let ch = Channel::<Job>::new()
+    let left1 = AtomicU32::new(4 as u32)
+    defer { left1.free() }
+    let mut res1: [5]u64 = [0; 5]
+    scope {
+      for t in 0..5 {
+        spawn {
+          res1[t] = chan_job_mpsc_worker(ch, left1, t)
+        }
+      }
+    }
+    // Sum of 1..=8000 = 8000 * 8001 / 2 = 32,004,000
+    check res1[4] == 32004000
+    check ch.is_closed()
+    check ch.recv().is_none()
+    ch.free()
+
+    // 5b. Bounded Channel<Job>::bounded(8): backpressure + try_send full check
+    let bch = Channel::<Job>::bounded(8)
+    // Verify try_send rejects when full (cap=8)
+    let mut f: u64 = 0
+    while f < 8 {
+      check bch.try_send(Job { id: f, score: 0 })
+      f = f + 1
+    }
+    check !bch.try_send(Job { id: 99, score: 0 })
+    check bch.len() == 8
+    let mut d: u64 = 0
+    while d < 8 {
+      check bch.try_recv().is_some()
+      d = d + 1
+    }
+    check bch.is_empty()
+
+    let left2 = AtomicU32::new(4 as u32)
+    defer { left2.free() }
+    let mut res2: [5]u64 = [0; 5]
+    scope {
+      for t in 0..5 {
+        spawn {
+          res2[t] = chan_bounded_job_worker(bch, left2, t)
+        }
+      }
+    }
+    // Sum of 1..=2000 = 2000 * 2001 / 2 = 2,001,000
+    check res2[4] == 2001000
+    check bch.is_closed()
+    bch.free()
+
+    // 5c. MPMC Channel<u64>: 2 producers x 5,000 -> 2 concurrent consumers
+    let mpmc = Channel::<u64>::new()
+    let left3 = AtomicU32::new(2 as u32)
+    defer { left3.free() }
+    let mut res3: [4]u64 = [0; 4]
+    scope {
+      for t in 0..4 {
+        spawn {
+          res3[t] = chan_mpmc_worker(mpmc, left3, t)
+        }
+      }
+    }
+    // Sum of 1..=10000 = 10000 * 10001 / 2 = 50,005,000 across both consumers!
+    check res3[2] + res3[3] == 50005000
+    check mpmc.is_closed()
+    mpmc.free()
+  }
+}
+
+test "6. LinearChannel<Buf<u8>>: multi-threaded linear ownership transfer + auto-drop" {
+  provide { Alloc, Thread, Tasks } {
+    let lch = LinearChannel::<Buf<u8>>::new()
+    let left = AtomicU32::new(4 as u32)
+    defer { left.free() }
+    let mut res: [5]u64 = [0; 5]
+    scope {
+      for t in 0..5 {
+        spawn {
+          res[t] = linear_chan_worker(lch, left, t)
+        }
+      }
+    }
+    check res[4] == 2000
+    check lch.is_closed()
+    check lch.recv().is_none()
+    // Sending to a closed LinearChannel cleanly drops the moved payload and returns false
+    let mut extra = BufU8::with_cap(4)
+    extra.push(99)
+    check !lch.send(move extra)
+    lch.free()
+
+    // Leave undrained linear buffers in a channel and verify clean automatic drop!
+    let undrained = LinearChannel::<Buf<u8>>::new()
+    let mut b1 = BufU8::with_cap(8)
+    b1.push(1)
+    let mut b2 = BufU8::with_cap(8)
+    b2.push(2)
+    check undrained.send(move b1)
+    check undrained.send(move b2)
+    check undrained.len() == 2
+    // `undrained` auto-dropped here (frees both queued `Buf<u8>`s!)
+  }
+}

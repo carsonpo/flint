@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "verified-alternatives"
+version = "0.1.0"
+edition = "2021"
+description = "The usual alternatives to the proven Flint code."
+
+[dependencies]
+safetensors = "0.8"
+memchr = "2"
+simdutf8 = "0.1"
+bytecount = { version = "0.6", features = ["runtime-dispatch-simd"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

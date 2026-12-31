@@ -1,0 +1,1277 @@
+// std/string.fl — Production 100% memory-safe `StrBuf` + `Slice<u8>` string utilities.
+// Backed by first-class `Buf<u8>` with deterministic `fn drop(move self)`.
+// Zero `Unsafe` blocks, zero runtime format-string parsing, works on ARM64, x86-64, and WASM32.
+
+pub linear struct StrBuf {
+  buf: Buf<u8>,
+}
+
+pub struct ParseI64 {
+  ok: bool,
+  val: i64,
+}
+
+pub struct ParseU64 {
+  ok: bool,
+  val: u64,
+}
+
+pub struct ParseF64 {
+  ok: bool,
+  val: f64,
+}
+
+fn str_hex_digit_lower(n: u64) -> u8 {
+  let d = (n & 15) as u8
+  if d < 10 {
+    b'0' + d
+  } else {
+    b'a' + (d - 10)
+  }
+}
+
+fn str_hex_digit_upper(n: u64) -> u8 {
+  let d = (n & 15) as u8
+  if d < 10 {
+    b'0' + d
+  } else {
+    b'A' + (d - 10)
+  }
+}
+
+fn str_is_ascii_ws(b: u8) -> bool {
+  b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0B || b == 0x0C
+}
+
+fn str_pow10_u64(n: usize) -> u64 {
+  let mut p: u64 = 1
+  let mut i: usize = 0
+  while i < n {
+    p = p * 10
+    i = i + 1
+  }
+  p
+}
+
+fn str_pow10_f64(exp: i64) -> f64 {
+  let mut res: f64 = 1.0
+  if exp >= 0 {
+    let mut e: i64 = exp
+    let mut base: f64 = 10.0
+    while e > 0 {
+      if (e & 1) != 0 {
+        res = res * base
+      }
+      e = e >> 1
+      if e > 0 {
+        base = base * base
+      }
+    }
+    return res
+  }
+  let mut e: i64 = -exp
+  let mut base: f64 = 10.0
+  while e > 0 {
+    if (e & 1) != 0 {
+      res = res * base
+    }
+    e = e >> 1
+    if e > 0 {
+      base = base * base
+    }
+  }
+  1.0 / res
+}
+
+impl StrBuf {
+  pub fn with_cap(n: usize) -> StrBuf with { Alloc } {
+    let mut c = n
+    if c < 16 {
+      c = 16
+    }
+    let b = BufU8::with_cap(c)
+    StrBuf { buf: b }
+  }
+
+  pub fn new() -> StrBuf with { Alloc } {
+    StrBuf::with_cap(32)
+  }
+
+  pub fn from_slice(s: Slice<u8>) -> StrBuf with { Alloc } {
+    let mut cap = s.len
+    if cap < 16 {
+      cap = 16
+    }
+    let mut b = BufU8::with_cap(cap)
+    b.extend_slice(s)
+    StrBuf { buf: b }
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.buf.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.buf.free()
+    consume(move self)
+  }
+
+  pub fn clear(inout self) {
+    self.buf.clear()
+  }
+
+  pub fn len(self) -> usize {
+    self.buf.len
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.buf.len == 0
+  }
+
+  pub fn as_slice(self) -> Slice<u8> {
+    self.buf.as_slice()
+  }
+
+  pub fn clone_buf(self) -> StrBuf with { Alloc } {
+    StrBuf::from_slice(self.buf.as_slice())
+  }
+
+  pub fn push_byte(inout self, b: u8) with { Alloc } {
+    self.buf.push(b)
+  }
+
+  pub fn push_str(inout self, s: Slice<u8>) with { Alloc } {
+    self.buf.extend_slice(s)
+  }
+
+  pub fn push_u64(inout self, v: u64) with { Alloc } {
+    if v == 0 {
+      self.buf.push(b'0')
+      return
+    }
+    let mut tmp: [24]u8 = [0 as u8; 24]
+    let mut n: usize = 0
+    let mut x: u64 = v
+    while x > 0 {
+      let d: u8 = ((x % 10) + 48) as u8
+      if n < 24 {
+        tmp[n] = d
+        n = n + 1
+      }
+      x = x / 10
+    }
+    let mut i: usize = n
+    while i > 0 {
+      i = i - 1
+      if i < 24 {
+        self.buf.push(tmp[i])
+      }
+    }
+  }
+
+  pub fn push_i64(inout self, v: i64) with { Alloc } {
+    if v < 0 {
+      self.buf.push(b'-')
+      // Exact unsigned negation: handles i64::MIN (-9223372036854775808) without signed overflow.
+      let mag: u64 = (0 as u64).wrapping_sub(v as u64)
+      self.push_u64(mag)
+    } else {
+      self.push_u64(v as u64)
+    }
+  }
+
+  pub fn push_u32(inout self, v: u32) with { Alloc } {
+    self.push_u64(v as u64)
+  }
+
+  pub fn push_i32(inout self, v: i32) with { Alloc } {
+    self.push_i64(v as i64)
+  }
+
+  pub fn push_hex(inout self, v: u64) with { Alloc } {
+    if v == 0 {
+      self.buf.push(b'0')
+      return
+    }
+    let mut tmp: [16]u8 = [0 as u8; 16]
+    let mut n: usize = 0
+    let mut x: u64 = v
+    while x > 0 {
+      if n < 16 {
+        tmp[n] = str_hex_digit_lower(x)
+        n = n + 1
+      }
+      x = x >> 4
+    }
+    let mut i: usize = n
+    while i > 0 {
+      i = i - 1
+      if i < 16 {
+        self.buf.push(tmp[i])
+      }
+    }
+  }
+
+  pub fn push_hex_upper(inout self, v: u64) with { Alloc } {
+    if v == 0 {
+      self.buf.push(b'0')
+      return
+    }
+    let mut tmp: [16]u8 = [0 as u8; 16]
+    let mut n: usize = 0
+    let mut x: u64 = v
+    while x > 0 {
+      if n < 16 {
+        tmp[n] = str_hex_digit_upper(x)
+        n = n + 1
+      }
+      x = x >> 4
+    }
+    let mut i: usize = n
+    while i > 0 {
+      i = i - 1
+      if i < 16 {
+        self.buf.push(tmp[i])
+      }
+    }
+  }
+
+  pub fn push_bool(inout self, v: bool) with { Alloc } {
+    if v {
+      self.buf.extend_slice("true")
+    } else {
+      self.buf.extend_slice("false")
+    }
+  }
+
+  pub fn push_char(inout self, cp: u32) with { Alloc } {
+    if cp < 0x80 {
+      self.buf.push(cp as u8)
+      return
+    }
+    if cp < 0x800 {
+      self.buf.push((0xC0 | (cp >> 6)) as u8)
+      self.buf.push((0x80 | (cp & 0x3F)) as u8)
+      return
+    }
+    // Reject UTF-16 surrogate range and out-of-range codepoints with U+FFFD
+    if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
+      self.buf.push(0xEF)
+      self.buf.push(0xBF)
+      self.buf.push(0xBD)
+      return
+    }
+    if cp < 0x10000 {
+      self.buf.push((0xE0 | (cp >> 12)) as u8)
+      self.buf.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+      self.buf.push((0x80 | (cp & 0x3F)) as u8)
+      return
+    }
+    self.buf.push((0xF0 | (cp >> 18)) as u8)
+    self.buf.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
+    self.buf.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+    self.buf.push((0x80 | (cp & 0x3F)) as u8)
+  }
+
+  pub fn push_escaped_json(inout self, s: Slice<u8>) with { Alloc } {
+    for i in 0..s.len {
+      let b = s[i]
+      if b == b'"' {
+        self.buf.push(b'\\')
+        self.buf.push(b'"')
+      } else if b == b'\\' {
+        self.buf.push(b'\\')
+        self.buf.push(b'\\')
+      } else if b == b'\n' {
+        self.buf.push(b'\\')
+        self.buf.push(b'n')
+      } else if b == b'\r' {
+        self.buf.push(b'\\')
+        self.buf.push(b'r')
+      } else if b == b'\t' {
+        self.buf.push(b'\\')
+        self.buf.push(b't')
+      } else if b == 0x08 {
+        self.buf.push(b'\\')
+        self.buf.push(b'b')
+      } else if b == 0x0C {
+        self.buf.push(b'\\')
+        self.buf.push(b'f')
+      } else if b < 0x20 {
+        self.buf.extend_slice("\\u00")
+        self.buf.push(str_hex_digit_lower((b >> 4) as u64))
+        self.buf.push(str_hex_digit_lower((b & 15) as u64))
+      } else {
+        self.buf.push(b)
+      }
+    }
+  }
+
+  pub fn push_quoted(inout self, s: Slice<u8>) with { Alloc } {
+    self.buf.push(b'"')
+    self.push_escaped_json(s)
+    self.buf.push(b'"')
+  }
+
+  // Push fractional digits of width `ndig` (<= 16), trimming trailing zeros.
+  // If `require_one` is true and `fp == 0`, emits `.0`; otherwise omits `.` when `fp == 0`.
+  fn push_frac_digits(inout self, fp: u64, ndig: usize, require_one: bool) with { Alloc } {
+    if fp == 0 {
+      if require_one {
+        self.buf.push(b'.')
+        self.buf.push(b'0')
+      }
+      return
+    }
+    let mut digits: [16]u8 = [b'0'; 16]
+    let mut x: u64 = fp
+    let mut k: usize = ndig
+    while k > 0 {
+      k = k - 1
+      let d: u8 = ((x % 10) + 48) as u8
+      if k < 16 {
+        digits[k] = d
+      }
+      x = x / 10
+    }
+    let mut end: usize = ndig
+    while end > 1 {
+      let prev = end - 1
+      if prev < 16 {
+        if digits[prev] == b'0' {
+          end = end - 1
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+    }
+    self.buf.push(b'.')
+    let mut i: usize = 0
+    while i < end {
+      if i < 16 {
+        self.buf.push(digits[i])
+      }
+      i = i + 1
+    }
+  }
+
+  pub fn push_f64(inout self, v: f64) with { Alloc } {
+    let bits: u64 = f64_to_bits(v)
+    let sign: u64 = (bits >> 63) & 1
+    let exp: u64 = (bits >> 52) & 0x7FF
+    let mant: u64 = bits & 0x000F_FFFF_FFFF_FFFF
+
+    if exp == 0x7FF {
+      if mant != 0 {
+        self.buf.extend_slice("NaN")
+        return
+      }
+      if sign != 0 {
+        self.buf.extend_slice("-inf")
+      } else {
+        self.buf.extend_slice("inf")
+      }
+      return
+    }
+
+    if exp == 0 && mant == 0 {
+      if sign != 0 {
+        self.buf.extend_slice("-0.0")
+      } else {
+        self.buf.extend_slice("0.0")
+      }
+      return
+    }
+
+    let mut x: f64 = f64_from_bits(bits & 0x7FFF_FFFF_FFFF_FFFF)
+    if sign != 0 {
+      self.buf.push(b'-')
+    }
+
+    // Scientific notation for very large (>= 1e15) or very small (< 1e-4) magnitudes
+    if x >= 1000000000000000.0 || x < 0.0001 {
+      let mut exp10: i64 = 0
+      while x >= 10.0 && exp10 < 400 {
+        if x >= 10000000000000000.0 {
+          x = x / 10000000000000000.0
+          exp10 = exp10 + 16
+        } else if x >= 100000000.0 {
+          x = x / 100000000.0
+          exp10 = exp10 + 8
+        } else {
+          x = x / 10.0
+          exp10 = exp10 + 1
+        }
+      }
+      while x < 1.0 && x > 0.0 && exp10 > -400 {
+        if x < 0.0000000000000001 {
+          x = x * 10000000000000000.0
+          exp10 = exp10 - 16
+        } else if x < 0.00000001 {
+          x = x * 100000000.0
+          exp10 = exp10 - 8
+        } else {
+          x = x * 10.0
+          exp10 = exp10 - 1
+        }
+      }
+      let scale: u64 = 1000000000000
+      let mut ip: u64 = x as u64
+      let frac: f64 = x - (ip as f64)
+      let mut fp: u64 = (frac * 1000000000000.0 + 0.5) as u64
+      if fp >= scale {
+        fp = fp - scale
+        ip = ip + 1
+        if ip >= 10 {
+          ip = 1
+          fp = 0
+          exp10 = exp10 + 1
+        }
+      }
+      self.push_u64(ip)
+      self.push_frac_digits(fp, 12, false)
+      self.buf.push(b'e')
+      self.push_i64(exp10)
+      return
+    }
+
+    // Standard decimal notation for 1e-4 <= |v| < 1e15
+    let mut ip: u64 = x as u64
+    let frac: f64 = x - (ip as f64)
+
+    // Choose fractional digit precision within IEEE-754 f64's ~15 significant digits
+    let mut ndig: usize = 12
+    if ip > 0 {
+      let mut d_int: usize = 0
+      let mut t: u64 = ip
+      while t > 0 {
+        d_int = d_int + 1
+        t = t / 10
+      }
+      if d_int >= 14 {
+        ndig = 1
+      } else {
+        let rem: usize = 15 - d_int
+        if rem < 12 {
+          ndig = rem
+        }
+      }
+    }
+
+    let scale: u64 = str_pow10_u64(ndig)
+    let scale_f: f64 = scale as f64
+    let mut fp: u64 = (frac * scale_f + 0.5) as u64
+    if fp >= scale {
+      fp = fp - scale
+      ip = ip + 1
+    }
+    self.push_u64(ip)
+    self.push_frac_digits(fp, ndig, true)
+  }
+
+  // ---- Extended compile-time format helpers (`:b`, `:08x`, `:>10`, `:<10`, `:.2`, etc.) ----
+
+  pub fn push_repeat(inout self, b: u8, count: usize) with { Alloc } {
+    let mut i: usize = 0
+    while i < count {
+      self.buf.push(b)
+      i = i + 1
+    }
+  }
+
+  pub fn push_padded_left(inout self, s: Slice<u8>, width: usize, pad: u8) with { Alloc } {
+    if width > s.len {
+      self.push_repeat(pad, width - s.len)
+    }
+    self.buf.extend_slice(s)
+  }
+
+  pub fn push_padded_right(inout self, s: Slice<u8>, width: usize, pad: u8) with { Alloc } {
+    self.buf.extend_slice(s)
+    if width > s.len {
+      self.push_repeat(pad, width - s.len)
+    }
+  }
+
+  pub fn push_str_fmt(inout self, s: Slice<u8>, width: usize, align: u64) with { Alloc } {
+    if align == 1 {
+      self.push_padded_left(s, width, b' ')
+    } else {
+      self.push_padded_right(s, width, b' ')
+    }
+  }
+
+  pub fn push_quoted_fmt(inout self, s: Slice<u8>, width: usize, align: u64) with { Alloc } {
+    let mut tmp = StrBuf::with_cap(s.len + 4)
+    tmp.push_quoted(s)
+    self.push_str_fmt(tmp.as_slice(), width, align)
+    tmp.free()
+  }
+
+  pub fn push_bool_fmt(inout self, v: bool, width: usize, align: u64) with { Alloc } {
+    if v {
+      self.push_str_fmt("true", width, align)
+    } else {
+      self.push_str_fmt("false", width, align)
+    }
+  }
+
+  pub fn push_bin(inout self, v: u64) with { Alloc } {
+    if v == 0 {
+      self.buf.push(b'0')
+      return
+    }
+    let mut tmp: [64]u8 = [0 as u8; 64]
+    let mut n: usize = 0
+    let mut x: u64 = v
+    while x > 0 {
+      if n < 64 {
+        tmp[n] = (b'0' + ((x & 1) as u8)) as u8
+        n = n + 1
+      }
+      x = x >> 1
+    }
+    let mut i: usize = n
+    while i > 0 {
+      i = i - 1
+      if i < 64 {
+        self.buf.push(tmp[i])
+      }
+    }
+  }
+
+  pub fn push_u64_fmt(inout self, v: u64, base: u64, upper: bool, width: usize, align: u64) with { Alloc } {
+    let mut tmp: [64]u8 = [0 as u8; 64]
+    let mut n: usize = 0
+    if v == 0 {
+      tmp[0] = b'0'
+      n = 1
+    } else {
+      let mut x: u64 = v
+      if base == 16 {
+        while x > 0 {
+          if n < 64 {
+            tmp[n] = if upper { str_hex_digit_upper(x) } else { str_hex_digit_lower(x) }
+            n = n + 1
+          }
+          x = x >> 4
+        }
+      } else if base == 2 {
+        while x > 0 {
+          if n < 64 {
+            tmp[n] = (b'0' + ((x & 1) as u8)) as u8
+            n = n + 1
+          }
+          x = x >> 1
+        }
+      } else {
+        while x > 0 {
+          if n < 64 {
+            tmp[n] = ((x % 10) + 48) as u8
+            n = n + 1
+          }
+          x = x / 10
+        }
+      }
+    }
+    let pad_len: usize = if width > n { width - n } else { 0 }
+    if align == 0 {
+      let mut i: usize = n
+      while i > 0 {
+        i = i - 1
+        if i < 64 {
+          self.buf.push(tmp[i])
+        }
+      }
+      self.push_repeat(b' ', pad_len)
+    } else {
+      let pad_ch: u8 = if align == 2 { b'0' } else { b' ' }
+      self.push_repeat(pad_ch, pad_len)
+      let mut i: usize = n
+      while i > 0 {
+        i = i - 1
+        if i < 64 {
+          self.buf.push(tmp[i])
+        }
+      }
+    }
+  }
+
+  pub fn push_i64_fmt(inout self, v: i64, width: usize, align: u64) with { Alloc } {
+    let neg: bool = v < 0
+    let mag: u64 = if neg {
+      (0 as u64).wrapping_sub(v as u64)
+    } else {
+      v as u64
+    }
+    let mut tmp: [24]u8 = [0 as u8; 24]
+    let mut n: usize = 0
+    if mag == 0 {
+      tmp[0] = b'0'
+      n = 1
+    } else {
+      let mut x: u64 = mag
+      while x > 0 {
+        if n < 24 {
+          tmp[n] = ((x % 10) + 48) as u8
+          n = n + 1
+        }
+        x = x / 10
+      }
+    }
+    let total: usize = n + (if neg { 1 } else { 0 })
+    let pad_len: usize = if width > total { width - total } else { 0 }
+    if align == 2 {
+      if neg {
+        self.buf.push(b'-')
+      }
+      self.push_repeat(b'0', pad_len)
+      let mut i: usize = n
+      while i > 0 {
+        i = i - 1
+        if i < 24 {
+          self.buf.push(tmp[i])
+        }
+      }
+    } else if align == 1 {
+      self.push_repeat(b' ', pad_len)
+      if neg {
+        self.buf.push(b'-')
+      }
+      let mut i: usize = n
+      while i > 0 {
+        i = i - 1
+        if i < 24 {
+          self.buf.push(tmp[i])
+        }
+      }
+    } else {
+      if neg {
+        self.buf.push(b'-')
+      }
+      let mut i: usize = n
+      while i > 0 {
+        i = i - 1
+        if i < 24 {
+          self.buf.push(tmp[i])
+        }
+      }
+      self.push_repeat(b' ', pad_len)
+    }
+  }
+
+  pub fn push_f64_fixed(inout self, v: f64, prec: usize) with { Alloc } {
+    let bits: u64 = f64_to_bits(v)
+    let sign: u64 = (bits >> 63) & 1
+    let exp: u64 = (bits >> 52) & 0x7FF
+    let mant: u64 = bits & 0x000F_FFFF_FFFF_FFFF
+
+    if exp == 0x7FF {
+      if mant != 0 {
+        self.buf.extend_slice("NaN")
+        return
+      }
+      if sign != 0 {
+        self.buf.extend_slice("-inf")
+      } else {
+        self.buf.extend_slice("inf")
+      }
+      return
+    }
+
+    if exp == 0 && mant == 0 {
+      if sign != 0 {
+        self.buf.push(b'-')
+      }
+      self.buf.push(b'0')
+      if prec > 0 {
+        self.buf.push(b'.')
+        self.push_repeat(b'0', prec)
+      }
+      return
+    }
+
+    let mut x: f64 = f64_from_bits(bits & 0x7FFF_FFFF_FFFF_FFFF)
+    if sign != 0 {
+      self.buf.push(b'-')
+    }
+
+    // Large magnitudes (>= 1e18): avoid f64->u64 overflow (safe on ARM64, x86-64, WASM32)
+    if x >= 1000000000000000000.0 {
+      let mut exp10: usize = 0
+      while x >= 10.0 && exp10 < 320 {
+        if x >= 10000000000000000.0 {
+          x = x / 10000000000000000.0
+          exp10 = exp10 + 16
+        } else if x >= 100000000.0 {
+          x = x / 100000000.0
+          exp10 = exp10 + 8
+        } else {
+          x = x / 10.0
+          exp10 = exp10 + 1
+        }
+      }
+      let scale_big: u64 = 100000000000000
+      let mut lead: u64 = (x * (scale_big as f64) + 0.5) as u64
+      if lead >= 1000000000000000 {
+        lead = 100000000000000
+        exp10 = exp10 + 1
+      }
+      self.push_u64(lead)
+      if exp10 > 14 {
+        self.push_repeat(b'0', exp10 - 14)
+      }
+      if prec > 0 {
+        self.buf.push(b'.')
+        self.push_repeat(b'0', prec)
+      }
+      return
+    }
+
+    let mut ip: u64 = x as u64
+    let frac: f64 = x - (ip as f64)
+    let eff_prec: usize = if prec <= 15 { prec } else { 15 }
+    let extra_zeros: usize = if prec > 15 { prec - 15 } else { 0 }
+
+    if eff_prec == 0 {
+      if frac >= 0.5 {
+        ip = ip + 1
+      }
+      self.push_u64(ip)
+      return
+    }
+
+    let scale: u64 = str_pow10_u64(eff_prec)
+    let mut fp: u64 = (frac * (scale as f64) + 0.5) as u64
+    if fp >= scale {
+      fp = fp - scale
+      ip = ip + 1
+    }
+    self.push_u64(ip)
+    self.buf.push(b'.')
+    let mut digits: [16]u8 = [b'0'; 16]
+    let mut rem: u64 = fp
+    let mut k: usize = eff_prec
+    while k > 0 {
+      k = k - 1
+      let d: u8 = ((rem % 10) + 48) as u8
+      if k < 16 {
+        digits[k] = d
+      }
+      rem = rem / 10
+    }
+    let mut i: usize = 0
+    while i < eff_prec {
+      if i < 16 {
+        self.buf.push(digits[i])
+      }
+      i = i + 1
+    }
+    if extra_zeros > 0 {
+      self.push_repeat(b'0', extra_zeros)
+    }
+  }
+
+  pub fn push_f64_fmt(inout self, v: f64, has_prec: bool, prec: usize, width: usize, align: u64) with { Alloc } {
+    let mut tmp = StrBuf::with_cap(32)
+    if has_prec {
+      tmp.push_f64_fixed(v, prec)
+    } else {
+      tmp.push_f64(v)
+    }
+    let sl = tmp.as_slice()
+    if align == 2 {
+      let bits: u64 = f64_to_bits(v)
+      let exp: u64 = (bits >> 52) & 0x7FF
+      if exp == 0x7FF {
+        // Never zero-pad NaN / inf / -inf; pad with spaces instead
+        self.push_padded_left(sl, width, b' ')
+      } else if sl.len > 0 && sl[0] == b'-' {
+        let pad_len: usize = if width > sl.len { width - sl.len } else { 0 }
+        self.buf.push(b'-')
+        self.push_repeat(b'0', pad_len)
+        self.buf.extend_slice(sl[1..sl.len])
+      } else {
+        self.push_padded_left(sl, width, b'0')
+      }
+    } else if align == 1 {
+      self.push_padded_left(sl, width, b' ')
+    } else {
+      self.push_padded_right(sl, width, b' ')
+    }
+    tmp.free()
+  }
+
+  // ---- 128-bit integer formatting (`u128` / `i128`) ----
+
+  pub fn push_u128(inout self, v: u128) with { Alloc } {
+    if v == 0 {
+      self.buf.push(b'0')
+      return
+    }
+    let mut tmp: [40]u8 = [0 as u8; 40]
+    let mut n: usize = 0
+    let mut x: u128 = v
+    while x > 0 {
+      let d: u8 = (((x % 10) as u64) + 48) as u8
+      if n < 40 {
+        tmp[n] = d
+        n = n + 1
+      }
+      x = x / 10
+    }
+    let mut i: usize = n
+    while i > 0 {
+      i = i - 1
+      if i < 40 {
+        self.buf.push(tmp[i])
+      }
+    }
+  }
+
+  pub fn push_i128(inout self, v: i128) with { Alloc } {
+    if v < 0 {
+      self.buf.push(b'-')
+      // Exact unsigned negation: handles i128::MIN without signed overflow.
+      let mag: u128 = (0 as u128).wrapping_sub(v as u128)
+      self.push_u128(mag)
+    } else {
+      self.push_u128(v as u128)
+    }
+  }
+
+  pub fn push_u128_hex(inout self, v: u128) with { Alloc } {
+    if v == 0 {
+      self.buf.push(b'0')
+      return
+    }
+    let mut tmp: [32]u8 = [0 as u8; 32]
+    let mut n: usize = 0
+    let mut x: u128 = v
+    while x > 0 {
+      if n < 32 {
+        tmp[n] = str_hex_digit_lower((x & 15) as u64)
+        n = n + 1
+      }
+      x = x >> 4
+    }
+    let mut i: usize = n
+    while i > 0 {
+      i = i - 1
+      if i < 32 {
+        self.buf.push(tmp[i])
+      }
+    }
+  }
+
+  pub fn push_u128_hex_upper(inout self, v: u128) with { Alloc } {
+    if v == 0 {
+      self.buf.push(b'0')
+      return
+    }
+    let mut tmp: [32]u8 = [0 as u8; 32]
+    let mut n: usize = 0
+    let mut x: u128 = v
+    while x > 0 {
+      if n < 32 {
+        tmp[n] = str_hex_digit_upper((x & 15) as u64)
+        n = n + 1
+      }
+      x = x >> 4
+    }
+    let mut i: usize = n
+    while i > 0 {
+      i = i - 1
+      if i < 32 {
+        self.buf.push(tmp[i])
+      }
+    }
+  }
+}
+
+// ---- Pure `Slice<u8>` string utilities (0 Unsafe, Tier-1 bounds proven) ----
+
+pub fn str_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len {
+    return false
+  }
+  for i in 0..a.len {
+    if i >= b.len {
+      return false
+    }
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+pub fn str_cmp(a: Slice<u8>, b: Slice<u8>) -> i64 {
+  let n = if a.len < b.len { a.len } else { b.len }
+  let mut i: usize = 0
+  while i < n {
+    if i < a.len && i < b.len {
+      let ca = a[i]
+      let cb = b[i]
+      if ca < cb {
+        return -1
+      }
+      if ca > cb {
+        return 1
+      }
+    }
+    i = i + 1
+  }
+  if a.len < b.len {
+    return -1
+  }
+  if a.len > b.len {
+    return 1
+  }
+  0
+}
+
+pub fn str_starts_with(s: Slice<u8>, prefix: Slice<u8>) -> bool {
+  if prefix.len > s.len {
+    return false
+  }
+  for i in 0..prefix.len {
+    if i >= s.len {
+      return false
+    }
+    if s[i] != prefix[i] {
+      return false
+    }
+  }
+  true
+}
+
+pub fn str_ends_with(s: Slice<u8>, suffix: Slice<u8>) -> bool {
+  if suffix.len > s.len {
+    return false
+  }
+  let base: usize = s.len - suffix.len
+  for i in 0..suffix.len {
+    let si = base + i
+    if si >= s.len {
+      return false
+    }
+    if s[si] != suffix[i] {
+      return false
+    }
+  }
+  true
+}
+
+pub fn str_find(s: Slice<u8>, needle: Slice<u8>) -> usize {
+  if needle.len == 0 {
+    return 0
+  }
+  if needle.len > s.len {
+    return s.len
+  }
+  let limit: usize = s.len - needle.len + 1
+  let first: u8 = needle[0]
+  let mut i: usize = 0
+  while i < limit {
+    if i < s.len {
+      if s[i] == first {
+        let mut ok = true
+        let mut j: usize = 1
+        while j < needle.len {
+          let si = i + j
+          if si >= s.len {
+            ok = false
+            break
+          }
+          if s[si] != needle[j] {
+            ok = false
+            break
+          }
+          j = j + 1
+        }
+        if ok {
+          return i
+        }
+      }
+    }
+    i = i + 1
+  }
+  s.len
+}
+
+pub fn str_contains(s: Slice<u8>, needle: Slice<u8>) -> bool {
+  if needle.len == 0 {
+    return true
+  }
+  str_find(s, needle) < s.len
+}
+
+pub fn str_trim_start(s: Slice<u8>) -> Slice<u8> {
+  let mut lo: usize = 0
+  while lo < s.len {
+    if !str_is_ascii_ws(s[lo]) {
+      break
+    }
+    lo = lo + 1
+  }
+  s[lo..s.len]
+}
+
+pub fn str_trim_end(s: Slice<u8>) -> Slice<u8> {
+  let mut hi: usize = s.len
+  while hi > 0 {
+    let idx = hi - 1
+    if idx < s.len {
+      if !str_is_ascii_ws(s[idx]) {
+        break
+      }
+    }
+    hi = hi - 1
+  }
+  if hi <= s.len {
+    return s[0..hi]
+  }
+  s[0..s.len]
+}
+
+pub fn str_trim(s: Slice<u8>) -> Slice<u8> {
+  str_trim_end(str_trim_start(s))
+}
+
+pub fn str_replace(s: Slice<u8>, from: Slice<u8>, to: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::with_cap(s.len + 16)
+  if from.len == 0 {
+    out.push_str(s)
+    return out
+  }
+  let mut i: usize = 0
+  while i < s.len {
+    let mut matched = false
+    if i + from.len <= s.len {
+      matched = true
+      let mut j: usize = 0
+      while j < from.len {
+        let si = i + j
+        if si >= s.len {
+          matched = false
+          break
+        }
+        if s[si] != from[j] {
+          matched = false
+          break
+        }
+        j = j + 1
+      }
+    }
+    if matched {
+      out.push_str(to)
+      i = i + from.len
+    } else {
+      out.push_byte(s[i])
+      i = i + 1
+    }
+  }
+  out
+}
+
+pub fn str_split_count(s: Slice<u8>, delim: u8) -> usize {
+  if s.len == 0 {
+    return 0
+  }
+  let mut parts: usize = 1
+  for i in 0..s.len {
+    if s[i] == delim {
+      parts = parts + 1
+    }
+  }
+  parts
+}
+
+pub fn str_parse_u64(s: Slice<u8>) -> ParseU64 {
+  if s.len == 0 {
+    return ParseU64 { ok: false, val: 0 }
+  }
+  let mut i: usize = 0
+  if s[0] == b'+' {
+    if s.len == 1 {
+      return ParseU64 { ok: false, val: 0 }
+    }
+    i = 1
+  }
+  let mut acc: u64 = 0
+  while i < s.len {
+    let b = s[i]
+    if b < b'0' || b > b'9' {
+      return ParseU64 { ok: false, val: 0 }
+    }
+    let d: u64 = (b - b'0') as u64
+    // u64::MAX = 18446744073709551615
+    if acc > 1844674407370955161 {
+      return ParseU64 { ok: false, val: 0 }
+    }
+    if acc == 1844674407370955161 && d > 5 {
+      return ParseU64 { ok: false, val: 0 }
+    }
+    acc = acc * 10 + d
+    i = i + 1
+  }
+  ParseU64 { ok: true, val: acc }
+}
+
+pub fn str_parse_i64(s: Slice<u8>) -> ParseI64 {
+  if s.len == 0 {
+    return ParseI64 { ok: false, val: 0 }
+  }
+  let mut i: usize = 0
+  let mut neg = false
+  if s[0] == b'-' {
+    neg = true
+    i = 1
+  } else if s[0] == b'+' {
+    i = 1
+  }
+  if i >= s.len {
+    return ParseI64 { ok: false, val: 0 }
+  }
+  let max_last: u64 = if neg { 8 } else { 7 }
+  let mut acc: u64 = 0
+  while i < s.len {
+    let b = s[i]
+    if b < b'0' || b > b'9' {
+      return ParseI64 { ok: false, val: 0 }
+    }
+    let d: u64 = (b - b'0') as u64
+    // i64::MAX = 9223372036854775807, |i64::MIN| = 9223372036854775808
+    if acc > 922337203685477580 {
+      return ParseI64 { ok: false, val: 0 }
+    }
+    if acc == 922337203685477580 && d > max_last {
+      return ParseI64 { ok: false, val: 0 }
+    }
+    acc = acc * 10 + d
+    i = i + 1
+  }
+  let val: i64 = if neg {
+    (0 as u64).wrapping_sub(acc) as i64
+  } else {
+    acc as i64
+  }
+  ParseI64 { ok: true, val: val }
+}
+
+pub fn str_parse_f64(s: Slice<u8>) -> ParseF64 {
+  if s.len == 0 {
+    return ParseF64 { ok: false, val: 0.0 }
+  }
+  if str_eq(s, "NaN") || str_eq(s, "nan") {
+    return ParseF64 { ok: true, val: f64_from_bits(0x7FF8_0000_0000_0000) }
+  }
+  if str_eq(s, "inf") || str_eq(s, "+inf") || str_eq(s, "Inf") {
+    return ParseF64 { ok: true, val: f64_from_bits(0x7FF0_0000_0000_0000) }
+  }
+  if str_eq(s, "-inf") || str_eq(s, "-Inf") {
+    return ParseF64 { ok: true, val: f64_from_bits(0xFFF0_0000_0000_0000) }
+  }
+
+  let mut i: usize = 0
+  let mut neg = false
+  if s[0] == b'-' {
+    neg = true
+    i = 1
+  } else if s[0] == b'+' {
+    i = 1
+  }
+  if i >= s.len {
+    return ParseF64 { ok: false, val: 0.0 }
+  }
+
+  let mut acc: f64 = 0.0
+  let mut saw_digit = false
+  while i < s.len {
+    let b = s[i]
+    if b < b'0' || b > b'9' {
+      break
+    }
+    saw_digit = true
+    acc = acc * 10.0 + ((b - b'0') as f64)
+    i = i + 1
+  }
+
+  let mut frac_exp: i64 = 0
+  if i < s.len {
+    if s[i] == b'.' {
+      i = i + 1
+      while i < s.len {
+        let b = s[i]
+        if b < b'0' || b > b'9' {
+          break
+        }
+        saw_digit = true
+        acc = acc * 10.0 + ((b - b'0') as f64)
+        frac_exp = frac_exp - 1
+        i = i + 1
+      }
+    }
+  }
+
+  if !saw_digit {
+    return ParseF64 { ok: false, val: 0.0 }
+  }
+
+  let mut exp_part: i64 = 0
+  if i < s.len {
+    if s[i] == b'e' || s[i] == b'E' {
+      i = i + 1
+      let mut exp_neg = false
+      if i < s.len {
+        if s[i] == b'-' {
+          exp_neg = true
+          i = i + 1
+        } else if s[i] == b'+' {
+          i = i + 1
+        }
+      }
+      let mut saw_exp_digit = false
+      while i < s.len {
+        let b = s[i]
+        if b < b'0' || b > b'9' {
+          return ParseF64 { ok: false, val: 0.0 }
+        }
+        saw_exp_digit = true
+        if exp_part < 10000 {
+          exp_part = exp_part * 10 + ((b - b'0') as i64)
+        }
+        i = i + 1
+      }
+      if !saw_exp_digit {
+        return ParseF64 { ok: false, val: 0.0 }
+      }
+      if exp_neg {
+        exp_part = -exp_part
+      }
+    }
+  }
+
+  if i != s.len {
+    return ParseF64 { ok: false, val: 0.0 }
+  }
+
+  let total_exp: i64 = frac_exp + exp_part
+  let mut val: f64 = acc
+  if total_exp != 0 && acc != 0.0 {
+    if total_exp > 308 {
+      val = f64_from_bits(0x7FF0_0000_0000_0000)
+    } else if total_exp < -324 {
+      val = 0.0
+    } else {
+      val = acc * str_pow10_f64(total_exp)
+    }
+  }
+  if neg {
+    val = -val
+  }
+  ParseF64 { ok: true, val: val }
+}

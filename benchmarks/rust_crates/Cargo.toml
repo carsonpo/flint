@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "flint-rust-crate-baselines"
+version = "0.1.0"
+edition = "2024"
+description = "Standard crates.io Rust baselines (safetensors, tiktoken-rs, llguidance) for apples-to-apples benchmarking against Flint."
+
+[dependencies]
+safetensors = "0.4"
+tiktoken-rs = "0.6"
+llguidance = { version = "1.9", default-features = false, features = ["lark", "ahash"] }
+toktrie = "1.9"
+serde_json = "1"
+base64 = "0.22"
+rustc-hash = "1.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

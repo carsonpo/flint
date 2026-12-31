@@ -1,0 +1,261 @@
+// std/string_tests.fl — Comprehensive unit test suite for `std/string.fl` (`StrBuf` + utilities).
+// Runs identically on ARM64, WASM32, and x86-64.
+
+use "std/string.fl"
+
+test "StrBuf construction, clear, len, clone_buf, drop, and free" {
+  provide { Alloc } {
+    let mut s = StrBuf::new()
+    check s.is_empty()
+    check s.len() == 0
+
+    s.push_str("hello")
+    s.push_byte(b' ')
+    s.push_str("flint")
+    check !s.is_empty()
+    check s.len() == 11
+    check str_eq(s.as_slice(), "hello flint")
+
+    let c = s.clone_buf()
+    check str_eq(c.as_slice(), "hello flint")
+    // `c` is automatically dropped at scope exit!
+
+    s.clear()
+    check s.is_empty()
+    check s.len() == 0
+    s.push_str("reused")
+    check str_eq(s.as_slice(), "reused")
+
+    let from_sl = StrBuf::from_slice("from_slice_ok")
+    check str_eq(from_sl.as_slice(), "from_slice_ok")
+    from_sl.free()
+
+    let mut small = StrBuf::with_cap(4)
+    small.push_str("grow past initial cap 0123456789abcdef")
+    check str_eq(small.as_slice(), "grow past initial cap 0123456789abcdef")
+    // `s` and `small` are automatically dropped!
+  }
+}
+
+test "StrBuf push integers, hex, bool, char (UTF-8), and JSON escaping" {
+  provide { Alloc } {
+    let mut out = StrBuf::new()
+
+    out.push_u64(0)
+    out.push_byte(b',')
+    out.push_u64(42)
+    out.push_byte(b',')
+    out.push_u64(18446744073709551615)
+    check str_eq(out.as_slice(), "0,42,18446744073709551615")
+
+    out.clear()
+    let i64_max: i64 = 9223372036854775807
+    let i64_min: i64 = (-1 as i64) - i64_max
+    out.push_i64(0)
+    out.push_byte(b',')
+    out.push_i64(-12345)
+    out.push_byte(b',')
+    out.push_i64(i64_max)
+    out.push_byte(b',')
+    out.push_i64(i64_min)
+    check str_eq(out.as_slice(), "0,-12345,9223372036854775807,-9223372036854775808")
+
+    out.clear()
+    out.push_u32(4294967295 as u32)
+    out.push_byte(b':')
+    out.push_i32(-2147483648 as i32)
+    check str_eq(out.as_slice(), "4294967295:-2147483648")
+
+    out.clear()
+    out.push_hex(0)
+    out.push_byte(b',')
+    out.push_hex(0xdeadbeef)
+    out.push_byte(b',')
+    out.push_hex_upper(0xCAFEBABE)
+    check str_eq(out.as_slice(), "0,deadbeef,CAFEBABE")
+
+    out.clear()
+    out.push_bool(true)
+    out.push_byte(b'/')
+    out.push_bool(false)
+    check str_eq(out.as_slice(), "true/false")
+
+    // UTF-8 encoding: 1-byte ('A'), 2-byte (U+00E9 'é'), 3-byte (U+20AC '€'), 4-byte (U+1F600 '😀'), invalid surrogate -> U+FFFD
+    out.clear()
+    out.push_char(0x41)
+    out.push_char(0x00E9)
+    out.push_char(0x20AC)
+    out.push_char(0x1F600)
+    out.push_char(0xD800)
+    let u = out.as_slice()
+    // 1 + 2 + 3 + 4 + 3 = 13 bytes
+    check u.len == 13
+    if u.len >= 13 {
+      check u[0] == 0x41
+      check u[1] == 0xC3 && u[2] == 0xA9
+      check u[3] == 0xE2 && u[4] == 0x82 && u[5] == 0xAC
+      check u[6] == 0xF0 && u[7] == 0x9F && u[8] == 0x98 && u[9] == 0x80
+      check u[10] == 0xEF && u[11] == 0xBF && u[12] == 0xBD
+    }
+
+    // JSON escaping + push_quoted
+    out.clear()
+    out.push_escaped_json("a\"b\\c\nd\re\tf")
+    check str_eq(out.as_slice(), "a\\\"b\\\\c\\nd\\re\\tf")
+
+    // Control byte 0x01 -> \u0001
+    let mut ctrl_in = StrBuf::new()
+    ctrl_in.push_byte(0x01)
+    ctrl_in.push_byte(0x08)
+    ctrl_in.push_byte(0x0C)
+    out.clear()
+    out.push_quoted(ctrl_in.as_slice())
+    check str_eq(out.as_slice(), "\"\\u0001\\b\\f\"")
+  }
+}
+
+test "StrBuf push_f64 precision, negatives, zero, scientific, NaN, Inf" {
+  provide { Alloc } {
+    let mut out = StrBuf::new()
+
+    out.push_f64(0.0)
+    check str_eq(out.as_slice(), "0.0")
+
+    out.clear()
+    out.push_f64(f64_from_bits(0x8000_0000_0000_0000))
+    check str_eq(out.as_slice(), "-0.0")
+
+    out.clear()
+    out.push_f64(3.14)
+    check str_eq(out.as_slice(), "3.14")
+
+    out.clear()
+    out.push_f64(-42.5)
+    check str_eq(out.as_slice(), "-42.5")
+
+    out.clear()
+    out.push_f64(100.0)
+    check str_eq(out.as_slice(), "100.0")
+
+    out.clear()
+    out.push_f64(0.0005)
+    check str_eq(out.as_slice(), "0.0005")
+
+    out.clear()
+    out.push_f64(12345.6789)
+    check str_eq(out.as_slice(), "12345.6789")
+
+    out.clear()
+    out.push_f64(f64_from_bits(0x7FF8_0000_0000_0000))
+    check str_eq(out.as_slice(), "NaN")
+
+    out.clear()
+    out.push_f64(f64_from_bits(0x7FF0_0000_0000_0000))
+    check str_eq(out.as_slice(), "inf")
+
+    out.clear()
+    out.push_f64(f64_from_bits(0xFFF0_0000_0000_0000))
+    check str_eq(out.as_slice(), "-inf")
+
+    out.clear()
+    out.push_f64(1.5e20)
+    check str_eq(out.as_slice(), "1.5e20")
+
+    out.clear()
+    out.push_f64(-2.25e-8)
+    check str_eq(out.as_slice(), "-2.25e-8")
+  }
+}
+
+test "Slice string ops: eq, cmp, starts/ends_with, contains, find, trim, replace, split_count" {
+  check str_eq("flint", "flint")
+  check !str_eq("flint", "flin")
+  check !str_eq("flint", "flinx")
+
+  check str_cmp("abc", "abc") == 0
+  check str_cmp("abc", "abd") == -1
+  check str_cmp("abd", "abc") == 1
+  check str_cmp("ab", "abc") == -1
+  check str_cmp("abc", "ab") == 1
+
+  check str_starts_with("hello world", "hello")
+  check !str_starts_with("hello", "hello world")
+  check str_starts_with("hello", "")
+
+  check str_ends_with("hello world", "world")
+  check !str_ends_with("world", "hello world")
+  check str_ends_with("world", "")
+
+  check str_contains("the quick brown fox", "quick")
+  check str_contains("the quick brown fox", "")
+  check !str_contains("the quick brown fox", "wolf")
+
+  check str_find("banana", "nan") == 2
+  check str_find("banana", "xyz") == 6
+  check str_find("banana", "") == 0
+
+  check str_eq(str_trim_start("  \t\nhello  "), "hello  ")
+  check str_eq(str_trim_end("  hello \r\n\t "), "  hello")
+  check str_eq(str_trim(" \t hello world \n "), "hello world")
+  check str_eq(str_trim("   \t\n  "), "")
+
+  check str_split_count("", b',') == 0
+  check str_split_count("one", b',') == 1
+  check str_split_count("a,b,c", b',') == 3
+  check str_split_count("a,b,", b',') == 3
+
+  provide { Alloc } {
+    let r1 = str_replace("foo bar foo baz foo", "foo", "qux")
+    check str_eq(r1.as_slice(), "qux bar qux baz qux")
+
+    let r2 = str_replace("aaaa", "aa", "b")
+    check str_eq(r2.as_slice(), "bb")
+
+    let r3 = str_replace("unchanged", "zzz", "yyy")
+    check str_eq(r3.as_slice(), "unchanged")
+  }
+}
+
+test "str_parse_u64, str_parse_i64, str_parse_f64" {
+  let u1 = str_parse_u64("0")
+  check u1.ok && u1.val == 0
+  let u2 = str_parse_u64("18446744073709551615")
+  check u2.ok && u2.val == 18446744073709551615
+  let u_ovf = str_parse_u64("18446744073709551616")
+  check !u_ovf.ok
+  let u_bad = str_parse_u64("12x")
+  check !u_bad.ok
+  let u_empty = str_parse_u64("")
+  check !u_empty.ok
+
+  let i1 = str_parse_i64("-42")
+  check i1.ok && i1.val == -42
+  let i2 = str_parse_i64("9223372036854775807")
+  check i2.ok && i2.val == 9223372036854775807
+  let i3 = str_parse_i64("-9223372036854775808")
+  let i64_min: i64 = (-1 as i64) - 9223372036854775807
+  check i3.ok && i3.val == i64_min
+  let i_ovf = str_parse_i64("9223372036854775808")
+  check !i_ovf.ok
+  let i_ovf_neg = str_parse_i64("-9223372036854775809")
+  check !i_ovf_neg.ok
+  let i_sign = str_parse_i64("-")
+  check !i_sign.ok
+
+  let f1 = str_parse_f64("3.14")
+  check f1.ok && abs(f1.val - 3.14) < 1.0e-12
+  let f2 = str_parse_f64("-2.5e-3")
+  check f2.ok && abs(f2.val - (-0.0025)) < 1.0e-15
+  let f3 = str_parse_f64("1.25E+4")
+  check f3.ok && abs(f3.val - 12500.0) < 1.0e-9
+  let f4 = str_parse_f64("0")
+  check f4.ok && f4.val == 0.0
+  let f_bad1 = str_parse_f64("")
+  check !f_bad1.ok
+  let f_bad2 = str_parse_f64("1.2.3")
+  check !f_bad2.ok
+  let f_bad3 = str_parse_f64("1e")
+  check !f_bad3.ok
+  let f_bad4 = str_parse_f64(".")
+  check !f_bad4.ok
+}

@@ -1,0 +1,17 @@
+// Negative control: non-terminating loop whose `decreases` metric does not decrease
+// MUST be rejected by WP VCG + omega (F401)!
+
+fn bad_non_terminating(n: usize) -> usize
+  ensures result == n
+{
+  let mut i: usize = 0
+  while i < n
+    invariant i <= n
+    decreases n - i
+  {
+    i = i
+  }
+  i
+} proof {
+  omega
+}

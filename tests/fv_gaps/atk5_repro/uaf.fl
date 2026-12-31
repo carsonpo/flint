@@ -1,0 +1,23 @@
+struct W { s: Slice<u64> }
+impl W { fn set(inout self, x: Slice<u64>) { self.s = x } }
+
+fn main() with { Fs } {
+  provide { Alloc } {
+    let mut o = BufU64::new()
+    o.push(1)
+    let mut a = BufU64::new()
+    a.push(42)
+    let mut w = W { s: o.as_slice() }
+    w.set(a.as_slice())
+    Fs.print_u64(get(w))
+    a.free()
+    let mut b = BufU64::new()
+    b.push(777)
+    Fs.print_u64(get(w))
+    b.free()
+    o.free()
+  }
+}
+
+fn get(w: W) -> u64 { if w.s.len > 0 { return w.s[0] }
+  0 }

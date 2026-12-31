@@ -1,0 +1,5603 @@
+// std/compress/brotli.fl — Pure, zero-`Unsafe` RFC 7932 Brotli compressor & decompressor.
+//
+// Features:
+//   - RFC 7932 Decoder (`brotli_decompress`, `brotli_decompress_into`, `BrotliDecoder`):
+//       Full RFC 7932 stream support including Appendix A static dictionary (122,784 B) &
+//       Appendix B transforms, UTF-8/LSB6/MSB6/Signed context modeling, block switching,
+//       distance ring buffer, uncompressed & metadata blocks, and specialized ARM64/x86-64
+//       fast decode loops.
+//   - RFC 7932 Encoder (`brotli_compress`, `brotli_compress_into`, `BrotliEncoder`):
+//       Valid RFC 7932 streams (WBITS=22, 4 MiB window), LZ77 hash-chain match finder with
+//       1-step lazy lookahead and 4-entry distance cache, Insert-and-Copy command encoding,
+//       canonical length-limited Huffman prefix codes (simple & complex), and uncompressed
+//       meta-block fallback for incompressible data.
+//   - Clean `Result<Buf<u8>, i32>` + `defer` public API, 0 `Unsafe`, 0 `@trusted`.
+
+use "std/compress/brotli_dict.fl"
+
+pub const BROTLI_OK: i32 = 0
+pub const BROTLI_ERR_TRUNCATED: i32 = -1
+pub const BROTLI_ERR_CORRUPT: i32 = -2
+pub const BROTLI_ERR_BAD_HEADER: i32 = -3
+pub const BROTLI_ERR_DST_TOO_SMALL: i32 = -4
+
+const BROTLI_EOF_BITS: u64 = 0x8000000000000000
+
+struct BitReader {
+  ip: usize,
+  bb: u64,
+  bl: u64,
+}
+
+// Flat L1-resident decoder state passed `inout` (single pointer GPR, 1-inst field loads/stores, 0 bounds checks!).
+struct DecState {
+  pos: usize,
+  ip: usize,
+  bb: u64,
+  bl: u64,
+  d0: usize,
+  d1: usize,
+  d2: usize,
+  d3: usize,
+  window: usize,
+  made: usize,
+  mlen: usize,
+  npostfix: u64,
+  ndirect: u64,
+  lblk_cur: usize,
+  lblk_prev: usize,
+  lblk_cnt: usize,
+  iblk_cur: usize,
+  iblk_prev: usize,
+  iblk_cnt: usize,
+  dblk_cur: usize,
+  dblk_prev: usize,
+  dblk_cnt: usize,
+  lblk_ntypes: usize,
+  iblk_ntypes: usize,
+  dblk_ntypes: usize,
+  lblk_tc: usize,
+  lblk_lc: usize,
+  iblk_tc: usize,
+  iblk_lc: usize,
+  dblk_tc: usize,
+  dblk_lc: usize,
+  c_base: usize,
+  ctx_base: usize,
+  l_uni_off: usize,
+  l_mode: u32,
+  d_off0: usize,
+  d_off1: usize,
+  d_off2: usize,
+  d_off3: usize,
+  d_uni: u64,
+  // Pending handoff from fast loop: 0=None, 1=Lit, 2=Dist, 3=Match, 4=Dict
+  pending: u64,
+  p_ilen: usize,
+  p_clen: usize,
+  p_dist: usize,
+  p_dtag: u64,
+  p_push: u64,
+  pos_lim: usize,
+  src_lim_b: usize,
+  budget_init: usize,
+  rem_cmds: usize,
+  d01: u64,
+  d23: u64,
+}
+
+// Reusable RFC 7932 Brotli Decoder state (zero allocations per decompress call once initialized).
+pub linear struct BrotliDecoder {
+  dict: Buf<u8>,
+  static32: Buf<u32>,
+  sc: Buf<u32>,
+  pool16: Buf<u16>,
+  pool32: Buf<u32>,
+  pool64: Buf<u64>,
+  meta32: Buf<u32>,
+}
+
+@inline
+fn br_refill(src: Slice<u8>, inout br: BitReader) {
+  let mut bl = br.bl
+  if bl >= 56 {
+    return
+  }
+  let src_len = src.len
+  let mut ip = br.ip
+  let mut bb = br.bb
+  let ip_m = ip & 0x7fffffff
+  if ip_m + 8 <= src_len {
+    bb = bb | (src.load_u64_le(ip_m) << bl)
+    ip = ip_m + ((63 - bl) >> 3)
+    bl = bl | 56
+  } else {
+    while bl < 56 && ip < src_len {
+      let b: u64 = src[ip]
+      bb = bb | (b << bl)
+      ip = ip + 1
+      bl = bl + 8
+    }
+  }
+  br.ip = ip
+  br.bb = bb
+  br.bl = bl
+}
+
+@inline
+fn br_take(src: Slice<u8>, inout br: BitReader, n: u64) -> u64 {
+  if n == 0 {
+    return 0
+  }
+  if br.bl > 64 {
+    return 0
+  }
+  if br.bl < n {
+    br_refill(src, inout br)
+  }
+  if br.bl < n {
+    br.bl = BROTLI_EOF_BITS
+    return 0
+  }
+  let v = br.bb & ((1 << n) - 1)
+  br.bb = br.bb >> n
+  br.bl = br.bl - n
+  v
+}
+
+@inline
+fn br_align_checked(src: Slice<u8>, inout br: BitReader) -> bool {
+  if br.bl > 64 {
+    return false
+  }
+  if br.bl < 8 {
+    br_refill(src, inout br)
+  }
+  let pad = br.bl & 7
+  if pad > 0 {
+    let rem = br.bb & ((1 << pad) - 1)
+    if rem != 0 {
+      return false
+    }
+    br.bb = br.bb >> pad
+    br.bl = br.bl - pad
+  }
+  true
+}
+
+@inline
+fn br_skip_bytes(src: Slice<u8>, inout br: BitReader, count: usize) -> bool {
+  let mut left = count
+  while left > 0 && br.bl >= 8 {
+    br.bb = br.bb >> 8
+    br.bl = br.bl - 8
+    left = left - 1
+  }
+  if (br.bl & 7) != 0 {
+    return false
+  }
+  if left > 0 {
+    if br.ip + left > src.len {
+      return false
+    }
+    br.bb = 0
+    br.ip = br.ip + left
+  }
+  true
+}
+
+@inline
+fn alphabet_bits(alphabet: usize) -> u64 {
+  if alphabet <= 1 {
+    return 0
+  }
+  let mut v = alphabet - 1
+  let mut b: u64 = 0
+  while v > 0 {
+    v = v >> 1
+    b = b + 1
+  }
+  b
+}
+
+@inline
+fn block_off_tbl(sym: usize) -> usize {
+  if sym < 4 { return 1 + (sym << 2) }
+  if sym < 8 { return 17 + ((sym - 4) << 3) }
+  if sym < 12 { return 49 + ((sym - 8) << 4) }
+  if sym < 16 { return 113 + ((sym - 12) << 5) }
+  if sym == 16 { return 241 }
+  if sym == 17 { return 305 }
+  if sym == 18 { return 369 }
+  if sym == 19 { return 497 }
+  if sym == 20 { return 753 }
+  if sym == 21 { return 1265 }
+  if sym == 22 { return 2289 }
+  if sym == 23 { return 4337 }
+  if sym == 24 { return 8433 }
+  16625
+}
+
+@inline
+fn block_extra_tbl(sym: usize) -> u64 {
+  if sym < 4 { return 2 }
+  if sym < 8 { return 3 }
+  if sym < 12 { return 4 }
+  if sym < 16 { return 5 }
+  if sym < 18 { return 6 }
+  if sym < 25 { return sym - 11 }
+  24
+}
+
+@inline
+fn cl_order_tbl(idx: usize) -> usize {
+  if idx == 0 { return 1 }
+  if idx == 1 { return 2 }
+  if idx == 2 { return 3 }
+  if idx == 3 { return 4 }
+  if idx == 4 { return 0 }
+  if idx == 5 { return 5 }
+  if idx == 6 { return 17 }
+  if idx == 7 { return 6 }
+  if idx == 8 { return 16 }
+  idx - 2
+}
+
+@inline
+fn cl_prefix_len(ix: u64) -> u64 {
+  let lo = ix & 7
+  if lo == 3 { return 3 }
+  if lo == 7 { return 4 }
+  2
+}
+
+@inline
+fn cl_prefix_val(ix: u64) -> usize {
+  let lo = ix & 7
+  if lo == 0 || lo == 4 { return 0 }
+  if lo == 1 || lo == 5 { return 4 }
+  if lo == 2 || lo == 6 { return 3 }
+  if lo == 3 { return 2 }
+  if ix == 7 { return 1 }
+  5
+}
+
+@inline
+fn rev_bits_fast(static32: Slice<u32>, code: u32, bits: usize) -> usize {
+  if static32.len == 0 {
+    return 0
+  }
+  let sm = static32.len - 1
+  if bits <= 8 {
+    return (static32[(512 + ((code & 255) as usize)) & sm] >> (8 - bits)) as usize
+  }
+  let r_lo = static32[(512 + ((code & 255) as usize)) & sm] << 8
+  let r_hi = static32[(512 + (((code >> 8) & 255) as usize)) & sm]
+  ((r_lo | r_hi) >> (16 - bits)) as usize
+}
+
+@noinline
+fn huff_build_sub_u32(
+  inout dec: BrotliDecoder,
+  max_len: usize,
+  root_bits: usize,
+  abs_sub: bool,
+  fwd_in: u32,
+  si_in: usize,
+  base: usize,
+) -> usize {
+  if dec.pool32.len == 0 || dec.sc.len == 0 || dec.static32.len == 0 {
+    return 0
+  }
+  let pm = dec.pool32.len - 1
+  let sm = dec.sc.len - 1
+  let s32m = dec.static32.len - 1
+  let root_size: usize = 1 << root_bits
+  let root_mask: usize = root_size - 1
+
+  let mut fwd = fwd_in
+  let fwd_start: usize = ((fwd >> 1) as usize) & root_mask
+  let mut l2 = root_bits + 1
+  while l2 <= max_len {
+    let cnt: usize = dec.sc[(3072 + l2) & sm] as usize
+    if cnt != 0 {
+      let sh: u32 = (l2 - root_bits) as u32
+      let p_lo: usize = ((fwd >> sh) as usize) & root_mask
+      let p_hi: usize = (((fwd + (cnt as u32) - 1) >> sh) as usize) & root_mask
+      let mut p = p_lo
+      while p <= p_hi {
+        dec.sc[(2048 + p) & sm] = l2 as u32
+        p = p + 1
+      }
+      fwd = fwd + (cnt as u32)
+    }
+    fwd = fwd << 1
+    l2 = l2 + 1
+  }
+
+  let mut cursor = root_size
+  let mut p = fwd_start
+  while p < root_size {
+    let longest: usize = dec.sc[(2048 + p) & sm] as usize
+    if longest > root_bits {
+      let r = rev_bits_fast(dec.static32.as_slice(), p as u32, root_bits)
+      let link_off = select(abs_sub, base + cursor, cursor)
+      dec.pool32[(base + r) & pm] = ((link_off << 4) | longest) as u32
+      cursor = cursor + (1 << (longest - root_bits))
+    }
+    p = p + 1
+  }
+
+  let mut fwd2 = fwd_in
+  let mut si2 = si_in
+  let mut l3 = root_bits + 1
+  while l3 <= max_len {
+    let cnt: usize = dec.sc[(3072 + l3) & sm] as usize
+    if cnt != 0 {
+      let end_si = si2 + cnt
+      let sh = l3 - root_bits
+      let sh32: u32 = sh as u32
+      let step: usize = 1 << sh
+      let smask32: u32 = (step - 1) as u32
+      let sh8_sub: u32 = (8 - sh) as u32
+      let mut prev_pf: usize = root_size + 1
+      let mut off: usize = 0
+      let mut end_sub: usize = 0
+      while si2 < end_si {
+        let slot = dec.sc[(1024 + si2) & sm]
+        let pf: usize = ((fwd2 >> sh32) as usize) & root_mask
+        if pf != prev_pf {
+          prev_pf = pf
+          let r = rev_bits_fast(dec.static32.as_slice(), pf as u32, root_bits)
+          let re: usize = dec.pool32[(base + r) & pm] as usize
+          let raw_off = re >> 4
+          off = select(abs_sub, raw_off, base + raw_off)
+          end_sub = 1 << ((re & 15) - root_bits)
+        }
+        let mut idx: usize = (dec.static32[(512 + ((fwd2 & smask32) as usize)) & s32m] >> sh8_sub) as usize
+        if end_sub == step {
+          dec.pool32[(off + idx) & pm] = slot
+        } else {
+          while idx < end_sub {
+            dec.pool32[(off + idx) & pm] = slot
+            idx = idx + step
+          }
+        }
+        fwd2 = fwd2 + 1
+        si2 = si2 + 1
+      }
+    }
+    fwd2 = fwd2 << 1
+    l3 = l3 + 1
+  }
+  cursor
+}
+
+@noinline
+fn huff_build_u32(
+  inout dec: BrotliDecoder,
+  used: usize,
+  only: usize,
+  max_len: usize,
+  root_bits: usize,
+  abs_sub: bool,
+  base: usize,
+) -> usize {
+  if dec.pool32.len == 0 || dec.sc.len == 0 || dec.static32.len == 0 {
+    return 0
+  }
+  let pm = dec.pool32.len - 1
+  let sm = dec.sc.len - 1
+  let s32m = dec.static32.len - 1
+  let root_size: usize = 1 << root_bits
+
+  if used == 1 {
+    let slot: u32 = (only << 4) as u32
+    let mut i: usize = 0
+    while i < root_size {
+      dec.pool32[(base + i) & pm] = slot
+      dec.pool32[(base + i + 1) & pm] = slot
+      dec.pool32[(base + i + 2) & pm] = slot
+      dec.pool32[(base + i + 3) & pm] = slot
+      dec.pool32[(base + i + 4) & pm] = slot
+      dec.pool32[(base + i + 5) & pm] = slot
+      dec.pool32[(base + i + 6) & pm] = slot
+      dec.pool32[(base + i + 7) & pm] = slot
+      i = i + 8
+    }
+    return root_size
+  }
+
+  let mut offs: [16]u32 = [0; 16]
+  let mut acc: u32 = 0
+  let mut l: usize = 1
+  while l <= max_len {
+    offs[l & 15] = acc
+    acc = acc + dec.sc[(3072 + l) & sm]
+    l = l + 1
+  }
+  let mut i: usize = 0
+  while i < used {
+    let slot = dec.sc[i & sm]
+    let lv: usize = (slot & 15) as usize
+    let p: usize = offs[lv & 15] as usize
+    offs[lv & 15] = (p + 1) as u32
+    dec.sc[(1024 + p) & sm] = slot
+    i = i + 1
+  }
+
+  let root_lim = select(max_len < root_bits, max_len, root_bits)
+  let mut fwd: u32 = 0
+  let mut si: usize = 0
+  let mut len: usize = 1
+  while len <= root_lim {
+    let cnt: usize = dec.sc[(3072 + len) & sm] as usize
+    if cnt != 0 {
+      let end_si = si + cnt
+      let step: usize = 1 << len
+      if len <= 8 {
+        let sh8: u32 = (8 - len) as u32
+        if len == root_bits {
+          while si < end_si {
+            let rev: usize = (dec.static32[(512 + ((fwd & 255) as usize)) & s32m] >> sh8) as usize
+            dec.pool32[(base + rev) & pm] = dec.sc[(1024 + si) & sm]
+            fwd = fwd + 1
+            si = si + 1
+          }
+        } else if len + 1 == root_bits {
+          while si < end_si {
+            let rev: usize = (dec.static32[(512 + ((fwd & 255) as usize)) & s32m] >> sh8) as usize
+            let slot = dec.sc[(1024 + si) & sm]
+            dec.pool32[(base + rev) & pm] = slot
+            dec.pool32[(base + rev + step) & pm] = slot
+            fwd = fwd + 1
+            si = si + 1
+          }
+        } else {
+          let s2 = step << 1
+          let s3 = step + s2
+          let s4 = step << 2
+          while si < end_si {
+            let mut idx: usize = (dec.static32[(512 + ((fwd & 255) as usize)) & s32m] >> sh8) as usize
+            let slot = dec.sc[(1024 + si) & sm]
+            while idx < root_size {
+              dec.pool32[(base + idx) & pm] = slot
+              dec.pool32[(base + idx + step) & pm] = slot
+              dec.pool32[(base + idx + s2) & pm] = slot
+              dec.pool32[(base + idx + s3) & pm] = slot
+              idx = idx + s4
+            }
+            fwd = fwd + 1
+            si = si + 1
+          }
+        }
+      } else {
+        let sh16: u32 = (16 - len) as u32
+        while si < end_si {
+          let r_lo = dec.static32[(512 + ((fwd & 255) as usize)) & s32m] << 8
+          let r_hi = dec.static32[(512 + (((fwd >> 8) & 255) as usize)) & s32m]
+          let rev: usize = ((r_lo | r_hi) >> sh16) as usize
+          let slot = dec.sc[(1024 + si) & sm]
+          dec.pool32[(base + rev) & pm] = slot
+          if len < root_bits {
+            dec.pool32[(base + rev + step) & pm] = slot
+          }
+          fwd = fwd + 1
+          si = si + 1
+        }
+      }
+    }
+    fwd = fwd << 1
+    len = len + 1
+  }
+
+  if max_len <= root_bits {
+    return root_size
+  }
+  huff_build_sub_u32(inout dec, max_len, root_bits, abs_sub, fwd, si, base)
+}
+
+@noinline
+fn read_simple_code(
+  src: Slice<u8>,
+  inout br: BitReader,
+  alphabet: usize,
+  root_bits: usize,
+  inout pool: Buf<u32>,
+  base: usize,
+) -> usize {
+  if pool.len == 0 {
+    return 0
+  }
+  let pm = pool.len - 1
+  let root_size: usize = 1 << root_bits
+  let nsym: usize = (br_take(src, inout br, 2) + 1) as usize
+  let bits = alphabet_bits(alphabet)
+  let mut syms: [4]u32 = [0; 4]
+  let mut i: usize = 0
+  while i < nsym {
+    let v = br_take(src, inout br, bits)
+    if (v as usize) >= alphabet {
+      return 0
+    }
+    syms[i & 3] = v as u32
+    i = i + 1
+  }
+  if nsym == 1 {
+    let e0 = syms[0] << 4
+    let mut k: usize = 0
+    while k < root_size {
+      pool[(base + k) & pm] = e0
+      pool[(base + k + 1) & pm] = e0
+      pool[(base + k + 2) & pm] = e0
+      pool[(base + k + 3) & pm] = e0
+      k = k + 4
+    }
+    return root_size
+  }
+  if nsym == 2 {
+    let a = syms[0]
+    let b = syms[1]
+    let s0 = select(a < b, a, b)
+    let s1 = select(a < b, b, a)
+    let e0 = (s0 << 4) | 1
+    let e1 = (s1 << 4) | 1
+    let mut k: usize = 0
+    while k < root_size {
+      pool[(base + k) & pm] = e0
+      pool[(base + k + 1) & pm] = e1
+      k = k + 2
+    }
+    return root_size
+  }
+  if nsym == 3 {
+    let s0 = syms[0]
+    let a = syms[1]
+    let b = syms[2]
+    let s1 = select(a < b, a, b)
+    let s2 = select(a < b, b, a)
+    let e0 = (s0 << 4) | 1
+    let e1 = (s1 << 4) | 2
+    let e2 = (s2 << 4) | 2
+    let mut k: usize = 0
+    while k < root_size {
+      pool[(base + k) & pm] = e0
+      pool[(base + k + 1) & pm] = e1
+      pool[(base + k + 2) & pm] = e0
+      pool[(base + k + 3) & pm] = e2
+      k = k + 4
+    }
+    return root_size
+  }
+  let tree_sel = br_take(src, inout br, 1)
+  if tree_sel == 0 {
+    let mut a = syms[0]
+    let mut b = syms[1]
+    let mut c = syms[2]
+    let mut d = syms[3]
+    if a > b { let t = a; a = b; b = t }
+    if c > d { let t = c; c = d; d = t }
+    if a > c { let t = a; a = c; c = t }
+    if b > d { let t = b; b = d; d = t }
+    if b > c { let t = b; b = c; c = t }
+    let e0 = (a << 4) | 2
+    let e1 = (c << 4) | 2
+    let e2 = (b << 4) | 2
+    let e3 = (d << 4) | 2
+    let mut k: usize = 0
+    while k < root_size {
+      pool[(base + k) & pm] = e0
+      pool[(base + k + 1) & pm] = e1
+      pool[(base + k + 2) & pm] = e2
+      pool[(base + k + 3) & pm] = e3
+      k = k + 4
+    }
+    return root_size
+  }
+  let s0 = syms[0]
+  let s1 = syms[1]
+  let a = syms[2]
+  let b = syms[3]
+  let s2 = select(a < b, a, b)
+  let s3 = select(a < b, b, a)
+  let e0 = (s0 << 4) | 1
+  let e1 = (s1 << 4) | 2
+  let e2 = (s2 << 4) | 3
+  let e3 = (s3 << 4) | 3
+  let mut k: usize = 0
+  while k < root_size {
+    pool[(base + k) & pm] = e0
+    pool[(base + k + 1) & pm] = e1
+    pool[(base + k + 2) & pm] = e0
+    pool[(base + k + 3) & pm] = e2
+    pool[(base + k + 4) & pm] = e0
+    pool[(base + k + 5) & pm] = e1
+    pool[(base + k + 6) & pm] = e0
+    pool[(base + k + 7) & pm] = e3
+    k = k + 8
+  }
+  root_size
+}
+
+@noinline
+fn read_cl_symbols_leaf(
+  src: Slice<u8>,
+  inout br: BitReader,
+  alphabet: usize,
+  inout sc: Buf<u32>,
+) -> u64 {
+  if sc.len == 0 {
+    return 0
+  }
+  let sm = sc.len - 1
+  for l in 0..16 {
+    sc[(3072 + l) & sm] = 0
+  }
+
+  let src_len = src.len
+  let mut ip = br.ip
+  let mut bb = br.bb
+  let mut bl = br.bl
+  let mut used: usize = 0
+  let mut only: usize = 0
+  let mut max_len: usize = 0
+  let mut symbol: usize = 0
+  let mut budget: usize = 32768
+  let mut repeat: usize = 0
+  let mut repeat_len: usize = 0
+  let mut prev: usize = 8
+
+  while symbol < alphabet && budget > 0 {
+    if bl < 8 {
+      let ip_m = ip & 0x7fffffff
+      if ip_m + 8 <= src_len {
+        bb = bb | (src.load_u64_le(ip_m) << bl)
+        ip = ip_m + ((63 - bl) >> 3)
+        bl = bl | 56
+      } else {
+        while bl < 56 && ip < src_len {
+          let b: u64 = src[ip]
+          bb = bb | (b << bl)
+          ip = ip + 1
+          bl = bl + 8
+        }
+      }
+    }
+    let ce = sc[(3104 + ((bb & 31) as usize)) & sm]
+    let cl: u64 = (ce & 15) as u64
+    if bl < cl {
+      return 0
+    }
+    bb = bb >> cl
+    bl = bl - cl
+    let code: usize = (ce >> 4) as usize
+    if code < 16 {
+      repeat = 0
+      if code != 0 {
+        let cost: usize = 32768 >> code
+        if cost > budget {
+          return 0
+        }
+        budget = budget - cost
+        sc[(3072 + code) & sm] = sc[(3072 + code) & sm] + 1
+        sc[used & sm] = ((symbol << 4) | code) as u32
+        only = symbol
+        if code > max_len {
+          max_len = code
+        }
+        used = used + 1
+        prev = code
+      }
+      symbol = symbol + 1
+    } else {
+      let extra: u64 = select(code == 16, 2, 3)
+      if bl < extra {
+        return 0
+      }
+      let delta: usize = (bb & ((1 << extra) - 1)) as usize
+      bb = bb >> extra
+      bl = bl - extra
+      let new_len: usize = select(code == 16, prev, 0)
+      if repeat_len != new_len {
+        repeat = 0
+        repeat_len = new_len
+      }
+      let old = repeat
+      if repeat > 0 {
+        repeat = (repeat - 2) << extra
+      }
+      repeat = repeat + delta + 3
+      let added = repeat - old
+      if symbol + added > alphabet {
+        return 0
+      }
+      if new_len != 0 {
+        let cost = added << (15 - new_len)
+        if cost > budget {
+          return 0
+        }
+        budget = budget - cost
+        sc[(3072 + new_len) & sm] = sc[(3072 + new_len) & sm] + (added as u32)
+        if new_len > max_len {
+          max_len = new_len
+        }
+        let mut k: usize = 0
+        while k < added {
+          sc[used & sm] = ((symbol << 4) | new_len) as u32
+          only = symbol
+          used = used + 1
+          symbol = symbol + 1
+          k = k + 1
+        }
+      } else {
+        symbol = symbol + added
+      }
+    }
+  }
+  br.ip = ip
+  br.bb = bb
+  br.bl = bl
+  if budget != 0 || used == 0 {
+    return 0
+  }
+  ((used as u64) << 32) | ((max_len as u64) << 16) | (only as u64)
+}
+
+@noinline
+fn huff_build_lit_sub_u16(
+  inout dec: BrotliDecoder,
+  max_len: usize,
+  fwd_in: u32,
+  si_in: usize,
+  base: usize,
+) -> usize {
+  if dec.pool16.len == 0 || dec.sc.len == 0 || dec.static32.len == 0 {
+    return 0
+  }
+  let pm = dec.pool16.len - 1
+  let sm = dec.sc.len - 1
+  let s32m = dec.static32.len - 1
+
+  let mut fwd = fwd_in
+  let fwd_start: usize = ((fwd >> 1) as usize) & 255
+  let mut l2: usize = 9
+  while l2 <= max_len {
+    let cnt: usize = dec.sc[(3072 + l2) & sm] as usize
+    if cnt != 0 {
+      let sh: u32 = (l2 - 8) as u32
+      let p_lo: usize = ((fwd >> sh) as usize) & 255
+      let p_hi: usize = (((fwd + (cnt as u32) - 1) >> sh) as usize) & 255
+      let mut p = p_lo
+      while p <= p_hi {
+        dec.sc[(2048 + p) & sm] = l2 as u32
+        p = p + 1
+      }
+      fwd = fwd + (cnt as u32)
+    }
+    fwd = fwd << 1
+    l2 = l2 + 1
+  }
+
+  let mut cursor: usize = 256
+  let mut p = fwd_start
+  while p < 256 {
+    let longest: usize = dec.sc[(2048 + p) & sm] as usize
+    if longest > 8 {
+      let r: usize = dec.static32[(512 + (p & 255)) & s32m] as usize
+      dec.pool16[(base + r) & pm] = ((cursor << 4) | longest) as u16
+      cursor = cursor + (1 << (longest - 8))
+    }
+    p = p + 1
+  }
+
+  let mut fwd2 = fwd_in
+  let mut si2 = si_in
+  let mut l3: usize = 9
+  while l3 <= max_len {
+    let cnt: usize = dec.sc[(3072 + l3) & sm] as usize
+    if cnt != 0 {
+      let end_si = si2 + cnt
+      let sh = l3 - 8
+      let sh32: u32 = sh as u32
+      let step: usize = 1 << sh
+      let smask32: u32 = (step - 1) as u32
+      let sh8_sub: u32 = (8 - sh) as u32
+      let mut prev_pf: usize = 257
+      let mut off: usize = 0
+      let mut end_sub: usize = 0
+      while si2 < end_si {
+        let slot: u16 = (dec.sc[(1024 + si2) & sm] & 65535) as u16
+        let pf: usize = ((fwd2 >> sh32) as usize) & 255
+        if pf != prev_pf {
+          prev_pf = pf
+          let r: usize = dec.static32[(512 + (pf & 255)) & s32m] as usize
+          let re: usize = dec.pool16[(base + r) & pm] as usize
+          off = base + (re >> 4)
+          end_sub = 1 << ((re & 15) - 8)
+        }
+        let mut idx: usize = (dec.static32[(512 + ((fwd2 & smask32) as usize)) & s32m] >> sh8_sub) as usize
+        if end_sub == step {
+          dec.pool16[(off + idx) & pm] = slot
+        } else {
+          while idx < end_sub {
+            dec.pool16[(off + idx) & pm] = slot
+            idx = idx + step
+          }
+        }
+        fwd2 = fwd2 + 1
+        si2 = si2 + 1
+      }
+    }
+    fwd2 = fwd2 << 1
+    l3 = l3 + 1
+  }
+  cursor
+}
+
+// Direct 8-bit-root literal tree builder writing straight into `pool16` (0 `copy_lit_u16`, 0 `tmp_tbl`!)
+@noinline
+fn huff_build_lit_u16(
+  inout dec: BrotliDecoder,
+  used: usize,
+  only: usize,
+  max_len: usize,
+  base: usize,
+) -> usize {
+  if dec.pool16.len == 0 || dec.sc.len == 0 || dec.static32.len == 0 {
+    return 0
+  }
+  let pm = dec.pool16.len - 1
+  let sm = dec.sc.len - 1
+  let s32m = dec.static32.len - 1
+
+  if used == 1 {
+    let slot: u16 = (only << 4) as u16
+    let mut i: usize = 0
+    while i < 256 {
+      dec.pool16[(base + i) & pm] = slot
+      dec.pool16[(base + i + 1) & pm] = slot
+      dec.pool16[(base + i + 2) & pm] = slot
+      dec.pool16[(base + i + 3) & pm] = slot
+      dec.pool16[(base + i + 4) & pm] = slot
+      dec.pool16[(base + i + 5) & pm] = slot
+      dec.pool16[(base + i + 6) & pm] = slot
+      dec.pool16[(base + i + 7) & pm] = slot
+      i = i + 8
+    }
+    return 256
+  }
+
+  let mut offs: [16]u32 = [0; 16]
+  let mut acc: u32 = 0
+  let mut l: usize = 1
+  while l <= max_len {
+    offs[l & 15] = acc
+    acc = acc + dec.sc[(3072 + l) & sm]
+    l = l + 1
+  }
+  let mut i: usize = 0
+  while i < used {
+    let slot = dec.sc[i & sm]
+    let lv: usize = (slot & 15) as usize
+    let p: usize = offs[lv & 15] as usize
+    offs[lv & 15] = (p + 1) as u32
+    dec.sc[(1024 + p) & sm] = slot
+    i = i + 1
+  }
+
+  let root_lim = select(max_len < 8, max_len, 8)
+  let mut fwd: u32 = 0
+  let mut si: usize = 0
+  let mut len: usize = 1
+  while len <= root_lim {
+    let cnt: usize = dec.sc[(3072 + len) & sm] as usize
+    if cnt != 0 {
+      let end_si = si + cnt
+      let step: usize = 1 << len
+      let sh8: u32 = (8 - len) as u32
+      if len == 8 {
+        while si < end_si {
+          let rev: usize = dec.static32[(512 + ((fwd & 255) as usize)) & s32m] as usize
+          dec.pool16[(base + rev) & pm] = (dec.sc[(1024 + si) & sm] & 65535) as u16
+          fwd = fwd + 1
+          si = si + 1
+        }
+      } else if len == 7 {
+        while si < end_si {
+          let rev: usize = (dec.static32[(512 + ((fwd & 255) as usize)) & s32m] >> 1) as usize
+          let slot: u16 = (dec.sc[(1024 + si) & sm] & 65535) as u16
+          dec.pool16[(base + rev) & pm] = slot
+          dec.pool16[(base + rev + 128) & pm] = slot
+          fwd = fwd + 1
+          si = si + 1
+        }
+      } else {
+        let s2 = step << 1
+        let s3 = step + s2
+        let s4 = step << 2
+        while si < end_si {
+          let mut idx: usize = (dec.static32[(512 + ((fwd & 255) as usize)) & s32m] >> sh8) as usize
+          let slot: u16 = (dec.sc[(1024 + si) & sm] & 65535) as u16
+          while idx < 256 {
+            dec.pool16[(base + idx) & pm] = slot
+            dec.pool16[(base + idx + step) & pm] = slot
+            dec.pool16[(base + idx + s2) & pm] = slot
+            dec.pool16[(base + idx + s3) & pm] = slot
+            idx = idx + s4
+          }
+          fwd = fwd + 1
+          si = si + 1
+        }
+      }
+    }
+    fwd = fwd << 1
+    len = len + 1
+  }
+
+  if max_len <= 8 {
+    return 256
+  }
+  huff_build_lit_sub_u16(inout dec, max_len, fwd, si, base)
+}
+
+@noinline
+fn read_simple_lit_u16(
+  src: Slice<u8>,
+  inout br: BitReader,
+  inout pool16: Buf<u16>,
+  base: usize,
+) -> usize {
+  if pool16.len == 0 {
+    return 0
+  }
+  let pm = pool16.len - 1
+  let nsym: usize = (br_take(src, inout br, 2) + 1) as usize
+  let mut syms: [4]u32 = [0; 4]
+  let mut i: usize = 0
+  while i < nsym {
+    syms[i & 3] = br_take(src, inout br, 8) as u32
+    i = i + 1
+  }
+  if nsym == 1 {
+    let e0: u16 = (syms[0] << 4) as u16
+    let mut k: usize = 0
+    while k < 256 {
+      pool16[(base + k) & pm] = e0
+      pool16[(base + k + 1) & pm] = e0
+      pool16[(base + k + 2) & pm] = e0
+      pool16[(base + k + 3) & pm] = e0
+      pool16[(base + k + 4) & pm] = e0
+      pool16[(base + k + 5) & pm] = e0
+      pool16[(base + k + 6) & pm] = e0
+      pool16[(base + k + 7) & pm] = e0
+      k = k + 8
+    }
+    return 256
+  }
+  if nsym == 2 {
+    let a = syms[0]
+    let b = syms[1]
+    let s0 = select(a < b, a, b)
+    let s1 = select(a < b, b, a)
+    let e0: u16 = ((s0 << 4) | 1) as u16
+    let e1: u16 = ((s1 << 4) | 1) as u16
+    let mut k: usize = 0
+    while k < 256 {
+      pool16[(base + k) & pm] = e0
+      pool16[(base + k + 1) & pm] = e1
+      pool16[(base + k + 2) & pm] = e0
+      pool16[(base + k + 3) & pm] = e1
+      k = k + 4
+    }
+    return 256
+  }
+  if nsym == 3 {
+    let s0 = syms[0]
+    let a = syms[1]
+    let b = syms[2]
+    let s1 = select(a < b, a, b)
+    let s2 = select(a < b, b, a)
+    let e0: u16 = ((s0 << 4) | 1) as u16
+    let e1: u16 = ((s1 << 4) | 2) as u16
+    let e2: u16 = ((s2 << 4) | 2) as u16
+    let mut k: usize = 0
+    while k < 256 {
+      pool16[(base + k) & pm] = e0
+      pool16[(base + k + 1) & pm] = e1
+      pool16[(base + k + 2) & pm] = e0
+      pool16[(base + k + 3) & pm] = e2
+      k = k + 4
+    }
+    return 256
+  }
+  let tree_sel = br_take(src, inout br, 1)
+  if tree_sel == 0 {
+    let mut a = syms[0]
+    let mut b = syms[1]
+    let mut c = syms[2]
+    let mut d = syms[3]
+    if a > b { let t = a; a = b; b = t }
+    if c > d { let t = c; c = d; d = t }
+    if a > c { let t = a; a = c; c = t }
+    if b > d { let t = b; b = d; d = t }
+    if b > c { let t = b; b = c; c = t }
+    let e0: u16 = ((a << 4) | 2) as u16
+    let e1: u16 = ((c << 4) | 2) as u16
+    let e2: u16 = ((b << 4) | 2) as u16
+    let e3: u16 = ((d << 4) | 2) as u16
+    let mut k: usize = 0
+    while k < 256 {
+      pool16[(base + k) & pm] = e0
+      pool16[(base + k + 1) & pm] = e1
+      pool16[(base + k + 2) & pm] = e2
+      pool16[(base + k + 3) & pm] = e3
+      k = k + 4
+    }
+    return 256
+  }
+  let s0 = syms[0]
+  let s1 = syms[1]
+  let a = syms[2]
+  let b = syms[3]
+  let s2 = select(a < b, a, b)
+  let s3 = select(a < b, b, a)
+  let e0: u16 = ((s0 << 4) | 1) as u16
+  let e1: u16 = ((s1 << 4) | 2) as u16
+  let e2: u16 = ((s2 << 4) | 3) as u16
+  let e3: u16 = ((s3 << 4) | 3) as u16
+  let mut k: usize = 0
+  while k < 256 {
+    pool16[(base + k) & pm] = e0
+    pool16[(base + k + 1) & pm] = e1
+    pool16[(base + k + 2) & pm] = e0
+    pool16[(base + k + 3) & pm] = e2
+    pool16[(base + k + 4) & pm] = e0
+    pool16[(base + k + 5) & pm] = e1
+    pool16[(base + k + 6) & pm] = e0
+    pool16[(base + k + 7) & pm] = e3
+    k = k + 8
+  }
+  256
+}
+
+@noinline
+fn read_cl_table_leaf(
+  src: Slice<u8>,
+  inout br: BitReader,
+  hskip: u64,
+  inout dec: BrotliDecoder,
+) -> bool {
+  if dec.sc.len == 0 || dec.static32.len == 0 {
+    return false
+  }
+  let sm = dec.sc.len - 1
+  let s32m = dec.static32.len - 1
+  let mut cl_lens: [32]usize = [0; 32]
+  let mut cl_counts: [8]u32 = [0; 8]
+  let mut space: i64 = 32
+  let mut num_codes: usize = 0
+  let mut cl_only: usize = 0
+  let mut idx: usize = hskip as usize
+  while idx < 18 {
+    if br.bl > 64 {
+      return false
+    }
+    if br.bl < 4 {
+      br_refill(src, inout br)
+    }
+    let ix: usize = (br.bb & 15) as usize
+    let cp = dec.static32[(928 + ix) & s32m]
+    let clen: u64 = (cp & 15) as u64
+    let cval: usize = (cp >> 4) as usize
+    if br.bl < clen {
+      br.bl = BROTLI_EOF_BITS
+      return false
+    }
+    br.bb = br.bb >> clen
+    br.bl = br.bl - clen
+    let target: usize = dec.static32[(896 + idx) & s32m] as usize
+    cl_lens[target & 31] = cval
+    if cval != 0 {
+      cl_counts[cval & 7] = cl_counts[cval & 7] + 1
+      cl_only = target
+      space = space - ((32 >> cval) as i64)
+      num_codes = num_codes + 1
+      if space <= 0 {
+        break
+      }
+    }
+    idx = idx + 1
+  }
+  if num_codes != 1 && space != 0 {
+    return false
+  }
+  if num_codes == 1 {
+    let slot: u32 = (cl_only << 4) as u32
+    for i in 0..32 {
+      dec.sc[(3104 + i) & sm] = slot
+    }
+    return true
+  }
+  let mut next_code: [8]u32 = [0; 8]
+  let mut code: u32 = 0
+  for l in 1..6 {
+    code = (code + cl_counts[(l - 1) & 7]) << 1
+    next_code[l & 7] = code
+  }
+  for ci in 0..18 {
+    let len = cl_lens[ci & 31]
+    if len != 0 && len <= 5 {
+      let fwd = next_code[len & 7]
+      next_code[len & 7] = fwd + 1
+      let rev: usize = (dec.static32[(512 + ((fwd & 255) as usize)) & s32m] >> (8 - len)) as usize
+      let slot: u32 = ((ci << 4) | len) as u32
+      let step: usize = 1 << len
+      let mut wi = rev
+      while wi < 32 {
+        dec.sc[(3104 + wi) & sm] = slot
+        wi = wi + step
+      }
+    }
+  }
+  true
+}
+
+@noinline
+fn read_prefix_code_lit_u16(
+  src: Slice<u8>,
+  inout br: BitReader,
+  inout dec: BrotliDecoder,
+  base: usize,
+) -> usize {
+  let hskip = br_take(src, inout br, 2)
+  if hskip == 1 {
+    return read_simple_lit_u16(src, inout br, inout dec.pool16, base)
+  }
+  if !read_cl_table_leaf(src, inout br, hskip, inout dec) {
+    return 0
+  }
+  let packed = read_cl_symbols_leaf(src, inout br, 256, inout dec.sc)
+  if packed == 0 {
+    return 0
+  }
+  let used: usize = (packed >> 32) as usize
+  let max_len: usize = ((packed >> 16) & 65535) as usize
+  let only: usize = (packed & 65535) as usize
+  huff_build_lit_u16(inout dec, used, only, max_len, base)
+}
+
+@noinline
+fn read_prefix_code_u32(
+  src: Slice<u8>,
+  inout br: BitReader,
+  alphabet: usize,
+  root_bits: usize,
+  abs_sub: bool,
+  inout dec: BrotliDecoder,
+  base: usize,
+) -> usize {
+  let hskip = br_take(src, inout br, 2)
+  if hskip == 1 {
+    return read_simple_code(src, inout br, alphabet, root_bits, inout dec.pool32, base)
+  }
+  if !read_cl_table_leaf(src, inout br, hskip, inout dec) {
+    return 0
+  }
+  let packed = read_cl_symbols_leaf(src, inout br, alphabet, inout dec.sc)
+  if packed == 0 {
+    return 0
+  }
+  let used: usize = (packed >> 32) as usize
+  let max_len: usize = ((packed >> 16) & 65535) as usize
+  let only: usize = (packed & 65535) as usize
+  huff_build_u32(inout dec, used, only, max_len, root_bits, abs_sub, base)
+}
+
+@noinline
+fn fuse_cmd_table_10(
+  inout dec: BrotliDecoder,
+  tmp_base: usize,
+  sz: usize,
+  base: usize,
+) {
+  if dec.pool32.len == 0 || dec.pool64.len == 0 {
+    return
+  }
+  let tm = dec.pool32.len - 1
+  let pm = dec.pool64.len - 1
+  let mut i: usize = 0
+  while i < 1024 {
+    let e = dec.pool32[(tmp_base + i) & tm]
+    let low: u64 = (e & 15) as u64
+    if low <= 10 {
+      let sym: usize = (e >> 4) as usize
+      let cl = dec.pool64[(sym & 1023) & pm]
+      dec.pool64[(base + i) & pm] = cl | low
+    } else {
+      let abs_sub: u64 = (base + ((e >> 4) as usize)) as u64
+      dec.pool64[(base + i) & pm] = (abs_sub << 4) | low
+    }
+    i = i + 1
+  }
+  while i < sz {
+    let e = dec.pool32[(tmp_base + i) & tm]
+    let low: u64 = (e & 15) as u64
+    let sym: usize = (e >> 4) as usize
+    let cl = dec.pool64[(sym & 1023) & pm]
+    dec.pool64[(base + i) & pm] = cl | low
+    i = i + 1
+  }
+}
+
+// Fuse a temporary 8-bit-root distance table `pool32[tmp_base..tmp_base+sz]` into `pool64[base..base+sz]` with ABSOLUTE subtable links.
+@noinline
+fn fuse_dist_table_8(
+  inout dec: BrotliDecoder,
+  tmp_base: usize,
+  sz: usize,
+  npostfix: u64,
+  ndirect: u64,
+  base: usize,
+) {
+  if dec.pool32.len == 0 || dec.pool64.len == 0 {
+    return
+  }
+  let tm = dec.pool32.len - 1
+  let pm = dec.pool64.len - 1
+  let pmask: u64 = (1 << npostfix) - 1
+  let mut i: usize = 0
+  if npostfix == 0 {
+    while i < 256 {
+      let e = dec.pool32[(tmp_base + i) & tm]
+      let low: u64 = (e & 15) as u64
+      if low > 8 {
+        let abs_sub: u64 = (base + ((e >> 4) as usize)) as u64
+        dec.pool64[(base + i) & pm] = (abs_sub << 4) | low
+      } else {
+        let dc: u64 = (e >> 4) as u64
+        if dc >= 16 + ndirect {
+          let hc = dc - ndirect - 16
+          let nb = 1 + (hc >> 1)
+          let dbase = (((2 + (hc & 1)) << nb) - 4) + ndirect + 1
+          dec.pool64[(base + i) & pm] = (dbase << 18) | (nb << 5) | low
+        } else if dc >= 16 {
+          dec.pool64[(base + i) & pm] = ((dc - 15) << 18) | low
+        } else {
+          let mut roff: u64 = 0
+          let mut push: u64 = 1
+          let mut dp3: u64 = 3
+          if dc == 0 {
+            push = 0
+          } else if dc < 4 {
+            roff = dc
+          } else {
+            let idx = select(dc < 10, dc - 4, dc - 10)
+            roff = select(dc < 10, 0, 1)
+            if idx == 0 { dp3 = 2 }
+            else if idx == 1 { dp3 = 4 }
+            else if idx == 2 { dp3 = 1 }
+            else if idx == 3 { dp3 = 5 }
+            else if idx == 4 { dp3 = 0 }
+            else { dp3 = 6 }
+          }
+          dec.pool64[(base + i) & pm] = (dp3 << 8) | (push << 7) | (roff << 5) | 16 | low
+        }
+      }
+      i = i + 1
+    }
+    while i < sz {
+      let e = dec.pool32[(tmp_base + i) & tm]
+      let low: u64 = (e & 15) as u64
+      let dc: u64 = (e >> 4) as u64
+      if dc >= 16 + ndirect {
+        let hc = dc - ndirect - 16
+        let nb = 1 + (hc >> 1)
+        let dbase = (((2 + (hc & 1)) << nb) - 4) + ndirect + 1
+        dec.pool64[(base + i) & pm] = (dbase << 18) | (nb << 5) | low
+      } else if dc >= 16 {
+        dec.pool64[(base + i) & pm] = ((dc - 15) << 18) | low
+      } else {
+        let mut roff: u64 = 0
+        let mut push: u64 = 1
+        let mut dp3: u64 = 3
+        if dc == 0 {
+          push = 0
+        } else if dc < 4 {
+          roff = dc
+        } else {
+          let idx = select(dc < 10, dc - 4, dc - 10)
+          roff = select(dc < 10, 0, 1)
+          if idx == 0 { dp3 = 2 }
+          else if idx == 1 { dp3 = 4 }
+          else if idx == 2 { dp3 = 1 }
+          else if idx == 3 { dp3 = 5 }
+          else if idx == 4 { dp3 = 0 }
+          else { dp3 = 6 }
+        }
+        dec.pool64[(base + i) & pm] = (dp3 << 8) | (push << 7) | (roff << 5) | 16 | low
+      }
+      i = i + 1
+    }
+    return
+  }
+  while i < sz {
+    let e = dec.pool32[(tmp_base + i) & tm]
+    let low: u64 = (e & 15) as u64
+    if i < 256 && low > 8 {
+      let abs_sub: u64 = (base + ((e >> 4) as usize)) as u64
+      dec.pool64[(base + i) & pm] = (abs_sub << 4) | low
+    } else {
+      let dc: u64 = (e >> 4) as u64
+      if dc < 16 {
+        let mut roff: u64 = 0
+        let mut push: u64 = 1
+        let mut dp3: u64 = 3
+        if dc == 0 {
+          roff = 0
+          push = 0
+          dp3 = 3
+        } else if dc < 4 {
+          roff = dc
+          dp3 = 3
+        } else {
+          let idx = select(dc < 10, dc - 4, dc - 10)
+          roff = select(dc < 10, 0, 1)
+          if idx == 0 { dp3 = 2 }
+          else if idx == 1 { dp3 = 4 }
+          else if idx == 2 { dp3 = 1 }
+          else if idx == 3 { dp3 = 5 }
+          else if idx == 4 { dp3 = 0 }
+          else { dp3 = 6 }
+        }
+        dec.pool64[(base + i) & pm] = (dp3 << 8) | (push << 7) | (roff << 5) | 16 | low
+      } else if dc < 16 + ndirect {
+        let dbase = dc - 15
+        dec.pool64[(base + i) & pm] = (dbase << 18) | low
+      } else {
+        let adj = dc - ndirect - 16
+        let hc = adj >> npostfix
+        let lc = adj & pmask
+        let nb = 1 + (hc >> 1)
+        let off = ((2 + (hc & 1)) << nb) - 4
+        let dbase = (off << npostfix) + lc + ndirect + 1
+        dec.pool64[(base + i) & pm] = (dbase << 18) | (nb << 5) | low
+      }
+    }
+    i = i + 1
+  }
+}
+
+@inline
+fn hdec16_br(src: Slice<u8>, inout br: BitReader, pool16: Slice<u16>, base: usize) -> usize {
+  if pool16.len == 0 || br.bl > 64 {
+    return 0
+  }
+  if br.bl < 15 {
+    br_refill(src, inout br)
+  }
+  let pm = pool16.len - 1
+  let e: usize = pool16[(base + ((br.bb & 255) as usize)) & pm] as usize
+  let low: u64 = (e & 15) as u64
+  if low <= 8 {
+    if br.bl < low {
+      br.bl = BROTLI_EOF_BITS
+      return 0
+    }
+    br.bb = br.bb >> low
+    br.bl = br.bl - low
+    return e >> 4
+  }
+  let extra = low - 8
+  let sub_idx: usize = base + (e >> 4) + (((br.bb >> 8) & ((1 << extra) - 1)) as usize)
+  let sub: usize = pool16[sub_idx & pm] as usize
+  let slen: u64 = (sub & 15) as u64
+  if br.bl < slen {
+    br.bl = BROTLI_EOF_BITS
+    return 0
+  }
+  br.bb = br.bb >> slen
+  br.bl = br.bl - slen
+  sub >> 4
+}
+
+@inline
+fn hdec32_br(src: Slice<u8>, inout br: BitReader, pool32: Slice<u32>, base: usize) -> usize {
+  if pool32.len == 0 || br.bl > 64 {
+    return 0
+  }
+  if br.bl < 15 {
+    br_refill(src, inout br)
+  }
+  let pm = pool32.len - 1
+  let e = pool32[(base + ((br.bb & 255) as usize)) & pm]
+  let low: u64 = (e & 15) as u64
+  if low <= 8 {
+    if br.bl < low {
+      br.bl = BROTLI_EOF_BITS
+      return 0
+    }
+    br.bb = br.bb >> low
+    br.bl = br.bl - low
+    return (e >> 4) as usize
+  }
+  let extra = low - 8
+  let sub_idx: usize = ((e >> 4) as usize) + (((br.bb >> 8) & ((1 << extra) - 1)) as usize)
+  let sub = pool32[sub_idx & pm]
+  let slen: u64 = (sub & 15) as u64
+  if br.bl < slen {
+    br.bl = BROTLI_EOF_BITS
+    return 0
+  }
+  br.bb = br.bb >> slen
+  br.bl = br.bl - slen
+  (sub >> 4) as usize
+}
+
+@inline
+fn hdec_cmd_br(src: Slice<u8>, inout br: BitReader, pool64: Slice<u64>, base: usize) -> u64 {
+  if pool64.len == 0 || br.bl > 64 {
+    return 0
+  }
+  if br.bl < 15 {
+    br_refill(src, inout br)
+  }
+  let pm = pool64.len - 1
+  let e = pool64[(base + ((br.bb & 1023) as usize)) & pm]
+  let low: u64 = e & 15
+  if low <= 10 {
+    if br.bl < low {
+      br.bl = BROTLI_EOF_BITS
+      return 0
+    }
+    br.bb = br.bb >> low
+    br.bl = br.bl - low
+    return e
+  }
+  let extra = low - 10
+  let sub_idx: usize = ((e >> 4) as usize) + (((br.bb >> 10) & ((1 << extra) - 1)) as usize)
+  let sub = pool64[sub_idx & pm]
+  let slen = sub & 15
+  if br.bl < slen {
+    br.bl = BROTLI_EOF_BITS
+    return 0
+  }
+  br.bb = br.bb >> slen
+  br.bl = br.bl - slen
+  sub
+}
+
+@inline
+fn hdec_dist_br(src: Slice<u8>, inout br: BitReader, pool64: Slice<u64>, base: usize) -> u64 {
+  if pool64.len == 0 || br.bl > 64 {
+    return 0
+  }
+  if br.bl < 15 {
+    br_refill(src, inout br)
+  }
+  let pm = pool64.len - 1
+  let e = pool64[(base + ((br.bb & 255) as usize)) & pm]
+  let low: u64 = e & 15
+  if low <= 8 {
+    if br.bl < low {
+      br.bl = BROTLI_EOF_BITS
+      return 0
+    }
+    br.bb = br.bb >> low
+    br.bl = br.bl - low
+    return e
+  }
+  let extra = low - 8
+  let sub_idx: usize = ((e >> 4) as usize) + (((br.bb >> 8) & ((1 << extra) - 1)) as usize)
+  let sub = pool64[sub_idx & pm]
+  let slen = sub & 15
+  if br.bl < slen {
+    br.bl = BROTLI_EOF_BITS
+    return 0
+  }
+  br.bb = br.bb >> slen
+  br.bl = br.bl - slen
+  sub
+}
+
+@inline
+fn read_ntypes(src: Slice<u8>, inout br: BitReader) -> usize {
+  if br_take(src, inout br, 1) == 0 {
+    return 1
+  }
+  let n = br_take(src, inout br, 3)
+  if n == 0 {
+    return 2
+  }
+  ((1 << n) + 1 + br_take(src, inout br, n)) as usize
+}
+
+@inline
+fn read_wbits(src: Slice<u8>, inout br: BitReader) -> usize {
+  if br_take(src, inout br, 1) == 0 {
+    return 16
+  }
+  let n = br_take(src, inout br, 3)
+  if n != 0 {
+    return (17 + n) as usize
+  }
+  let m = br_take(src, inout br, 3)
+  if m == 1 {
+    return 0
+  }
+  if m != 0 {
+    return (8 + m) as usize
+  }
+  17
+}
+
+@noinline
+fn read_context_map(
+  src: Slice<u8>,
+  inout br: BitReader,
+  size: usize,
+  ntrees: usize,
+  inout dec: BrotliDecoder,
+  out_base: usize,
+) -> bool {
+  if dec.meta32.len == 0 || dec.pool32.len == 0 {
+    return false
+  }
+  let om = dec.meta32.len - 1
+  for i in 0..size {
+    dec.meta32[(out_base + i) & om] = 0
+  }
+  if ntrees <= 1 {
+    return true
+  }
+  let mut rlemax: usize = 0
+  if br_take(src, inout br, 1) != 0 {
+    rlemax = (br_take(src, inout br, 4) + 1) as usize
+  }
+  let sz = read_prefix_code_u32(src, inout br, ntrees + rlemax, 8, true, inout dec, 256)
+  if sz == 0 {
+    return false
+  }
+  let mut written: usize = 0
+  while written < size {
+    let sym = hdec32_br(src, inout br, dec.pool32.as_slice(), 256)
+    if br.bl > 64 {
+      return false
+    }
+    if sym == 0 {
+      written = written + 1
+    } else if sym <= rlemax {
+      let reps: usize = ((1 << sym) + br_take(src, inout br, sym as u64)) as usize
+      if written + reps > size {
+        return false
+      }
+      written = written + reps
+    } else {
+      let val = sym - rlemax
+      if val >= ntrees {
+        return false
+      }
+      dec.meta32[(out_base + written) & om] = val as u32
+      written = written + 1
+    }
+  }
+  if br_take(src, inout br, 1) == 1 {
+    let mut mtf: [256]u32 = [0; 256]
+    for i in 0..256 {
+      mtf[i & 255] = i as u32
+    }
+    for k in 0..size {
+      let index: usize = (dec.meta32[(out_base + k) & om] as usize) & 255
+      let value = mtf[index & 255]
+      dec.meta32[(out_base + k) & om] = value
+      let mut j = index
+      while j > 0 {
+        mtf[j & 255] = mtf[(j - 1) & 255]
+        j = j - 1
+      }
+      mtf[0] = value
+    }
+  }
+  true
+}
+
+// Builds a 1024-u16 (2 KB!) fused UTF-8 context table into `pool16[ctx_base..ctx_base+1024]`.
+// Each u16 entry packs:
+//   [15..2] = loff >> 4 (16-entry aligned literal table offset in pool16; covers up to 262,144 u16s!)
+//   [1..0]  = next_c2 = lut1(b) in {0, 1, 2, 3}
+@noinline
+fn build_utf8_ctx_tbl(
+  inout dec: BrotliDecoder,
+  cmap_row_off: usize,
+  ctx_base: usize,
+) {
+  if dec.static32.len == 0 || dec.meta32.len == 0 || dec.pool16.len == 0 {
+    return
+  }
+  let s32m = dec.static32.len - 1
+  let mm = dec.meta32.len - 1
+  let pm = dec.pool16.len - 1
+  for b in 0..256 {
+    let lu = dec.static32[b & s32m]
+    let c1: usize = (lu & 63) as usize
+    let n2: u32 = (lu >> 8) & 3
+    dec.pool16[(ctx_base + b) & pm] = ((dec.meta32[(cmap_row_off + c1) & mm] >> 2) | n2) as u16
+    dec.pool16[(ctx_base + b + 256) & pm] = ((dec.meta32[(cmap_row_off + ((c1 | 1) & 63)) & mm] >> 2) | n2) as u16
+    dec.pool16[(ctx_base + b + 512) & pm] = ((dec.meta32[(cmap_row_off + ((c1 | 2) & 63)) & mm] >> 2) | n2) as u16
+    dec.pool16[(ctx_base + b + 768) & pm] = ((dec.meta32[(cmap_row_off + ((c1 | 3) & 63)) & mm] >> 2) | n2) as u16
+  }
+}
+
+@inline
+fn ferment_at(inout dst: Buf<u8>, w_end: usize, pos: usize) -> usize {
+  let dlen = dst.len
+  if pos >= dlen {
+    return 1
+  }
+  let c = dst[pos]
+  if c < 192 {
+    if c >= 97 && c <= 122 {
+      dst[pos] = c ^ 32
+    }
+    return 1
+  }
+  if c < 224 {
+    if pos + 1 < w_end && pos + 1 < dlen {
+      dst[pos + 1] = dst[pos + 1] ^ 32
+    }
+    return 2
+  }
+  if pos + 2 < w_end && pos + 2 < dlen {
+    dst[pos + 2] = dst[pos + 2] ^ 5
+  }
+  3
+}
+
+@noinline
+fn decode_dict_word(
+  dict: Slice<u8>,
+  static32: Slice<u32>,
+  inout dst: Buf<u8>,
+  pos: usize,
+  dist: usize,
+  maxdist: usize,
+  clen: usize,
+  rem_mb: usize,
+) -> usize {
+  if clen < 4 || clen > 24 || static32.len == 0 || dict.len == 0 || dst.len == 0 {
+    return 0
+  }
+  if dict.len < 122784 {
+    return 0
+  }
+  let word_id = dist - maxdist - 1
+  let bits = brotli_dict_bits(clen)
+  if bits == 0 {
+    return 0
+  }
+  let transform = word_id >> bits
+  if transform >= 121 {
+    return 0
+  }
+  let off = brotli_dict_off(clen) + (word_id & ((1 << bits) - 1)) * clen
+  let dlen = dst.len
+  let dmask = dst.len - 1
+  let dict_m = dict.len - 1
+  if transform == 0 {
+    if clen > rem_mb || pos + clen > dlen || off + clen > dict.len {
+      return 0
+    }
+    let om = pos & 0x7fffffff
+    let sm = off & 0x7fffffff
+    if clen <= 16 && om + 16 <= dlen && sm + 16 <= dict.len {
+      u8x16::load(dict, sm).store(dst, om)
+      return clen
+    }
+    let mut ri: usize = 0
+    while ri + 8 <= clen {
+      let di = (pos + ri) & 0x7fffffff
+      let si = (off + ri) & 0x7fffffff
+      if di + 8 <= dlen && si + 8 <= dict.len {
+        dst.store_u64_le(di, dict.load_u64_le(si))
+        ri = ri + 8
+        continue
+      }
+      break
+    }
+    while ri < clen {
+      dst[(pos + ri) & dmask] = dict[(off + ri) & dict_m]
+      ri = ri + 1
+    }
+    return clen
+  }
+  let tr_str = brotli_tr_str()
+  let s32m = static32.len - 1
+  let sp = static32[(768 + transform) & s32m]
+  let kind: usize = (sp & 31) as usize
+  let pbase: usize = ((sp >> 5) & 511) as usize
+  let plen: usize = ((sp >> 14) & 7) as usize
+  let sbase: usize = ((sp >> 17) & 511) as usize
+  let slen: usize = ((sp >> 26) & 15) as usize
+  let omit_first: usize = select(kind >= 3 && kind <= 11, kind - 2, 0)
+  let omit_last: usize = select(kind >= 12 && kind <= 20, kind - 11, 0)
+  let end_w: usize = select(omit_last < clen, clen - omit_last, 0)
+  let from_w: usize = select(omit_first < end_w, omit_first, end_w)
+  let n = end_w - from_w
+  let add = plen + n + slen
+  if add > rem_mb || pos + add > dlen || off + clen > dict.len {
+    return 0
+  }
+  let mut out_i = pos
+  let mut pi: usize = 0
+  while pi < plen {
+    let si = pbase + pi
+    if si < tr_str.len {
+      dst[out_i & dmask] = tr_str[si]
+    }
+    out_i = out_i + 1
+    pi = pi + 1
+  }
+  let w_start = out_i
+  let mut wi: usize = 0
+  while wi < n {
+    dst[out_i & dmask] = dict[(off + from_w + wi) & dict_m]
+    out_i = out_i + 1
+    wi = wi + 1
+  }
+  if n > 0 && (kind == 1 || kind == 2) {
+    let w_end = w_start + n
+    if kind == 1 {
+      let _ = ferment_at(inout dst, w_end, w_start)
+    } else {
+      let mut fi = w_start
+      while fi < w_end {
+        fi = fi + ferment_at(inout dst, w_end, fi)
+      }
+    }
+  }
+  let mut si_k: usize = 0
+  while si_k < slen {
+    let si = sbase + si_k
+    if si < tr_str.len {
+      dst[out_i & dmask] = tr_str[si]
+    }
+    out_i = out_i + 1
+    si_k = si_k + 1
+  }
+  add
+}
+
+@noinline
+fn copy_match_cold(inout dst: Buf<u8>, pos: usize, dist: usize, len: usize) {
+  let dlen = dst.len
+  if dist == 0 || dist > pos || pos + len > dlen {
+    return
+  }
+  let end = pos + len
+  let mut op = pos
+  let mut mp = pos - dist
+  if dist >= 16 {
+    if Target.simd_bits() >= 256 {
+      let lanes = u8xN::lanes()
+      if dist >= lanes {
+        while op < end {
+          let om = op & 0x7fffffff
+          let mm = mp & 0x7fffffff
+          if om + lanes <= dlen && mm + lanes <= dlen {
+            if om + lanes <= end {
+              u8xN::load(dst, mm).store(dst, om)
+              op = om + lanes
+              mp = mm + lanes
+              continue
+            }
+          }
+          break
+        }
+      }
+    }
+    while op + 16 <= end {
+      let om = op & 0x7fffffff
+      let mm = mp & 0x7fffffff
+      if om + 16 <= dlen && mm + 16 <= dlen {
+        u8x16::load(dst, mm).store(dst, om)
+        op = om + 16
+        mp = mm + 16
+        continue
+      }
+      break
+    }
+  } else if dist == 1 {
+    if mp < dlen {
+      let b = dst[mp]
+      let v = u8x16::splat(b)
+      while op + 16 <= end {
+        let om = op & 0x7fffffff
+        if om + 16 <= dlen {
+          v.store(dst, om)
+          op = om + 16
+          continue
+        }
+        break
+      }
+      while op < end && op < dlen {
+        dst[op] = b
+        op = op + 1
+      }
+      return
+    }
+  } else if dist >= 8 {
+    while op + 8 <= end {
+      let om = op & 0x7fffffff
+      let mm = mp & 0x7fffffff
+      if om + 8 <= dlen && mm + 8 <= dlen {
+        let w = dst.load_u64_le(mm)
+        dst.store_u64_le(om, w)
+        op = om + 8
+        mp = mm + 8
+        continue
+      }
+      break
+    }
+  }
+  while op < end && op < dlen && mp < dlen {
+    dst[op] = dst[mp]
+    op = op + 1
+    mp = mp + 1
+  }
+}
+
+// ULTRA-FAST LEAF DECODER (v21-ARM64): Overlapped `peek_bp` + `d01`/`d23` + 3x lit + native `u16`!
+@noinline
+fn decode_fast_utf8_arm64(
+  src: Slice<u8>,
+  pool16: Slice<u16>,
+  pool64: Slice<u64>,
+  inout dst: Buf<u8>,
+  inout st: DecState,
+) {
+  if pool16.len == 0 || pool64.len == 0 || dst.len == 0 {
+    return
+  }
+  let src_len = src.len
+  if src_len < 32 || dst.len < 128 || src_len > 0x0ffe0000 || dst.len > 0x7ffe0000 {
+    return
+  }
+  let p16m = pool16.len - 1
+  let p64m = pool64.len - 1
+
+  let mut pos: usize = st.pos & 0x7fffffff
+  let ip_in = st.ip
+  let bl_in = st.bl as usize
+  if (ip_in << 3) < bl_in {
+    return
+  }
+  let mut bp: usize = (ip_in << 3) - bl_in
+  st.src_lim_b = (src_len - 24) << 3
+
+  let mut d01: u64 = ((st.d1 as u64) << 32) | (st.d0 as u64)
+  let mut d23: u64 = ((st.d3 as u64) << 32) | (st.d2 as u64)
+
+  let rem_mb: usize = st.mlen - st.made
+  let mlen_end: usize = pos + rem_mb
+  let dst_safe: usize = dst.len - 128
+  st.pos_lim = select(mlen_end < dst_safe, mlen_end, dst_safe)
+  let b_init: usize = select(st.iblk_cnt < st.dblk_cnt, st.iblk_cnt, st.dblk_cnt)
+  st.budget_init = b_init
+  let mut rem_cmds: usize = b_init
+  if pos < 2 || pos >= st.pos_lim || bp > st.src_lim_b || rem_cmds == 0 {
+    return
+  }
+
+  let bi0_raw = bp >> 3
+  let bi0 = bi0_raw & 0x7fffffff
+  let mut bb: u64 = 0
+  if bi0 + 8 <= src_len {
+    bb = src.load_u64_le(bi0) >> ((bp & 7) as u64)
+  } else {
+    return
+  }
+
+  while rem_cmds > 0 {
+    if bp > st.src_lim_b {
+      break
+    }
+    if pos >= st.pos_lim {
+      break
+    }
+
+    let c_idx: usize = st.c_base + ((bb & 1023) as usize)
+    let root = pool64[c_idx & p64m]
+    let bi_cr = bp >> 3
+    let bi_c = bi_cr & 0x7fffffff
+    if bi_c + 8 <= src_len {
+      bb = src.load_u64_le(bi_c) >> ((bp & 7) as u64)
+    } else {
+      break
+    }
+    let cl0 = root & 15
+    let mut pack = root
+    if cl0 > 10 {
+      let cmask: u64 = (1 << (cl0 - 10)) - 1
+      let c_sub_off: usize = (root >> 4) as usize
+      pack = pool64[(c_sub_off + (((bb >> 10) & cmask) as usize)) & p64m]
+    }
+    let cl = pack & 15
+    bb = bb >> cl
+    let iex = (pack >> 9) & 31
+    let ioff: usize = ((pack >> 16) & 0xffff) as usize
+    let ilen: usize = ioff + ((bb & ((1 << iex) - 1)) as usize)
+    bb = bb >> iex
+    bp = bp + ((cl + iex) as usize)
+    if (pack & (1 << 15)) != 0 {
+      let bi_mr = bp >> 3
+      let bi_m = bi_mr & 0x7fffffff
+      if bi_m + 8 <= src_len {
+        bb = src.load_u64_le(bi_m) >> ((bp & 7) as u64)
+      } else {
+        break
+      }
+    }
+    let cex = (pack >> 4) & 31
+    let coff: usize = ((pack >> 32) & 0xffff) as usize
+    let mut clen: usize = coff + ((bb & ((1 << cex) - 1)) as usize)
+    bb = bb >> cex
+    bp = bp + (cex as usize)
+    let mut dtag: u64 = (pack >> 48) & 7
+    rem_cmds = rem_cmds - 1
+
+    if ilen > 0 {
+      let lcnt = st.lblk_cnt
+      let end_l = pos + ilen
+      let mut lit_ok = true
+      if ilen > lcnt { lit_ok = false }
+      if end_l >= st.pos_lim { lit_ok = false }
+      if (bp >> 3) + (ilen << 1) + 16 > src_len { lit_ok = false }
+      if !lit_ok {
+        st.dblk_cnt = st.dblk_cnt + 1
+        st.pending = 1
+        st.p_ilen = ilen
+        st.p_clen = clen
+        st.p_dtag = dtag
+        break
+      }
+      st.lblk_cnt = lcnt - ilen
+      st.p_clen = clen
+      st.p_dtag = dtag
+      st.d01 = d01
+      st.d23 = d23
+      st.rem_cmds = rem_cmds
+
+      let ctx_base = st.ctx_base
+      let dmask_init = dst.len - 1
+      let mut prev_ch: usize = dst[(pos - 1) & dmask_init] as usize
+      let p2_b: usize = dst[(pos - 2) & dmask_init] as usize
+      let mut ctx_row: usize = ctx_base + (((pool16[(ctx_base + p2_b) & p16m] as usize) & 3) << 8)
+
+      while pos + 3 <= end_l {
+        let bi_lr = bp >> 3
+        let bi_l = bi_lr & 0x7fffffff
+        if bi_l + 8 <= src_len {
+          bb = src.load_u64_le(bi_l) >> ((bp & 7) as u64)
+        } else {
+          break
+        }
+        let ce1: usize = pool16[(ctx_row + prev_ch) & p16m] as usize
+        let loff1: usize = (ce1 >> 2) << 4
+        ctx_row = ctx_base + ((ce1 & 3) << 8)
+        let le1: usize = pool16[(loff1 + ((bb & 255) as usize)) & p16m] as usize
+        let mut ll1: u64 = (le1 & 15) as u64
+        let mut ch1: usize = le1 >> 4
+        if ll1 > 8 {
+          let lm1: u64 = (1 << (ll1 - 8)) - 1
+          let sub1: usize = pool16[(loff1 + ch1 + (((bb >> 8) & lm1) as usize)) & p16m] as usize
+          ll1 = (sub1 & 15) as u64
+          ch1 = sub1 >> 4
+        }
+        bb = bb >> ll1
+        bp = bp + (ll1 as usize)
+        let mut w3: u64 = ch1 as u64
+
+        let ce2: usize = pool16[(ctx_row + ch1) & p16m] as usize
+        let loff2: usize = (ce2 >> 2) << 4
+        ctx_row = ctx_base + ((ce2 & 3) << 8)
+        let le2: usize = pool16[(loff2 + ((bb & 255) as usize)) & p16m] as usize
+        let mut ll2: u64 = (le2 & 15) as u64
+        let mut ch2: usize = le2 >> 4
+        if ll2 > 8 {
+          let lm2: u64 = (1 << (ll2 - 8)) - 1
+          let sub2: usize = pool16[(loff2 + ch2 + (((bb >> 8) & lm2) as usize)) & p16m] as usize
+          ll2 = (sub2 & 15) as u64
+          ch2 = sub2 >> 4
+        }
+        bb = bb >> ll2
+        bp = bp + (ll2 as usize)
+        w3 = w3 | ((ch2 as u64) << 8)
+
+        let ce3: usize = pool16[(ctx_row + ch2) & p16m] as usize
+        let loff3: usize = (ce3 >> 2) << 4
+        ctx_row = ctx_base + ((ce3 & 3) << 8)
+        let le3: usize = pool16[(loff3 + ((bb & 255) as usize)) & p16m] as usize
+        let mut ll3: u64 = (le3 & 15) as u64
+        let mut ch3: usize = le3 >> 4
+        if ll3 > 8 {
+          let lm3: u64 = (1 << (ll3 - 8)) - 1
+          let sub3: usize = pool16[(loff3 + ch3 + (((bb >> 8) & lm3) as usize)) & p16m] as usize
+          ll3 = (sub3 & 15) as u64
+          ch3 = sub3 >> 4
+        }
+        bb = bb >> ll3
+        bp = bp + (ll3 as usize)
+        w3 = w3 | ((ch3 as u64) << 16)
+        let pm = pos & 0x7fffffff
+        if pm + 8 <= dst.len {
+          dst.store_u64_le(pm, w3)
+        }
+        pos = pos + 3
+        prev_ch = ch3
+      }
+      if pos < end_l {
+        let bi_tr = bp >> 3
+        let bi_t = bi_tr & 0x7fffffff
+        if bi_t + 8 <= src_len {
+          bb = src.load_u64_le(bi_t) >> ((bp & 7) as u64)
+        }
+        let dmask_t = dst.len - 1
+        while pos < end_l {
+          let ce: usize = pool16[(ctx_row + prev_ch) & p16m] as usize
+          let loff: usize = (ce >> 2) << 4
+          ctx_row = ctx_base + ((ce & 3) << 8)
+          let le0: usize = pool16[(loff + ((bb & 255) as usize)) & p16m] as usize
+          let mut ll: u64 = (le0 & 15) as u64
+          let mut ch: usize = le0 >> 4
+          if ll > 8 {
+            let lm: u64 = (1 << (ll - 8)) - 1
+            let sub: usize = pool16[(loff + ch + (((bb >> 8) & lm) as usize)) & p16m] as usize
+            ll = (sub & 15) as u64
+            ch = sub >> 4
+          }
+          bb = bb >> ll
+          bp = bp + (ll as usize)
+          dst[pos & dmask_t] = ch as u8
+          pos = pos + 1
+          prev_ch = ch
+        }
+      }
+      clen = st.p_clen
+      dtag = st.p_dtag
+      d01 = st.d01
+      d23 = st.d23
+      rem_cmds = st.rem_cmds
+    }
+
+    let mut dist: usize = 0
+    let mut push_d: usize = 0
+    if dtag != 0 {
+      let d_idx: usize = st.d_off0 + ((bb & 255) as usize)
+      let de0 = pool64[d_idx & p64m]
+      let bi_dr = bp >> 3
+      let bi_d = bi_dr & 0x7fffffff
+      if bi_d + 8 <= src_len {
+        bb = src.load_u64_le(bi_d) >> ((bp & 7) as u64)
+      } else {
+        st.dblk_cnt = st.dblk_cnt + 1
+        st.pending = 2
+        st.p_clen = clen
+        st.p_dtag = dtag
+        break
+      }
+      let dl0 = de0 & 15
+      let mut de = de0
+      if dl0 > 8 {
+        let dmask_l: u64 = (1 << (dl0 - 8)) - 1
+        let dsub_off: usize = (de0 >> 4) as usize
+        de = pool64[(dsub_off + (((bb >> 8) & dmask_l) as usize)) & p64m]
+      }
+      let dl = de & 15
+      bb = bb >> dl
+      if (de & 16) == 0 {
+        let nb = (de >> 5) & 31
+        let extra = bb & ((1 << nb) - 1)
+        bb = bb >> nb
+        bp = bp + ((dl + nb) as usize)
+        dist = ((de >> 18) + extra) as usize
+        push_d = 1
+      } else {
+        bp = bp + (dl as usize)
+        let roff: usize = ((de >> 5) & 3) as usize
+        push_d = ((de >> 7) & 1) as usize
+        let dp3: usize = ((de >> 8) & 7) as usize
+        let mut bv: usize = (d01 & 0xffffffff) as usize
+        if roff == 1 { bv = (d01 >> 32) as usize }
+        else if roff == 2 { bv = (d23 & 0xffffffff) as usize }
+        else if roff == 3 { bv = (d23 >> 32) as usize }
+        if bv + dp3 <= 3 {
+          st.pending = 4
+          st.p_clen = clen
+          st.p_dist = 0
+          st.p_push = push_d as u64
+          break
+        }
+        dist = bv + dp3 - 3
+      }
+    } else {
+      st.dblk_cnt = st.dblk_cnt + 1
+      dist = (d01 & 0xffffffff) as usize
+    }
+
+    let win = st.window
+    let maxdist = select(pos < win, pos, win)
+    if dist > maxdist {
+      st.pending = 4
+      st.p_clen = clen
+      st.p_dist = dist
+      st.p_push = push_d as u64
+      break
+    }
+    if pos + clen > st.pos_lim {
+      st.pending = 3
+      st.p_clen = clen
+      st.p_dist = dist
+      st.p_push = push_d as u64
+      break
+    }
+    if push_d != 0 {
+      d23 = (d23 << 32) | (d01 >> 32)
+      d01 = (d01 << 32) | (dist as u64)
+    }
+
+    let mp = pos - dist
+    if dist >= 16 {
+      let dlen = dst.len
+      let om = pos & 0x7fffffff
+      let mm = mp & 0x7fffffff
+      if clen <= 16 {
+        if om + 16 <= dlen && mm + 16 <= dlen {
+          u8x16::load(dst, mm).store(dst, om)
+          pos = pos + clen
+          continue
+        }
+      }
+      if clen <= 32 {
+        if om + 32 <= dlen && mm + 32 <= dlen {
+          u8x16::load(dst, mm).store(dst, om)
+          u8x16::load(dst, mm + 16).store(dst, om + 16)
+          pos = pos + clen
+          continue
+        }
+      }
+      let end_m = pos + clen
+      let mut op_c = pos
+      let mut mp_c = mp
+      while op_c < end_m {
+        let om_c = op_c & 0x7fffffff
+        let mm_c = mp_c & 0x7fffffff
+        if om_c + 64 <= dlen && mm_c + 64 <= dlen {
+          u8x16::load(dst, mm_c).store(dst, om_c)
+          u8x16::load(dst, mm_c + 16).store(dst, om_c + 16)
+          u8x16::load(dst, mm_c + 32).store(dst, om_c + 32)
+          u8x16::load(dst, mm_c + 48).store(dst, om_c + 48)
+          op_c = om_c + 64
+          mp_c = mm_c + 64
+          continue
+        }
+        break
+      }
+      pos = end_m
+      continue
+    }
+    let dmask = dst.len - 1
+    let end_m = pos + clen
+    let mut op_c = pos
+    let mut mp_c = mp
+    while op_c < end_m {
+      dst[op_c & dmask] = dst[mp_c & dmask]
+      op_c = op_c + 1
+      mp_c = mp_c + 1
+    }
+    pos = end_m
+  }
+
+  let cmds_done = st.budget_init - rem_cmds
+  st.iblk_cnt = st.iblk_cnt - cmds_done
+  st.dblk_cnt = st.dblk_cnt - cmds_done
+  st.made = st.made + (pos - st.pos)
+  st.pos = pos
+  let ba = bp >> 3
+  let bo = (bp & 7) as u64
+  if bo == 0 {
+    st.ip = ba
+    st.bb = 0
+    st.bl = 0
+  } else if ba < src_len {
+    st.ip = ba + 1
+    st.bb = (src[ba] as u64) >> bo
+    st.bl = 8 - bo
+  } else {
+    st.ip = ba
+    st.bb = 0
+    st.bl = 0
+  }
+  st.d0 = (d01 & 0xffffffff) as usize
+  st.d1 = (d01 >> 32) as usize
+  st.d2 = (d23 & 0xffffffff) as usize
+  st.d3 = (d23 >> 32) as usize
+}
+
+// ULTRA-FAST LEAF DECODER (v21-x64): Pure x86-64 champion — `dring` + `rem_cmds` + native `u16` + overlapped `peek_bp`!
+@noinline
+fn decode_fast_utf8_x64(
+  src: Slice<u8>,
+  pool16: Slice<u16>,
+  pool64: Slice<u64>,
+  inout dst: Buf<u8>,
+  inout st: DecState,
+) {
+  if pool16.len == 0 || pool64.len == 0 || dst.len == 0 {
+    return
+  }
+  let src_len = src.len
+  if src_len < 32 || dst.len < 128 || src_len > 0x0ffe0000 || dst.len > 0x7ffe0000 {
+    return
+  }
+  let p16m = pool16.len - 1
+  let p64m = pool64.len - 1
+
+  let mut pos: usize = st.pos & 0x7fffffff
+  let ip_in = st.ip
+  let bl_in = st.bl as usize
+  if (ip_in << 3) < bl_in {
+    return
+  }
+  let mut bp: usize = (ip_in << 3) - bl_in
+  st.src_lim_b = (src_len - 24) << 3
+
+  let mut dring: [4]usize = [0; 4]
+  dring[0] = st.d3
+  dring[1] = st.d2
+  dring[2] = st.d1
+  dring[3] = st.d0
+  let mut didx: usize = 3
+
+  let rem_mb: usize = st.mlen - st.made
+  let mlen_end: usize = pos + rem_mb
+  let dst_safe: usize = dst.len - 128
+  st.pos_lim = select(mlen_end < dst_safe, mlen_end, dst_safe)
+  let b_init: usize = select(st.iblk_cnt < st.dblk_cnt, st.iblk_cnt, st.dblk_cnt)
+  st.budget_init = b_init
+  let mut rem_cmds: usize = b_init
+  if pos < 2 || pos >= st.pos_lim || bp > st.src_lim_b || rem_cmds == 0 {
+    return
+  }
+
+  let bi0_raw = bp >> 3
+  let bi0 = bi0_raw & 0x7fffffff
+  let mut bb: u64 = 0
+  if bi0 + 8 <= src_len {
+    bb = src.load_u64_le(bi0) >> ((bp & 7) as u64)
+  } else {
+    return
+  }
+
+  while rem_cmds > 0 {
+    if bp > st.src_lim_b {
+      break
+    }
+    if pos >= st.pos_lim {
+      break
+    }
+
+    let c_idx: usize = st.c_base + ((bb & 1023) as usize)
+    let root = pool64[c_idx & p64m]
+    let bi_cr = bp >> 3
+    let bi_c = bi_cr & 0x7fffffff
+    if bi_c + 8 <= src_len {
+      bb = src.load_u64_le(bi_c) >> ((bp & 7) as u64)
+    } else {
+      break
+    }
+    let cl0 = root & 15
+    let mut pack = root
+    if cl0 > 10 {
+      let cmask: u64 = (1 << (cl0 - 10)) - 1
+      let c_sub_off: usize = (root >> 4) as usize
+      pack = pool64[(c_sub_off + (((bb >> 10) & cmask) as usize)) & p64m]
+    }
+    let cl = pack & 15
+    bb = bb >> cl
+    let iex = (pack >> 9) & 31
+    let ioff: usize = ((pack >> 16) & 0xffff) as usize
+    let ilen: usize = ioff + ((bb & ((1 << iex) - 1)) as usize)
+    bb = bb >> iex
+    bp = bp + ((cl + iex) as usize)
+    if (pack & (1 << 15)) != 0 {
+      let bi_mr = bp >> 3
+      let bi_m = bi_mr & 0x7fffffff
+      if bi_m + 8 <= src_len {
+        bb = src.load_u64_le(bi_m) >> ((bp & 7) as u64)
+      } else {
+        break
+      }
+    }
+    let cex = (pack >> 4) & 31
+    let coff: usize = ((pack >> 32) & 0xffff) as usize
+    let mut clen: usize = coff + ((bb & ((1 << cex) - 1)) as usize)
+    bb = bb >> cex
+    bp = bp + (cex as usize)
+    let mut dtag: u64 = (pack >> 48) & 7
+    rem_cmds = rem_cmds - 1
+
+    if ilen > 0 {
+      let lcnt = st.lblk_cnt
+      let end_l = pos + ilen
+      let mut lit_ok = true
+      if ilen > lcnt { lit_ok = false }
+      if end_l >= st.pos_lim { lit_ok = false }
+      if (bp >> 3) + (ilen << 1) + 16 > src_len { lit_ok = false }
+      if !lit_ok {
+        st.dblk_cnt = st.dblk_cnt + 1
+        st.pending = 1
+        st.p_ilen = ilen
+        st.p_clen = clen
+        st.p_dtag = dtag
+        break
+      }
+      st.lblk_cnt = lcnt - ilen
+      st.p_clen = clen
+      st.p_dtag = dtag
+
+      let ctx_base = st.ctx_base
+      let dmask_l = dst.len - 1
+      let mut prev_ch: usize = dst[(pos - 1) & dmask_l] as usize
+      let p2_b: usize = dst[(pos - 2) & dmask_l] as usize
+      let mut ctx_row: usize = ctx_base + (((pool16[(ctx_base + p2_b) & p16m] as usize) & 3) << 8)
+
+      while pos < end_l {
+        let ce: usize = pool16[(ctx_row + prev_ch) & p16m] as usize
+        let loff: usize = (ce >> 2) << 4
+        ctx_row = ctx_base + ((ce & 3) << 8)
+        let le0: usize = pool16[(loff + ((bb & 255) as usize)) & p16m] as usize
+        let bi_lr = bp >> 3
+        let bi_l = bi_lr & 0x7fffffff
+        if bi_l + 8 <= src_len {
+          bb = src.load_u64_le(bi_l) >> ((bp & 7) as u64)
+        } else {
+          break
+        }
+        let mut ll: u64 = (le0 & 15) as u64
+        let mut ch: usize = le0 >> 4
+        if ll > 8 {
+          let lm: u64 = (1 << (ll - 8)) - 1
+          let sub: usize = pool16[(loff + ch + (((bb >> 8) & lm) as usize)) & p16m] as usize
+          ll = (sub & 15) as u64
+          ch = sub >> 4
+        }
+        bb = bb >> ll
+        bp = bp + (ll as usize)
+        dst[pos & dmask_l] = ch as u8
+        pos = pos + 1
+        prev_ch = ch
+      }
+      clen = st.p_clen
+      dtag = st.p_dtag
+    }
+
+    let mut dist: usize = 0
+    let mut push_d: usize = 0
+    if dtag != 0 {
+      let d_idx: usize = st.d_off0 + ((bb & 255) as usize)
+      let de0 = pool64[d_idx & p64m]
+      let bi_dr = bp >> 3
+      let bi_d = bi_dr & 0x7fffffff
+      if bi_d + 8 <= src_len {
+        bb = src.load_u64_le(bi_d) >> ((bp & 7) as u64)
+      } else {
+        st.dblk_cnt = st.dblk_cnt + 1
+        st.pending = 2
+        st.p_clen = clen
+        st.p_dtag = dtag
+        break
+      }
+      let dl0 = de0 & 15
+      let mut de = de0
+      if dl0 > 8 {
+        let dmask_l: u64 = (1 << (dl0 - 8)) - 1
+        let dsub_off: usize = (de0 >> 4) as usize
+        de = pool64[(dsub_off + (((bb >> 8) & dmask_l) as usize)) & p64m]
+      }
+      let dl = de & 15
+      bb = bb >> dl
+      if (de & 16) == 0 {
+        let nb = (de >> 5) & 31
+        let extra = bb & ((1 << nb) - 1)
+        bb = bb >> nb
+        bp = bp + ((dl + nb) as usize)
+        dist = ((de >> 18) + extra) as usize
+        push_d = 1
+      } else {
+        bp = bp + (dl as usize)
+        let roff: usize = ((de >> 5) & 3) as usize
+        push_d = ((de >> 7) & 1) as usize
+        let dp3: usize = ((de >> 8) & 7) as usize
+        let bv = dring[(didx - roff) & 3]
+        if bv + dp3 <= 3 {
+          st.pending = 4
+          st.p_clen = clen
+          st.p_dist = 0
+          st.p_push = push_d as u64
+          break
+        }
+        dist = bv + dp3 - 3
+      }
+    } else {
+      st.dblk_cnt = st.dblk_cnt + 1
+      dist = dring[didx & 3]
+    }
+
+    let win = st.window
+    let maxdist = select(pos < win, pos, win)
+    if dist > maxdist {
+      st.pending = 4
+      st.p_clen = clen
+      st.p_dist = dist
+      st.p_push = push_d as u64
+      break
+    }
+    if pos + clen > st.pos_lim {
+      st.pending = 3
+      st.p_clen = clen
+      st.p_dist = dist
+      st.p_push = push_d as u64
+      break
+    }
+    didx = didx + push_d
+    dring[didx & 3] = dist
+
+    let mp = pos - dist
+    if dist >= 16 {
+      let dlen = dst.len
+      let om = pos & 0x7fffffff
+      let mm = mp & 0x7fffffff
+      if clen <= 16 {
+        if om + 16 <= dlen && mm + 16 <= dlen {
+          u8x16::load(dst, mm).store(dst, om)
+          pos = pos + clen
+          continue
+        }
+      }
+      if Target.simd_bits() >= 256 {
+        let lanes = u8xN::lanes()
+        if dist >= lanes {
+          if clen <= lanes {
+            if om + lanes <= dlen && mm + lanes <= dlen {
+              u8xN::load(dst, mm).store(dst, om)
+              pos = pos + clen
+              continue
+            }
+          }
+          let end_m = pos + clen
+          let mut op_c = pos
+          let mut mp_c = mp
+          while op_c < end_m {
+            let om_c = op_c & 0x7fffffff
+            let mm_c = mp_c & 0x7fffffff
+            if om_c + lanes * 2 <= dlen && mm_c + lanes * 2 <= dlen {
+              u8xN::load(dst, mm_c).store(dst, om_c)
+              u8xN::load(dst, mm_c + lanes).store(dst, om_c + lanes)
+              op_c = om_c + lanes * 2
+              mp_c = mm_c + lanes * 2
+              continue
+            }
+            break
+          }
+          pos = end_m
+          continue
+        }
+      }
+      if clen <= 32 {
+        if om + 32 <= dlen && mm + 32 <= dlen {
+          u8x16::load(dst, mm).store(dst, om)
+          u8x16::load(dst, mm + 16).store(dst, om + 16)
+          pos = pos + clen
+          continue
+        }
+      }
+      let end_m = pos + clen
+      let mut op_c = pos
+      let mut mp_c = mp
+      while op_c < end_m {
+        let om_c = op_c & 0x7fffffff
+        let mm_c = mp_c & 0x7fffffff
+        if om_c + 64 <= dlen && mm_c + 64 <= dlen {
+          u8x16::load(dst, mm_c).store(dst, om_c)
+          u8x16::load(dst, mm_c + 16).store(dst, om_c + 16)
+          u8x16::load(dst, mm_c + 32).store(dst, om_c + 32)
+          u8x16::load(dst, mm_c + 48).store(dst, om_c + 48)
+          op_c = om_c + 64
+          mp_c = mm_c + 64
+          continue
+        }
+        break
+      }
+      pos = end_m
+      continue
+    }
+    let dmask = dst.len - 1
+    let end_m = pos + clen
+    let mut op_c = pos
+    let mut mp_c = mp
+    while op_c < end_m {
+      dst[op_c & dmask] = dst[mp_c & dmask]
+      op_c = op_c + 1
+      mp_c = mp_c + 1
+    }
+    pos = end_m
+  }
+
+  let cmds_done = st.budget_init - rem_cmds
+  st.iblk_cnt = st.iblk_cnt - cmds_done
+  st.dblk_cnt = st.dblk_cnt - cmds_done
+  st.made = st.made + (pos - st.pos)
+  st.pos = pos
+  let ba = bp >> 3
+  let bo = (bp & 7) as u64
+  if bo == 0 {
+    st.ip = ba
+    st.bb = 0
+    st.bl = 0
+  } else if ba < src_len {
+    st.ip = ba + 1
+    st.bb = (src[ba] as u64) >> bo
+    st.bl = 8 - bo
+  } else {
+    st.ip = ba
+    st.bb = 0
+    st.bl = 0
+  }
+  st.d0 = dring[didx & 3]
+  st.d1 = dring[(didx - 1) & 3]
+  st.d2 = dring[(didx - 2) & 3]
+  st.d3 = dring[(didx - 3) & 3]
+}
+
+// FAST LEAF DECODER for Uniform (single-tree) literal blocks (any d_uni, any npostfix)!
+// Zero context lookup or prev-byte loads — blazing speed on `-q 1`, JSON, binary, and uniform blocks!
+@noinline
+fn decode_fast_uni(
+  src: Slice<u8>,
+  pool16: Slice<u16>,
+  pool64: Slice<u64>,
+  inout dst: Buf<u8>,
+  inout st: DecState,
+) {
+  if pool16.len == 0 || pool64.len == 0 || dst.len == 0 {
+    return
+  }
+  let src_len = src.len
+  if src_len < 32 || dst.len < 128 || src_len > 0x0ffe0000 || dst.len > 0x7ffe0000 {
+    return
+  }
+  let p16m = pool16.len - 1
+  let p64m = pool64.len - 1
+
+  let mut pos: usize = st.pos & 0x7fffffff
+  let ip_in = st.ip
+  let bl_in = st.bl as usize
+  if (ip_in << 3) < bl_in {
+    return
+  }
+  let mut bp: usize = (ip_in << 3) - bl_in
+  st.src_lim_b = (src_len - 24) << 3
+
+  let mut dring: [4]usize = [0; 4]
+  dring[0] = st.d3
+  dring[1] = st.d2
+  dring[2] = st.d1
+  dring[3] = st.d0
+  let mut didx: usize = 3
+
+  let rem_mb: usize = st.mlen - st.made
+  let mlen_end: usize = pos + rem_mb
+  let dst_safe: usize = dst.len - 128
+  st.pos_lim = select(mlen_end < dst_safe, mlen_end, dst_safe)
+  let b_init: usize = select(st.iblk_cnt < st.dblk_cnt, st.iblk_cnt, st.dblk_cnt)
+  st.budget_init = b_init
+  let mut rem_cmds: usize = b_init
+  if pos >= st.pos_lim || bp > st.src_lim_b || rem_cmds == 0 {
+    return
+  }
+
+  let bi0_raw = bp >> 3
+  let bi0 = bi0_raw & 0x7fffffff
+  let mut bb: u64 = 0
+  if bi0 + 8 <= src_len {
+    bb = src.load_u64_le(bi0) >> ((bp & 7) as u64)
+  } else {
+    return
+  }
+
+  while rem_cmds > 0 {
+    if bp > st.src_lim_b || pos >= st.pos_lim {
+      break
+    }
+
+    let root = pool64[(st.c_base + ((bb & 1023) as usize)) & p64m]
+    let bi_cr = bp >> 3
+    let bi_c = bi_cr & 0x7fffffff
+    if bi_c + 8 <= src_len {
+      bb = src.load_u64_le(bi_c) >> ((bp & 7) as u64)
+    } else {
+      break
+    }
+    let cl0 = root & 15
+    let mut pack = root
+    if cl0 > 10 {
+      let cmask: u64 = (1 << (cl0 - 10)) - 1
+      let c_sub_off: usize = (root >> 4) as usize
+      pack = pool64[(c_sub_off + (((bb >> 10) & cmask) as usize)) & p64m]
+    }
+    let cl = pack & 15
+    bb = bb >> cl
+    let iex = (pack >> 9) & 31
+    let ioff: usize = ((pack >> 16) & 0xffff) as usize
+    let ilen: usize = ioff + ((bb & ((1 << iex) - 1)) as usize)
+    bb = bb >> iex
+    bp = bp + ((cl + iex) as usize)
+    if (pack & (1 << 15)) != 0 {
+      let bi_mr = bp >> 3
+      let bi_m = bi_mr & 0x7fffffff
+      if bi_m + 8 <= src_len {
+        bb = src.load_u64_le(bi_m) >> ((bp & 7) as u64)
+      } else {
+        break
+      }
+    }
+    let cex = (pack >> 4) & 31
+    let coff: usize = ((pack >> 32) & 0xffff) as usize
+    let mut clen: usize = coff + ((bb & ((1 << cex) - 1)) as usize)
+    bb = bb >> cex
+    bp = bp + (cex as usize)
+    let mut dtag: u64 = (pack >> 48) & 7
+    rem_cmds = rem_cmds - 1
+
+    if ilen > 0 {
+      let lcnt = st.lblk_cnt
+      let end_l = pos + ilen
+      if ilen > lcnt || end_l >= st.pos_lim || (bp >> 3) + (ilen << 1) + 16 > src_len {
+        st.dblk_cnt = st.dblk_cnt + 1
+        st.pending = 1
+        st.p_ilen = ilen
+        st.p_clen = clen
+        st.p_dtag = dtag
+        break
+      }
+      st.lblk_cnt = lcnt - ilen
+      st.p_clen = clen
+      st.p_dtag = dtag
+
+      let loff = st.l_uni_off
+      let dmask_l = dst.len - 1
+      while pos < end_l {
+        let le0: usize = pool16[(loff + ((bb & 255) as usize)) & p16m] as usize
+        let bi_lr = bp >> 3
+        let bi_l = bi_lr & 0x7fffffff
+        if bi_l + 8 <= src_len {
+          bb = src.load_u64_le(bi_l) >> ((bp & 7) as u64)
+        } else {
+          break
+        }
+        let mut ll: u64 = (le0 & 15) as u64
+        let mut ch: usize = le0 >> 4
+        if ll > 8 {
+          let lm: u64 = (1 << (ll - 8)) - 1
+          let sub: usize = pool16[(loff + ch + (((bb >> 8) & lm) as usize)) & p16m] as usize
+          ll = (sub & 15) as u64
+          ch = sub >> 4
+        }
+        bb = bb >> ll
+        bp = bp + (ll as usize)
+        dst[pos & dmask_l] = ch as u8
+        pos = pos + 1
+      }
+      clen = st.p_clen
+      dtag = st.p_dtag
+    }
+
+    let mut dist: usize = 0
+    let mut push_d: usize = 0
+    if dtag != 0 {
+      let mut doff = st.d_off0
+      if st.d_uni == 0 {
+        let dc_i = (dtag - 1) & 3
+        if dc_i == 1 { doff = st.d_off1 }
+        else if dc_i == 2 { doff = st.d_off2 }
+        else if dc_i == 3 { doff = st.d_off3 }
+      }
+      let de0 = pool64[(doff + ((bb & 255) as usize)) & p64m]
+      let bi_dr = bp >> 3
+      let bi_d = bi_dr & 0x7fffffff
+      if bi_d + 8 <= src_len {
+        bb = src.load_u64_le(bi_d) >> ((bp & 7) as u64)
+      } else {
+        st.dblk_cnt = st.dblk_cnt + 1
+        st.pending = 2
+        st.p_clen = clen
+        st.p_dtag = dtag
+        break
+      }
+      let dl0 = de0 & 15
+      let mut de = de0
+      if dl0 > 8 {
+        let dmask_l: u64 = (1 << (dl0 - 8)) - 1
+        let dsub_off: usize = (de0 >> 4) as usize
+        de = pool64[(dsub_off + (((bb >> 8) & dmask_l) as usize)) & p64m]
+      }
+      let dl = de & 15
+      bb = bb >> dl
+      if (de & 16) == 0 {
+        let nb = (de >> 5) & 31
+        let extra = bb & ((1 << nb) - 1)
+        bb = bb >> nb
+        bp = bp + ((dl + nb) as usize)
+        dist = ((de >> 18) + (extra << st.npostfix)) as usize
+        push_d = 1
+      } else {
+        bp = bp + (dl as usize)
+        let roff: usize = ((de >> 5) & 3) as usize
+        push_d = ((de >> 7) & 1) as usize
+        let dp3: usize = ((de >> 8) & 7) as usize
+        let bv = dring[(didx - roff) & 3]
+        if bv + dp3 <= 3 {
+          st.pending = 4
+          st.p_clen = clen
+          st.p_dist = 0
+          st.p_push = push_d as u64
+          break
+        }
+        dist = bv + dp3 - 3
+      }
+    } else {
+      st.dblk_cnt = st.dblk_cnt + 1
+      dist = dring[didx & 3]
+    }
+
+    let win = st.window
+    let maxdist = select(pos < win, pos, win)
+    if dist > maxdist {
+      st.pending = 4
+      st.p_clen = clen
+      st.p_dist = dist
+      st.p_push = push_d as u64
+      break
+    }
+    if pos + clen > st.pos_lim {
+      st.pending = 3
+      st.p_clen = clen
+      st.p_dist = dist
+      st.p_push = push_d as u64
+      break
+    }
+    didx = didx + push_d
+    dring[didx & 3] = dist
+
+    let mp = pos - dist
+    if dist >= 16 {
+      let dlen = dst.len
+      let om = pos & 0x7fffffff
+      let mm = mp & 0x7fffffff
+      if clen <= 16 {
+        if om + 16 <= dlen && mm + 16 <= dlen {
+          u8x16::load(dst, mm).store(dst, om)
+          pos = pos + clen
+          continue
+        }
+      }
+      if Target.simd_bits() >= 256 {
+        let lanes = u8xN::lanes()
+        if dist >= lanes {
+          let end_m = pos + clen
+          let mut op_c = pos
+          let mut mp_c = mp
+          while op_c < end_m {
+            let om_c = op_c & 0x7fffffff
+            let mm_c = mp_c & 0x7fffffff
+            if om_c + lanes * 2 <= dlen && mm_c + lanes * 2 <= dlen {
+              u8xN::load(dst, mm_c).store(dst, om_c)
+              u8xN::load(dst, mm_c + lanes).store(dst, om_c + lanes)
+              op_c = om_c + lanes * 2
+              mp_c = mm_c + lanes * 2
+              continue
+            }
+            break
+          }
+          pos = end_m
+          continue
+        }
+      }
+      let end_m = pos + clen
+      let mut op_c = pos
+      let mut mp_c = mp
+      while op_c < end_m {
+        let om_c = op_c & 0x7fffffff
+        let mm_c = mp_c & 0x7fffffff
+        if om_c + 64 <= dlen && mm_c + 64 <= dlen {
+          u8x16::load(dst, mm_c).store(dst, om_c)
+          u8x16::load(dst, mm_c + 16).store(dst, om_c + 16)
+          u8x16::load(dst, mm_c + 32).store(dst, om_c + 32)
+          u8x16::load(dst, mm_c + 48).store(dst, om_c + 48)
+          op_c = om_c + 64
+          mp_c = mm_c + 64
+          continue
+        }
+        break
+      }
+      pos = end_m
+      continue
+    }
+    let dmask = dst.len - 1
+    let end_m = pos + clen
+    let mut op_c = pos
+    let mut mp_c = mp
+    while op_c < end_m {
+      dst[op_c & dmask] = dst[mp_c & dmask]
+      op_c = op_c + 1
+      mp_c = mp_c + 1
+    }
+    pos = end_m
+  }
+
+  let cmds_done = st.budget_init - rem_cmds
+  st.iblk_cnt = st.iblk_cnt - cmds_done
+  st.dblk_cnt = st.dblk_cnt - cmds_done
+  st.made = st.made + (pos - st.pos)
+  st.pos = pos
+  let ba = bp >> 3
+  let bo = (bp & 7) as u64
+  if bo == 0 {
+    st.ip = ba
+    st.bb = 0
+    st.bl = 0
+  } else if ba < src_len {
+    st.ip = ba + 1
+    st.bb = (src[ba] as u64) >> bo
+    st.bl = 8 - bo
+  } else {
+    st.ip = ba
+    st.bb = 0
+    st.bl = 0
+  }
+  st.d0 = dring[didx & 3]
+  st.d1 = dring[(didx - 1) & 3]
+  st.d2 = dring[(didx - 2) & 3]
+  st.d3 = dring[(didx - 3) & 3]
+}
+
+// FAST LEAF DECODER for ALL remaining modes: UTF-8 with non-uniform dist / npostfix>0 (common at -q 11!),
+// plus LSB6 (mode 0), MSB6 (mode 1), and Signed (mode 3)!
+@noinline
+fn decode_fast_gen(
+  src: Slice<u8>,
+  pool16: Slice<u16>,
+  pool64: Slice<u64>,
+  meta32: Slice<u32>,
+  static32: Slice<u32>,
+  inout dst: Buf<u8>,
+  inout st: DecState,
+) {
+  if pool16.len == 0 || pool64.len == 0 || meta32.len == 0 || static32.len == 0 || dst.len == 0 {
+    return
+  }
+  let src_len = src.len
+  if src_len < 32 || dst.len < 128 || src_len > 0x0ffe0000 || dst.len > 0x7ffe0000 {
+    return
+  }
+  let p16m = pool16.len - 1
+  let p64m = pool64.len - 1
+  let mm = meta32.len - 1
+  let s32m = static32.len - 1
+
+  let mut pos: usize = st.pos & 0x7fffffff
+  let ip_in = st.ip
+  let bl_in = st.bl as usize
+  if (ip_in << 3) < bl_in {
+    return
+  }
+  let mut bp: usize = (ip_in << 3) - bl_in
+  st.src_lim_b = (src_len - 24) << 3
+
+  let mut dring: [4]usize = [0; 4]
+  dring[0] = st.d3
+  dring[1] = st.d2
+  dring[2] = st.d1
+  dring[3] = st.d0
+  let mut didx: usize = 3
+
+  let rem_mb: usize = st.mlen - st.made
+  let mlen_end: usize = pos + rem_mb
+  let dst_safe: usize = dst.len - 128
+  st.pos_lim = select(mlen_end < dst_safe, mlen_end, dst_safe)
+  let b_init: usize = select(st.iblk_cnt < st.dblk_cnt, st.iblk_cnt, st.dblk_cnt)
+  st.budget_init = b_init
+  let mut rem_cmds: usize = b_init
+  if pos < 2 || pos >= st.pos_lim || bp > st.src_lim_b || rem_cmds == 0 {
+    return
+  }
+
+  let bi0_raw = bp >> 3
+  let bi0 = bi0_raw & 0x7fffffff
+  let mut bb: u64 = 0
+  if bi0 + 8 <= src_len {
+    bb = src.load_u64_le(bi0) >> ((bp & 7) as u64)
+  } else {
+    return
+  }
+
+  while rem_cmds > 0 {
+    if bp > st.src_lim_b || pos >= st.pos_lim {
+      break
+    }
+
+    let root = pool64[(st.c_base + ((bb & 1023) as usize)) & p64m]
+    let bi_cr = bp >> 3
+    let bi_c = bi_cr & 0x7fffffff
+    if bi_c + 8 <= src_len {
+      bb = src.load_u64_le(bi_c) >> ((bp & 7) as u64)
+    } else {
+      break
+    }
+    let cl0 = root & 15
+    let mut pack = root
+    if cl0 > 10 {
+      let cmask: u64 = (1 << (cl0 - 10)) - 1
+      let c_sub_off: usize = (root >> 4) as usize
+      pack = pool64[(c_sub_off + (((bb >> 10) & cmask) as usize)) & p64m]
+    }
+    let cl = pack & 15
+    bb = bb >> cl
+    let iex = (pack >> 9) & 31
+    let ioff: usize = ((pack >> 16) & 0xffff) as usize
+    let ilen: usize = ioff + ((bb & ((1 << iex) - 1)) as usize)
+    bb = bb >> iex
+    bp = bp + ((cl + iex) as usize)
+    if (pack & (1 << 15)) != 0 {
+      let bi_mr = bp >> 3
+      let bi_m = bi_mr & 0x7fffffff
+      if bi_m + 8 <= src_len {
+        bb = src.load_u64_le(bi_m) >> ((bp & 7) as u64)
+      } else {
+        break
+      }
+    }
+    let cex = (pack >> 4) & 31
+    let coff: usize = ((pack >> 32) & 0xffff) as usize
+    let mut clen: usize = coff + ((bb & ((1 << cex) - 1)) as usize)
+    bb = bb >> cex
+    bp = bp + (cex as usize)
+    let mut dtag: u64 = (pack >> 48) & 7
+    rem_cmds = rem_cmds - 1
+
+    if ilen > 0 {
+      let lcnt = st.lblk_cnt
+      let end_l = pos + ilen
+      if ilen > lcnt || end_l >= st.pos_lim || (bp >> 3) + (ilen << 1) + 16 > src_len {
+        st.dblk_cnt = st.dblk_cnt + 1
+        st.pending = 1
+        st.p_ilen = ilen
+        st.p_clen = clen
+        st.p_dtag = dtag
+        break
+      }
+      st.lblk_cnt = lcnt - ilen
+      st.p_clen = clen
+      st.p_dtag = dtag
+
+      let dmask_l = dst.len - 1
+      let lmode = st.l_mode
+      let mut prev_ch: usize = dst[(pos - 1) & dmask_l] as usize
+      let mut p2_b: usize = dst[(pos - 2) & dmask_l] as usize
+      if lmode == 2 && st.ctx_base != 0xffffffff {
+        let ctx_base = st.ctx_base
+        let mut c2s: usize = ((pool16[(ctx_base + p2_b) & p16m] as usize) & 3) << 8
+        while pos < end_l {
+          let ce: usize = pool16[(ctx_base + (c2s | prev_ch)) & p16m] as usize
+          let loff: usize = (ce >> 2) << 4
+          c2s = (ce & 3) << 8
+          let le0: usize = pool16[(loff + ((bb & 255) as usize)) & p16m] as usize
+          let bi_lr = bp >> 3
+          let bi_l = bi_lr & 0x7fffffff
+          if bi_l + 8 <= src_len {
+            bb = src.load_u64_le(bi_l) >> ((bp & 7) as u64)
+          } else {
+            break
+          }
+          let mut ll: u64 = (le0 & 15) as u64
+          let mut ch: usize = le0 >> 4
+          if ll > 8 {
+            let lm: u64 = (1 << (ll - 8)) - 1
+            let sub: usize = pool16[(loff + ch + (((bb >> 8) & lm) as usize)) & p16m] as usize
+            ll = (sub & 15) as u64
+            ch = sub >> 4
+          }
+          bb = bb >> ll
+          bp = bp + (ll as usize)
+          dst[pos & dmask_l] = ch as u8
+          pos = pos + 1
+          prev_ch = ch
+        }
+      } else {
+        let row = 20480 + (st.lblk_cur << 6)
+        while pos < end_l {
+          let mut cid: usize = 0
+          if lmode == 0 {
+            cid = prev_ch & 63
+          } else if lmode == 1 {
+            cid = prev_ch >> 2
+          } else if lmode == 2 {
+            cid = ((static32[prev_ch & s32m] & 63) | (static32[p2_b & s32m] >> 8)) as usize
+          } else {
+            cid = (((static32[(256 + prev_ch) & s32m] << 3) | static32[(256 + p2_b) & s32m]) & 63) as usize
+          }
+          let loff: usize = meta32[(row + cid) & mm] as usize
+          let le0: usize = pool16[(loff + ((bb & 255) as usize)) & p16m] as usize
+          let bi_lr = bp >> 3
+          let bi_l = bi_lr & 0x7fffffff
+          if bi_l + 8 <= src_len {
+            bb = src.load_u64_le(bi_l) >> ((bp & 7) as u64)
+          } else {
+            break
+          }
+          let mut ll: u64 = (le0 & 15) as u64
+          let mut ch: usize = le0 >> 4
+          if ll > 8 {
+            let lm: u64 = (1 << (ll - 8)) - 1
+            let sub: usize = pool16[(loff + ch + (((bb >> 8) & lm) as usize)) & p16m] as usize
+            ll = (sub & 15) as u64
+            ch = sub >> 4
+          }
+          bb = bb >> ll
+          bp = bp + (ll as usize)
+          dst[pos & dmask_l] = ch as u8
+          pos = pos + 1
+          p2_b = prev_ch
+          prev_ch = ch
+        }
+      }
+      clen = st.p_clen
+      dtag = st.p_dtag
+    }
+
+    let mut dist: usize = 0
+    let mut push_d: usize = 0
+    if dtag != 0 {
+      let mut doff = st.d_off0
+      if st.d_uni == 0 {
+        let dc_i = (dtag - 1) & 3
+        if dc_i == 1 { doff = st.d_off1 }
+        else if dc_i == 2 { doff = st.d_off2 }
+        else if dc_i == 3 { doff = st.d_off3 }
+      }
+      let de0 = pool64[(doff + ((bb & 255) as usize)) & p64m]
+      let bi_dr = bp >> 3
+      let bi_d = bi_dr & 0x7fffffff
+      if bi_d + 8 <= src_len {
+        bb = src.load_u64_le(bi_d) >> ((bp & 7) as u64)
+      } else {
+        st.dblk_cnt = st.dblk_cnt + 1
+        st.pending = 2
+        st.p_clen = clen
+        st.p_dtag = dtag
+        break
+      }
+      let dl0 = de0 & 15
+      let mut de = de0
+      if dl0 > 8 {
+        let dmask_l: u64 = (1 << (dl0 - 8)) - 1
+        let dsub_off: usize = (de0 >> 4) as usize
+        de = pool64[(dsub_off + (((bb >> 8) & dmask_l) as usize)) & p64m]
+      }
+      let dl = de & 15
+      bb = bb >> dl
+      if (de & 16) == 0 {
+        let nb = (de >> 5) & 31
+        let extra = bb & ((1 << nb) - 1)
+        bb = bb >> nb
+        bp = bp + ((dl + nb) as usize)
+        dist = ((de >> 18) + (extra << st.npostfix)) as usize
+        push_d = 1
+      } else {
+        bp = bp + (dl as usize)
+        let roff: usize = ((de >> 5) & 3) as usize
+        push_d = ((de >> 7) & 1) as usize
+        let dp3: usize = ((de >> 8) & 7) as usize
+        let bv = dring[(didx - roff) & 3]
+        if bv + dp3 <= 3 {
+          st.pending = 4
+          st.p_clen = clen
+          st.p_dist = 0
+          st.p_push = push_d as u64
+          break
+        }
+        dist = bv + dp3 - 3
+      }
+    } else {
+      st.dblk_cnt = st.dblk_cnt + 1
+      dist = dring[didx & 3]
+    }
+
+    let win = st.window
+    let maxdist = select(pos < win, pos, win)
+    if dist > maxdist {
+      st.pending = 4
+      st.p_clen = clen
+      st.p_dist = dist
+      st.p_push = push_d as u64
+      break
+    }
+    if pos + clen > st.pos_lim {
+      st.pending = 3
+      st.p_clen = clen
+      st.p_dist = dist
+      st.p_push = push_d as u64
+      break
+    }
+    didx = didx + push_d
+    dring[didx & 3] = dist
+
+    let mp = pos - dist
+    if dist >= 16 {
+      let dlen = dst.len
+      let om = pos & 0x7fffffff
+      let mm = mp & 0x7fffffff
+      if clen <= 16 {
+        if om + 16 <= dlen && mm + 16 <= dlen {
+          u8x16::load(dst, mm).store(dst, om)
+          pos = pos + clen
+          continue
+        }
+      }
+      if Target.simd_bits() >= 256 {
+        let lanes = u8xN::lanes()
+        if dist >= lanes {
+          let end_m = pos + clen
+          let mut op_c = pos
+          let mut mp_c = mp
+          while op_c < end_m {
+            let om_c = op_c & 0x7fffffff
+            let mm_c = mp_c & 0x7fffffff
+            if om_c + lanes * 2 <= dlen && mm_c + lanes * 2 <= dlen {
+              u8xN::load(dst, mm_c).store(dst, om_c)
+              u8xN::load(dst, mm_c + lanes).store(dst, om_c + lanes)
+              op_c = om_c + lanes * 2
+              mp_c = mm_c + lanes * 2
+              continue
+            }
+            break
+          }
+          pos = end_m
+          continue
+        }
+      }
+      let end_m = pos + clen
+      let mut op_c = pos
+      let mut mp_c = mp
+      while op_c < end_m {
+        let om_c = op_c & 0x7fffffff
+        let mm_c = mp_c & 0x7fffffff
+        if om_c + 64 <= dlen && mm_c + 64 <= dlen {
+          u8x16::load(dst, mm_c).store(dst, om_c)
+          u8x16::load(dst, mm_c + 16).store(dst, om_c + 16)
+          u8x16::load(dst, mm_c + 32).store(dst, om_c + 32)
+          u8x16::load(dst, mm_c + 48).store(dst, om_c + 48)
+          op_c = om_c + 64
+          mp_c = mm_c + 64
+          continue
+        }
+        break
+      }
+      pos = end_m
+      continue
+    }
+    let dmask = dst.len - 1
+    let end_m = pos + clen
+    let mut op_c = pos
+    let mut mp_c = mp
+    while op_c < end_m {
+      dst[op_c & dmask] = dst[mp_c & dmask]
+      op_c = op_c + 1
+      mp_c = mp_c + 1
+    }
+    pos = end_m
+  }
+
+  let cmds_done = st.budget_init - rem_cmds
+  st.iblk_cnt = st.iblk_cnt - cmds_done
+  st.dblk_cnt = st.dblk_cnt - cmds_done
+  st.made = st.made + (pos - st.pos)
+  st.pos = pos
+  let ba = bp >> 3
+  let bo = (bp & 7) as u64
+  if bo == 0 {
+    st.ip = ba
+    st.bb = 0
+    st.bl = 0
+  } else if ba < src_len {
+    st.ip = ba + 1
+    st.bb = (src[ba] as u64) >> bo
+    st.bl = 8 - bo
+  } else {
+    st.ip = ba
+    st.bb = 0
+    st.bl = 0
+  }
+  st.d0 = dring[didx & 3]
+  st.d1 = dring[(didx - 1) & 3]
+  st.d2 = dring[(didx - 2) & 3]
+  st.d3 = dring[(didx - 3) & 3]
+}
+
+@noinline
+fn do_block_switch(
+  src: Slice<u8>,
+  inout br: BitReader,
+  pool32: Slice<u32>,
+  inout st: DecState,
+  cat: usize,
+) -> bool {
+  let mut ntypes: usize = 0
+  let mut cur: usize = 0
+  let mut prev: usize = 0
+  let mut tc_off: usize = 0
+  let mut lc_off: usize = 0
+  if cat == 0 {
+    ntypes = st.lblk_ntypes
+    cur = st.lblk_cur
+    prev = st.lblk_prev
+    tc_off = st.lblk_tc
+    lc_off = st.lblk_lc
+  } else if cat == 1 {
+    ntypes = st.iblk_ntypes
+    cur = st.iblk_cur
+    prev = st.iblk_prev
+    tc_off = st.iblk_tc
+    lc_off = st.iblk_lc
+  } else {
+    ntypes = st.dblk_ntypes
+    cur = st.dblk_cur
+    prev = st.dblk_prev
+    tc_off = st.dblk_tc
+    lc_off = st.dblk_lc
+  }
+  if ntypes < 2 {
+    return false
+  }
+  let sym = hdec32_br(src, inout br, pool32, tc_off)
+  let mut next: usize = 0
+  if sym == 0 {
+    next = prev
+  } else if sym == 1 {
+    next = select(cur + 1 == ntypes, 0, cur + 1)
+  } else {
+    if sym - 2 >= ntypes {
+      return false
+    }
+    next = sym - 2
+  }
+  let lsym = hdec32_br(src, inout br, pool32, lc_off)
+  if lsym >= 26 {
+    return false
+  }
+  let cnt = block_off_tbl(lsym) + (br_take(src, inout br, block_extra_tbl(lsym)) as usize)
+  if cat == 0 {
+    st.lblk_prev = cur
+    st.lblk_cur = next
+    st.lblk_cnt = cnt
+  } else if cat == 1 {
+    st.iblk_prev = cur
+    st.iblk_cur = next
+    st.iblk_cnt = cnt
+  } else {
+    st.dblk_prev = cur
+    st.dblk_cur = next
+    st.dblk_cnt = cnt
+  }
+  true
+}
+
+@inline
+fn refresh_block_cache(meta32: Slice<u32>, inout st: DecState) {
+  if meta32.len == 0 {
+    return
+  }
+  let mm = meta32.len - 1
+  st.c_base = meta32[(768 + st.iblk_cur) & mm] as usize
+  st.ctx_base = meta32[(1024 + st.lblk_cur) & mm] as usize
+  st.l_uni_off = meta32[(3328 + st.lblk_cur) & mm] as usize
+  st.l_mode = meta32[st.lblk_cur & mm]
+  let db = 2304 + (st.dblk_cur << 2)
+  let o0: usize = meta32[db & mm] as usize
+  let o1: usize = meta32[(db + 1) & mm] as usize
+  let o2: usize = meta32[(db + 2) & mm] as usize
+  let o3: usize = meta32[(db + 3) & mm] as usize
+  st.d_off0 = o0
+  st.d_off1 = o1
+  st.d_off2 = o2
+  st.d_off3 = o3
+  st.d_uni = select(o0 == o1 && o0 == o2 && o0 == o3, 1, 0)
+}
+
+@inline
+fn literal_context(mode: u32, p1: usize, p2: usize, static32: Slice<u32>) -> usize {
+  if mode == 0 {
+    return p1 & 63
+  }
+  if mode == 1 {
+    return p1 >> 2
+  }
+  if static32.len == 0 {
+    return 0
+  }
+  let s32m = static32.len - 1
+  if mode == 2 {
+    return ((static32[p1 & s32m] & 63) | (static32[p2 & s32m] >> 8)) as usize
+  }
+  (((static32[(256 + p1) & s32m] << 3) | static32[(256 + p2) & s32m]) & 63) as usize
+}
+
+// General slow-path step: handles pending handoffs (`1=Lit`, `2=Dist`, `3=Match`) or decodes 1 full command.
+@noinline
+fn decode_slow_one(
+  src: Slice<u8>,
+  pool16_s: Slice<u16>,
+  pool32_s: Slice<u32>,
+  pool64: Slice<u64>,
+  meta32_s: Slice<u32>,
+  static32: Slice<u32>,
+  inout dst: Buf<u8>,
+  inout st: DecState,
+) -> bool {
+  if meta32_s.len == 0 {
+    return false
+  }
+  let mm = meta32_s.len - 1
+  let dlen = dst.len
+  let mut br = BitReader { ip: st.ip, bb: st.bb, bl: st.bl }
+  let mut pos = st.pos
+  let mut made = st.made
+  let mlen = st.mlen
+  let window = st.window
+  let npostfix = st.npostfix
+
+  let mut stage = st.pending
+  st.pending = 0
+  let mut ilen = st.p_ilen
+  let mut clen = st.p_clen
+  let mut dtag = st.p_dtag
+
+  if stage == 3 {
+    let dist = st.p_dist
+    let maxdist = select(pos < window, pos, window)
+    if dist > maxdist {
+      st.pending = 4
+      return true
+    }
+    if st.p_push != 0 {
+      st.d3 = st.d2
+      st.d2 = st.d1
+      st.d1 = st.d0
+      st.d0 = dist
+    }
+    if clen > mlen - made || pos + clen > dlen {
+      return false
+    }
+    copy_match_cold(inout dst, pos, dist, clen)
+    if br.bl > 64 {
+      return false
+    }
+    st.pos = pos + clen
+    st.made = made + clen
+    return true
+  }
+
+  if stage == 0 {
+    if st.iblk_cnt == 0 {
+      if !do_block_switch(src, inout br, pool32_s, inout st, 1) {
+        return false
+      }
+      refresh_block_cache(meta32_s, inout st)
+    }
+    st.iblk_cnt = st.iblk_cnt - 1
+    let pack = hdec_cmd_br(src, inout br, pool64, st.c_base)
+    let iex = (pack >> 9) & 31
+    let cex = (pack >> 4) & 31
+    ilen = (((pack >> 16) & 0xffff) + br_take(src, inout br, iex)) as usize
+    clen = (((pack >> 32) & 0xffff) + br_take(src, inout br, cex)) as usize
+    if br.bl > 64 {
+      return false
+    }
+    dtag = (pack >> 48) & 7
+    stage = select(ilen > 0, 1, 2)
+  }
+
+  if stage == 1 {
+    if ilen > mlen - made || pos + ilen > dlen {
+      return false
+    }
+    let mut rem = ilen
+    while rem > 0 {
+      if st.lblk_cnt == 0 {
+        if !do_block_switch(src, inout br, pool32_s, inout st, 0) {
+          return false
+        }
+        refresh_block_cache(meta32_s, inout st)
+      }
+      let lcnt = st.lblk_cnt
+      let run = select(rem < lcnt, rem, lcnt)
+      st.lblk_cnt = lcnt - run
+      rem = rem - run
+      let lcur = st.lblk_cur
+      let mode = meta32_s[lcur & mm]
+      let row = 20480 + (lcur << 6)
+      let mut left = run
+      while left > 0 {
+        let mut p1: usize = 0
+        let mut p2: usize = 0
+        if pos >= 2 {
+          let p1_i = pos - 1
+          let p2_i = pos - 2
+          if p1_i < dlen && p2_i < dlen {
+            p1 = dst[p1_i] as usize
+            p2 = dst[p2_i] as usize
+          }
+        } else if pos == 1 {
+          let z_i: usize = 0
+          if z_i < dlen {
+            p1 = dst[z_i] as usize
+          }
+        }
+        let cid = literal_context(mode, p1, p2, static32)
+        let loff: usize = meta32_s[(row + cid) & mm] as usize
+        let ch = hdec16_br(src, inout br, pool16_s, loff)
+        if pos < dlen {
+          dst[pos] = ch as u8
+        }
+        pos = pos + 1
+        left = left - 1
+      }
+    }
+    made = made + ilen
+    if br.bl > 64 {
+      return false
+    }
+    if made >= mlen {
+      st.pos = pos
+      st.made = made
+      st.ip = br.ip
+      st.bb = br.bb
+      st.bl = br.bl
+      return true
+    }
+    stage = 2
+  }
+
+  // stage == 2: Distance + Match/Dict
+  if made >= mlen {
+    st.pos = pos
+    st.made = made
+    st.ip = br.ip
+    st.bb = br.bb
+    st.bl = br.bl
+    return true
+  }
+  let mut dist = st.d0
+  let mut push_d: u64 = 0
+  if dtag != 0 {
+    if st.dblk_cnt == 0 {
+      if !do_block_switch(src, inout br, pool32_s, inout st, 2) {
+        return false
+      }
+      refresh_block_cache(meta32_s, inout st)
+    }
+    st.dblk_cnt = st.dblk_cnt - 1
+    let mut doff = st.d_off0
+    let dc_i = (dtag - 1) & 3
+    if dc_i == 1 { doff = st.d_off1 }
+    else if dc_i == 2 { doff = st.d_off2 }
+    else if dc_i == 3 { doff = st.d_off3 }
+    let de = hdec_dist_br(src, inout br, pool64, doff)
+    if (de & 16) == 0 {
+      let nb = (de >> 5) & 31
+      let dbase = de >> 18
+      let extra = br_take(src, inout br, nb)
+      dist = (dbase + (extra << npostfix)) as usize
+      push_d = 1
+    } else {
+      let roff = (de >> 5) & 3
+      push_d = (de >> 7) & 1
+      let dp3: usize = ((de >> 8) & 7) as usize
+      let mut bv = st.d0
+      if roff == 1 { bv = st.d1 }
+      else if roff == 2 { bv = st.d2 }
+      else if roff == 3 { bv = st.d3 }
+      if bv + dp3 <= 3 {
+        return false
+      }
+      dist = bv + dp3 - 3
+    }
+  }
+
+  st.ip = br.ip
+  st.bb = br.bb
+  st.bl = br.bl
+  if br.bl > 64 {
+    return false
+  }
+
+  let maxdist = select(pos < window, pos, window)
+  if dist > maxdist {
+    st.pos = pos
+    st.made = made
+    st.pending = 4
+    st.p_clen = clen
+    st.p_dist = dist
+    return true
+  }
+  if push_d != 0 {
+    st.d3 = st.d2
+    st.d2 = st.d1
+    st.d1 = st.d0
+    st.d0 = dist
+  }
+  if clen > mlen - made || pos + clen > dlen {
+    return false
+  }
+  copy_match_cold(inout dst, pos, dist, clen)
+  st.pos = pos + clen
+  st.made = made + clen
+  true
+}
+
+@noinline
+fn parse_meta_header_tables(
+  src: Slice<u8>,
+  inout dec: BrotliDecoder,
+  inout st: DecState,
+) -> bool with { Alloc } {
+  if dec.meta32.len == 0 || dec.pool16.len == 0 || dec.pool32.len == 0 || dec.pool64.len == 0 || dec.static32.len == 0 {
+    return false
+  }
+  let mm = dec.meta32.len - 1
+  let mut br = BitReader { ip: st.ip, bb: st.bb, bl: st.bl }
+
+  let mut p16_cur: usize = 0
+  let mut p32_cur: usize = 4352  // pool32[0..256]=v1_sh, pool32[256..4352]=4096-entry temp table
+  let mut p64_cur: usize = 1024
+
+  for cat in 0..3 {
+    let nt = read_ntypes(src, inout br)
+    let mut cnt: usize = 16777216
+    let mut tc_off: usize = 0
+    let mut lc_off: usize = 0
+    if nt >= 2 {
+      while p32_cur + 2048 > dec.pool32.len {
+        dec.pool32.resize(dec.pool32.len * 2, 0)
+      }
+      tc_off = p32_cur
+      let tsz = read_prefix_code_u32(src, inout br, nt + 2, 8, true, inout dec, tc_off)
+      if tsz == 0 { return false }
+      p32_cur = p32_cur + tsz
+      lc_off = p32_cur
+      let lsz = read_prefix_code_u32(src, inout br, 26, 8, true, inout dec, lc_off)
+      if lsz == 0 { return false }
+      p32_cur = p32_cur + lsz
+      let lsym = hdec32_br(src, inout br, dec.pool32.as_slice(), lc_off)
+      if lsym >= 26 { return false }
+      cnt = block_off_tbl(lsym) + (br_take(src, inout br, block_extra_tbl(lsym)) as usize)
+    }
+    if cat == 0 {
+      st.lblk_ntypes = nt
+      st.lblk_cur = 0
+      st.lblk_prev = 1
+      st.lblk_cnt = cnt
+      st.lblk_tc = tc_off
+      st.lblk_lc = lc_off
+    } else if cat == 1 {
+      st.iblk_ntypes = nt
+      st.iblk_cur = 0
+      st.iblk_prev = 1
+      st.iblk_cnt = cnt
+      st.iblk_tc = tc_off
+      st.iblk_lc = lc_off
+    } else {
+      st.dblk_ntypes = nt
+      st.dblk_cur = 0
+      st.dblk_prev = 1
+      st.dblk_cnt = cnt
+      st.dblk_tc = tc_off
+      st.dblk_lc = lc_off
+    }
+  }
+
+  let nbl = st.lblk_ntypes
+  let nbi = st.iblk_ntypes
+  let nbd = st.dblk_ntypes
+
+  let npostfix = br_take(src, inout br, 2)
+  let ndirect = br_take(src, inout br, 4) << npostfix
+  st.npostfix = npostfix
+  st.ndirect = ndirect
+
+  for i in 0..nbl {
+    dec.meta32[i & mm] = br_take(src, inout br, 2) as u32
+  }
+
+  let ntrees_l = read_ntypes(src, inout br)
+  if !read_context_map(src, inout br, 64 * nbl, ntrees_l, inout dec, 4096) {
+    return false
+  }
+  let ntrees_d = read_ntypes(src, inout br)
+  if !read_context_map(src, inout br, 4 * nbd, ntrees_d, inout dec, 1280) {
+    return false
+  }
+
+  for li in 0..ntrees_l {
+    while p16_cur + 1024 > dec.pool16.len {
+      dec.pool16.resize(dec.pool16.len * 2, 0 as u16)
+    }
+    let sz = read_prefix_code_lit_u16(src, inout br, inout dec, p16_cur)
+    if sz == 0 { return false }
+    let asz = (sz + 15) & 0xfffffff0
+    dec.meta32[(256 + li) & mm] = p16_cur as u32
+    p16_cur = p16_cur + asz
+  }
+
+  for ii in 0..nbi {
+    let sz = read_prefix_code_u32(src, inout br, 704, 10, false, inout dec, 256)
+    if sz == 0 { return false }
+    while p64_cur + sz + 16 > dec.pool64.len {
+      dec.pool64.resize(dec.pool64.len * 2, 0)
+    }
+    dec.meta32[(768 + ii) & mm] = p64_cur as u32
+    fuse_cmd_table_10(inout dec, 256, sz, p64_cur)
+    p64_cur = p64_cur + sz
+  }
+
+  let dist_alpha: usize = (16 + ndirect + (48 << npostfix)) as usize
+  for di in 0..ntrees_d {
+    let sz = read_prefix_code_u32(src, inout br, dist_alpha, 8, false, inout dec, 256)
+    if sz == 0 { return false }
+    while p64_cur + sz + 16 > dec.pool64.len {
+      dec.pool64.resize(dec.pool64.len * 2, 0)
+    }
+    dec.meta32[(512 + di) & mm] = p64_cur as u32
+    fuse_dist_table_8(inout dec, 256, sz, npostfix, ndirect, p64_cur)
+    p64_cur = p64_cur + sz
+  }
+
+  let lit_fits_u16 = p16_cur < 262144
+  for bt in 0..nbl {
+    let row_raw = 4096 + (bt << 6)
+    let row_off = 20480 + (bt << 6)
+    let first_tid: usize = dec.meta32[row_raw & mm] as usize
+    let first_off: u32 = dec.meta32[(256 + first_tid) & mm]
+    let mut is_uni = true
+    for k in 0..64 {
+      let tid: usize = dec.meta32[(row_raw + k) & mm] as usize
+      let toff = dec.meta32[(256 + tid) & mm]
+      dec.meta32[(row_off + k) & mm] = toff
+      if toff != first_off {
+        is_uni = false
+      }
+    }
+    if is_uni {
+      dec.meta32[(3328 + bt) & mm] = first_off
+      dec.meta32[(1024 + bt) & mm] = 0xffffffff
+    } else {
+      dec.meta32[(3328 + bt) & mm] = 0xffffffff
+      if dec.meta32[bt & mm] == 2 && lit_fits_u16 {
+        while p16_cur + 1024 + 16 > dec.pool16.len {
+          dec.pool16.resize(dec.pool16.len * 2, 0 as u16)
+        }
+        let ctx_off = p16_cur
+        build_utf8_ctx_tbl(inout dec, row_off, ctx_off)
+        dec.meta32[(1024 + bt) & mm] = ctx_off as u32
+        p16_cur = p16_cur + 1024
+      } else {
+        dec.meta32[(1024 + bt) & mm] = 0xffffffff
+      }
+    }
+  }
+
+  let nd_entries = nbd << 2
+  for k in 0..nd_entries {
+    let tid: usize = dec.meta32[(1280 + k) & mm] as usize
+    dec.meta32[(2304 + k) & mm] = dec.meta32[(512 + tid) & mm]
+  }
+
+  if br.bl > 64 {
+    return false
+  }
+  st.ip = br.ip
+  st.bb = br.bb
+  st.bl = br.bl
+  st.made = 0
+  st.pending = 0
+  refresh_block_cache(dec.meta32.as_slice(), inout st)
+  true
+}
+
+@noinline
+fn decode_meta_body(
+  src: Slice<u8>,
+  inout dec: BrotliDecoder,
+  inout dst: Buf<u8>,
+  inout st: DecState,
+) -> bool {
+  if dec.meta32.len == 0 {
+    return false
+  }
+  let mlen = st.mlen
+
+  while st.made < mlen {
+    if st.pending == 4 {
+      st.pending = 0
+      let pos = st.pos
+      let made = st.made
+      let maxdist = select(pos < st.window, pos, st.window)
+      if st.p_dist <= maxdist {
+        return false
+      }
+      let add = decode_dict_word(dec.dict.as_slice(), dec.static32.as_slice(), inout dst, pos, st.p_dist, maxdist, st.p_clen, mlen - made)
+      if add == 0 {
+        return false
+      }
+      st.pos = pos + add
+      st.made = made + add
+      continue
+    }
+
+    if st.pending == 0 && st.iblk_cnt > 0 && st.lblk_cnt > 0 && st.dblk_cnt > 0 {
+      if src.len >= 32 && dst.len >= 128 && st.pos < dst.len - 128 && st.ip + 24 <= src.len {
+        if st.l_uni_off != 0xffffffff {
+          decode_fast_uni(src, dec.pool16.as_slice(), dec.pool64.as_slice(), inout dst, inout st)
+          if st.made >= mlen { break }
+          if st.pending == 4 { continue }
+        } else if st.pos >= 2 {
+          if st.l_mode == 2 && st.ctx_base != 0xffffffff && st.d_uni != 0 && st.npostfix == 0 {
+            if Target.is_x86_64() {
+              decode_fast_utf8_x64(src, dec.pool16.as_slice(), dec.pool64.as_slice(), inout dst, inout st)
+            } else {
+              decode_fast_utf8_arm64(src, dec.pool16.as_slice(), dec.pool64.as_slice(), inout dst, inout st)
+            }
+          } else {
+            decode_fast_gen(src, dec.pool16.as_slice(), dec.pool64.as_slice(), dec.meta32.as_slice(), dec.static32.as_slice(), inout dst, inout st)
+          }
+          if st.made >= mlen { break }
+          if st.pending == 4 { continue }
+        }
+      }
+    }
+    if !decode_slow_one(
+      src,
+      dec.pool16.as_slice(),
+      dec.pool32.as_slice(),
+      dec.pool64.as_slice(),
+      dec.meta32.as_slice(),
+      dec.static32.as_slice(),
+      inout dst,
+      inout st,
+    ) {
+      return false
+    }
+  }
+  true
+}
+
+@noinline
+fn brotli_decompress_core(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout dec: BrotliDecoder,
+) -> Result<usize, i32> with { Alloc } {
+  if src.len == 0 {
+    return Err(BROTLI_ERR_TRUNCATED)
+  }
+  let mut br = BitReader { ip: 0, bb: 0, bl: 0 }
+  let wbits = read_wbits(src, inout br)
+  if wbits == 0 || br.bl > 64 {
+    return Err(BROTLI_ERR_BAD_HEADER)
+  }
+  let mut st = DecState {
+    pos: 0, ip: 0, bb: 0, bl: 0,
+    d0: 4, d1: 11, d2: 15, d3: 16,
+    window: (1 << wbits) - 16,
+    made: 0, mlen: 0, npostfix: 0, ndirect: 0,
+    lblk_cur: 0, lblk_prev: 1, lblk_cnt: 0,
+    iblk_cur: 0, iblk_prev: 1, iblk_cnt: 0,
+    dblk_cur: 0, dblk_prev: 1, dblk_cnt: 0,
+    lblk_ntypes: 1, iblk_ntypes: 1, dblk_ntypes: 1,
+    lblk_tc: 0, lblk_lc: 0, iblk_tc: 0, iblk_lc: 0, dblk_tc: 0, dblk_lc: 0,
+    c_base: 0, ctx_base: 0, l_uni_off: 0xffffffff, l_mode: 0, d_off0: 0, d_off1: 0, d_off2: 0, d_off3: 0, d_uni: 1,
+    pending: 0, p_ilen: 0, p_clen: 0, p_dist: 0, p_dtag: 0, p_push: 0, pos_lim: 0, src_lim_b: 0, budget_init: 0, rem_cmds: 0, d01: 0, d23: 0,
+  }
+
+  let mut done = false
+  while !done {
+    let islast = br_take(src, inout br, 1) == 1
+    if br.bl > 64 {
+      return Err(BROTLI_ERR_TRUNCATED)
+    }
+    if islast && br_take(src, inout br, 1) == 1 {
+      if br.bl > 64 {
+        return Err(BROTLI_ERR_TRUNCATED)
+      }
+      done = true
+      break
+    }
+    if br.bl > 64 {
+      return Err(BROTLI_ERR_TRUNCATED)
+    }
+    let mnib = br_take(src, inout br, 2)
+    if br.bl > 64 {
+      return Err(BROTLI_ERR_TRUNCATED)
+    }
+    if mnib == 3 {
+      if br_take(src, inout br, 1) != 0 { return Err(BROTLI_ERR_CORRUPT) }
+      let nbytes = br_take(src, inout br, 2)
+      let mut mlen_m: usize = 0
+      let mut last_b: u64 = 1
+      let mut i: u64 = 0
+      while i < nbytes {
+        let b = br_take(src, inout br, 8)
+        last_b = b
+        mlen_m = mlen_m | ((b << (i * 8)) as usize)
+        i = i + 1
+      }
+      if br.bl > 64 { return Err(BROTLI_ERR_TRUNCATED) }
+      if nbytes > 1 && last_b == 0 { return Err(BROTLI_ERR_CORRUPT) }
+      if !br_align_checked(src, inout br) { return Err(BROTLI_ERR_CORRUPT) }
+      if nbytes > 0 {
+        if !br_skip_bytes(src, inout br, mlen_m + 1) { return Err(BROTLI_ERR_TRUNCATED) }
+      }
+      done = islast
+    } else {
+      let nibbles = mnib + 4
+      let raw = br_take(src, inout br, nibbles * 4)
+      if br.bl > 64 {
+        return Err(BROTLI_ERR_TRUNCATED)
+      }
+      if nibbles > 4 && (raw >> ((nibbles - 1) * 4)) == 0 {
+        return Err(BROTLI_ERR_CORRUPT)
+      }
+      let mlen: usize = (raw + 1) as usize
+      let need = st.pos + mlen + 128
+      if dst.len < need || dst.len == 0 || (dst.len & (dst.len - 1)) != 0 {
+        let mut cap: usize = 4096
+        while cap < need || cap < dst.len {
+          cap = cap * 2
+        }
+        dst.resize(cap, 0)
+      }
+      if !islast && br_take(src, inout br, 1) == 1 {
+        if br.bl > 64 { return Err(BROTLI_ERR_TRUNCATED) }
+        if !br_align_checked(src, inout br) { return Err(BROTLI_ERR_CORRUPT) }
+        let mut pos = st.pos
+        let mut left = mlen
+        let dlen = dst.len
+        while left > 0 && br.bl >= 8 {
+          if pos < dlen {
+            dst[pos] = (br.bb & 255) as u8
+          }
+          br.bb = br.bb >> 8
+          br.bl = br.bl - 8
+          pos = pos + 1
+          left = left - 1
+        }
+        if left > 0 {
+          if br.ip + left > src.len || pos + left > dlen {
+            return Err(BROTLI_ERR_TRUNCATED)
+          }
+          let mut sip = br.ip
+          while left >= 16 {
+            let sm_i = sip & 0x7fffffff
+            let dm_i = pos & 0x7fffffff
+            if sm_i + 16 <= src.len && dm_i + 16 <= dlen {
+              u8x16::load(src, sm_i).store(dst, dm_i)
+              sip = sm_i + 16
+              pos = dm_i + 16
+              left = left - 16
+              continue
+            }
+            break
+          }
+          while left > 0 && sip < src.len && pos < dlen {
+            dst[pos] = src[sip]
+            sip = sip + 1
+            pos = pos + 1
+            left = left - 1
+          }
+          br.bb = 0
+          br.ip = sip
+        }
+        st.pos = pos
+      } else {
+        if br.bl > 64 { return Err(BROTLI_ERR_TRUNCATED) }
+        st.mlen = mlen
+        st.ip = br.ip
+        st.bb = br.bb
+        st.bl = br.bl
+        if !parse_meta_header_tables(src, inout dec, inout st) {
+          return Err(BROTLI_ERR_CORRUPT)
+        }
+        if !decode_meta_body(src, inout dec, inout dst, inout st) {
+          return Err(BROTLI_ERR_CORRUPT)
+        }
+        br.ip = st.ip
+        br.bb = st.bb
+        br.bl = st.bl
+        if br.bl > 64 {
+          return Err(BROTLI_ERR_TRUNCATED)
+        }
+        done = islast
+      }
+    }
+  }
+  if !br_align_checked(src, inout br) {
+    return Err(BROTLI_ERR_CORRUPT)
+  }
+  Ok(st.pos)
+}
+
+// ============================================================================
+// Reusable Decoder State & Public Decompression API
+// ============================================================================
+
+pub fn brotli_decoder_new() -> BrotliDecoder with { Alloc } {
+  let mut dict = BufU8::zeros(131072)
+  let mut static32 = BufU32::zeros(1024)
+  let sc = BufU32::zeros(4096)
+  let pool16 = Buf<u16>::zeros(32768)
+  let mut pool32 = BufU32::zeros(16384)
+  let mut pool64 = BufU64::zeros(8192)
+  let meta32 = BufU32::zeros(65536)
+  brotli_dict_init(inout dict)
+  brotli_init_direct(inout static32, inout pool32, inout pool64)
+  BrotliDecoder {
+    dict: dict,
+    static32: static32,
+    sc: sc,
+    pool16: pool16,
+    pool32: pool32,
+    pool64: pool64,
+    meta32: meta32,
+  }
+}
+
+pub fn brotli_decoder_free(move dec: BrotliDecoder) with { Alloc } {
+  dec.dict.free()
+  dec.static32.free()
+  dec.sc.free()
+  dec.pool16.free()
+  dec.pool32.free()
+  dec.pool64.free()
+  dec.meta32.free()
+  consume(move dec)
+}
+
+// Reusable zero-steady-state-allocation Brotli decompression into `dst`.
+// Automatically grows `dst` if needed; returns `Ok(decoded_len)` or `Err(BROTLI_ERR_*)`.
+pub fn brotli_decompress_into(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout dec: BrotliDecoder,
+) -> Result<usize, i32> with { Alloc } {
+  brotli_decompress_core(src, inout dst, inout dec)
+}
+
+// One-shot RFC 7932 Brotli decompression returning an exact-sized `Buf<u8>`.
+pub fn brotli_decompress(src: Slice<u8>) -> Result<Buf<u8>, i32> with { Alloc } {
+  let mut dec = brotli_decoder_new()
+  defer { brotli_decoder_free(move dec) }
+  let want = src.len * 4 + 1024
+  let mut init_cap: usize = 4096
+  while init_cap < want && init_cap < 67108864 {
+    init_cap = init_cap * 2
+  }
+  let mut dst = BufU8::zeros(init_cap)
+  let r = brotli_decompress_into(src, inout dst, inout dec)
+  match r {
+    Ok(n) => {
+      dst.resize(n, 0)
+      Ok(dst)
+    }
+    Err(code) => {
+      dst.free()
+      Err(code)
+    }
+  }
+}
+
+// ============================================================================
+// RFC 7932 Brotli Encoder (LZ77 Hash-Chain + Distance Cache + Canonical Huffman)
+// ============================================================================
+
+const BR_ENC_HASH_BITS: usize = 15
+const BR_ENC_HASH_SIZE: usize = 32768
+const BR_ENC_HASH_MASK: usize = 32767
+const BR_ENC_CHAIN_SIZE: usize = 65536
+const BR_ENC_CHAIN_MASK: usize = 65535
+const BR_ENC_MAX_WINDOW: usize = 4194288  // (1 << 22) - 16
+const BR_ENC_METABLOCK_SIZE: usize = 131072  // 128 KiB meta-blocks
+
+struct BrBitWriter {
+  op: usize,
+  acc: u64,
+  nbits: u64,
+}
+
+@noinline
+fn br_bw_grow(inout dst: Buf<u8>, need: usize) with { Alloc } {
+  let mut cap = dst.len
+  if cap < 4096 {
+    cap = 4096
+  }
+  while cap < need {
+    cap = cap * 2
+  }
+  dst.resize(cap, 0)
+}
+
+@inline
+fn br_bw_put(inout dst: Buf<u8>, inout bw: BrBitWriter, bits: u64, n: u64) with { Alloc } {
+  if n == 0 {
+    return
+  }
+  bw.acc = bw.acc | (bits << bw.nbits)
+  bw.nbits = bw.nbits + n
+  if bw.nbits >= 32 {
+    if bw.op + 8 > dst.len {
+      br_bw_grow(inout dst, bw.op + 64)
+    }
+    let op = bw.op
+    if op <= dst.len && op + 4 <= dst.len {
+      dst.store_u32_le(op, (bw.acc & 0xffffffff) as u32)
+    }
+    bw.op = op + 4
+    bw.acc = bw.acc >> 32
+    bw.nbits = bw.nbits - 32
+  }
+}
+
+@noinline
+fn br_bw_align(inout dst: Buf<u8>, inout bw: BrBitWriter) with { Alloc } {
+  if bw.op + 16 > dst.len {
+    br_bw_grow(inout dst, bw.op + 64)
+  }
+  while bw.nbits >= 8 {
+    let op = bw.op
+    if op < dst.len {
+      dst[op] = (bw.acc & 255) as u8
+    }
+    bw.op = op + 1
+    bw.acc = bw.acc >> 8
+    bw.nbits = bw.nbits - 8
+  }
+  if bw.nbits > 0 {
+    let op = bw.op
+    if op < dst.len {
+      dst[op] = (bw.acc & 255) as u8
+    }
+    bw.op = op + 1
+    bw.acc = 0
+    bw.nbits = 0
+  }
+}
+
+@inline
+fn br_enc_first_diff_byte(diff: u64) -> usize {
+  let c4 = (diff & 0xffffffff) == 0
+  let d4 = select(c4, diff >> 32, diff)
+  let b4: usize = select(c4, 4, 0)
+  let c2 = (d4 & 0xffff) == 0
+  let d2 = select(c2, d4 >> 16, d4)
+  let b2: usize = b4 + select(c2, 2, 0)
+  b2 + select((d2 & 0xff) == 0, 1, 0)
+}
+
+@inline
+fn br_enc_floor_log2(x_in: u64) -> u64 {
+  let mut x = x_in
+  let mut r: u64 = 0
+  if x >= 0x100000000 { x = x >> 32; r = r + 32 }
+  if x >= 0x10000 { x = x >> 16; r = r + 16 }
+  if x >= 0x100 { x = x >> 8; r = r + 8 }
+  if x >= 0x10 { x = x >> 4; r = r + 4 }
+  if x >= 0x4 { x = x >> 2; r = r + 2 }
+  if x >= 0x2 { r = r + 1 }
+  r
+}
+
+@inline
+fn br_enc_ins_code(ilen: usize) -> usize {
+  if ilen < 6 { return ilen }
+  if ilen < 8 { return 6 }
+  if ilen < 10 { return 7 }
+  if ilen < 14 { return 8 }
+  if ilen < 18 { return 9 }
+  if ilen < 26 { return 10 }
+  if ilen < 34 { return 11 }
+  if ilen < 50 { return 12 }
+  if ilen < 66 { return 13 }
+  if ilen < 98 { return 14 }
+  if ilen < 130 { return 15 }
+  if ilen < 194 { return 16 }
+  if ilen < 322 { return 17 }
+  if ilen < 578 { return 18 }
+  if ilen < 1090 { return 19 }
+  if ilen < 2114 { return 20 }
+  if ilen < 6210 { return 21 }
+  if ilen < 22594 { return 22 }
+  23
+}
+
+@inline
+fn br_enc_ins_off(ic: usize) -> usize {
+  if ic < 6 { return ic }
+  if ic == 6 { return 6 }
+  if ic == 7 { return 8 }
+  if ic == 8 { return 10 }
+  if ic == 9 { return 14 }
+  if ic == 10 { return 18 }
+  if ic == 11 { return 26 }
+  if ic == 12 { return 34 }
+  if ic == 13 { return 50 }
+  if ic == 14 { return 66 }
+  if ic == 15 { return 98 }
+  if ic == 16 { return 130 }
+  if ic == 17 { return 194 }
+  if ic == 18 { return 322 }
+  if ic == 19 { return 578 }
+  if ic == 20 { return 1090 }
+  if ic == 21 { return 2114 }
+  if ic == 22 { return 6210 }
+  22594
+}
+
+@inline
+fn br_enc_ins_ex(ic: usize) -> u64 {
+  if ic < 6 { return 0 }
+  if ic < 8 { return 1 }
+  if ic < 10 { return 2 }
+  if ic < 12 { return 3 }
+  if ic < 14 { return 4 }
+  if ic < 16 { return 5 }
+  if ic == 16 { return 6 }
+  if ic == 17 { return 7 }
+  if ic == 18 { return 8 }
+  if ic == 19 { return 9 }
+  if ic == 20 { return 10 }
+  if ic == 21 { return 12 }
+  if ic == 22 { return 14 }
+  24
+}
+
+@inline
+fn br_enc_cpy_code(clen: usize) -> usize {
+  if clen < 10 { return clen - 2 }
+  if clen < 12 { return 8 }
+  if clen < 14 { return 9 }
+  if clen < 18 { return 10 }
+  if clen < 22 { return 11 }
+  if clen < 30 { return 12 }
+  if clen < 38 { return 13 }
+  if clen < 54 { return 14 }
+  if clen < 70 { return 15 }
+  if clen < 102 { return 16 }
+  if clen < 134 { return 17 }
+  if clen < 198 { return 18 }
+  if clen < 326 { return 19 }
+  if clen < 582 { return 20 }
+  if clen < 1094 { return 21 }
+  if clen < 2118 { return 22 }
+  23
+}
+
+@inline
+fn br_enc_cpy_off(cc: usize) -> usize {
+  if cc < 8 { return cc + 2 }
+  if cc == 8 { return 10 }
+  if cc == 9 { return 12 }
+  if cc == 10 { return 14 }
+  if cc == 11 { return 18 }
+  if cc == 12 { return 22 }
+  if cc == 13 { return 30 }
+  if cc == 14 { return 38 }
+  if cc == 15 { return 54 }
+  if cc == 16 { return 70 }
+  if cc == 17 { return 102 }
+  if cc == 18 { return 134 }
+  if cc == 19 { return 198 }
+  if cc == 20 { return 326 }
+  if cc == 21 { return 582 }
+  if cc == 22 { return 1094 }
+  2118
+}
+
+@inline
+fn br_enc_cpy_ex(cc: usize) -> u64 {
+  if cc < 8 { return 0 }
+  if cc < 10 { return 1 }
+  if cc < 12 { return 2 }
+  if cc < 14 { return 3 }
+  if cc < 16 { return 4 }
+  if cc < 18 { return 5 }
+  if cc == 18 { return 6 }
+  if cc == 19 { return 7 }
+  if cc == 20 { return 8 }
+  if cc == 21 { return 9 }
+  if cc == 22 { return 10 }
+  24
+}
+
+@inline
+fn br_enc_cmd_sym(ic: usize, cc: usize, impl_d0: bool) -> usize {
+  let ig = ic >> 3
+  let cg = cc >> 3
+  let mut cell: usize = 2
+  if impl_d0 && ig == 0 && cg == 0 {
+    cell = 0
+  } else if impl_d0 && ig == 0 && cg == 1 {
+    cell = 1
+  } else if ig == 0 && cg == 0 {
+    cell = 2
+  } else if ig == 0 && cg == 1 {
+    cell = 3
+  } else if ig == 1 && cg == 0 {
+    cell = 4
+  } else if ig == 1 && cg == 1 {
+    cell = 5
+  } else if ig == 0 && cg == 2 {
+    cell = 6
+  } else if ig == 2 && cg == 0 {
+    cell = 7
+  } else if ig == 1 && cg == 2 {
+    cell = 8
+  } else if ig == 2 && cg == 1 {
+    cell = 9
+  } else {
+    cell = 10
+  }
+  (cell << 6) | ((ic & 7) << 3) | (cc & 7)
+}
+
+// Encodes `dist` (NPOSTFIX=0, NDIRECT=0) against 4-entry distance cache `(d0, d1, d2, d3)`.
+// Returns packed `(extra << 16) | (nb << 8) | dc`.
+@inline
+fn br_enc_dist_code(dist: usize, d0: usize, d1: usize, d2: usize, d3: usize) -> u64 {
+  if dist == d0 { return 0 }
+  if dist == d1 { return 1 }
+  if dist == d2 { return 2 }
+  if dist == d3 { return 3 }
+  if dist + 1 == d0 { return 4 }
+  if dist == d0 + 1 { return 5 }
+  if dist + 2 == d0 { return 6 }
+  if dist == d0 + 2 { return 7 }
+  if dist + 3 == d0 { return 8 }
+  if dist == d0 + 3 { return 9 }
+  if dist + 1 == d1 { return 10 }
+  if dist == d1 + 1 { return 11 }
+  if dist + 2 == d1 { return 12 }
+  if dist == d1 + 2 { return 13 }
+  if dist + 3 == d1 { return 14 }
+  if dist == d1 + 3 { return 15 }
+  let d: u64 = (dist + 3) as u64
+  let nb: u64 = br_enc_floor_log2(d) - 1
+  let half: u64 = (d >> nb) & 1
+  let dc: u64 = 16 + ((nb - 1) << 1) + half
+  let extra: u64 = d & ((1 << nb) - 1)
+  (extra << 16) | (nb << 8) | dc
+}
+
+@inline
+fn br_enc_rev_bits(rev8: Slice<u32>, code: u32, bits: u32) -> u32 {
+  if rev8.len == 0 || bits == 0 {
+    return 0
+  }
+  let rm = rev8.len - 1
+  if bits <= 8 {
+    return rev8[(code & 255) as usize & rm] >> (8 - bits)
+  }
+  let r_lo = rev8[(code & 255) as usize & rm] << 8
+  let r_hi = rev8[((code >> 8) & 255) as usize & rm]
+  (r_lo | r_hi) >> (16 - bits)
+}
+
+// Builds length-limited canonical Huffman code lengths (`1..=max_bits`) for `freqs[0..alpha]`.
+// Guaranteed exact Kraft sum == (1 << max_bits) whenever `num_used >= 2` and `num_used <= (1 << max_bits)`.
+@noinline
+fn br_build_huff_lens(
+  freqs: Slice<u32>,
+  alpha: usize,
+  max_bits: usize,
+  inout lens: Buf<u32>,
+) -> usize {
+  if lens.len == 0 || freqs.len == 0 {
+    return 0
+  }
+  let lm = lens.len - 1
+  let fm = freqs.len - 1
+  let mut s: usize = 0
+  while s < alpha {
+    lens[s & lm] = 0
+    s = s + 1
+  }
+
+  let mut nw: [1024]u64 = [0; 1024]
+  let mut ns: [1024]u32 = [0; 1024]
+  let mut n: usize = 0
+  s = 0
+  while s < alpha {
+    let f = freqs[s & fm]
+    if f > 0 {
+      nw[n & 1023] = f as u64
+      ns[n & 1023] = s as u32
+      n = n + 1
+    }
+    s = s + 1
+  }
+  if n == 0 {
+    return 0
+  }
+  if n == 1 {
+    let only: usize = ns[0] as usize
+    lens[only & lm] = 1
+    return 1
+  }
+  if n == 2 {
+    let s0: usize = ns[0] as usize
+    let s1: usize = ns[1] as usize
+    lens[s0 & lm] = 1
+    lens[s1 & lm] = 1
+    return 2
+  }
+
+  // Shell-sort active symbols ascending by frequency (stable/deterministic tie-break by symbol)
+  let mut gaps: [8]usize = [0; 8]
+  gaps[0] = 701
+  gaps[1] = 301
+  gaps[2] = 132
+  gaps[3] = 57
+  gaps[4] = 23
+  gaps[5] = 10
+  gaps[6] = 4
+  gaps[7] = 1
+  for gi in 0..8 {
+    let gap = gaps[gi]
+    if gap < n {
+      let mut i = gap
+      while i < n {
+        let kw = nw[i & 1023]
+        let ks = ns[i & 1023]
+        let mut j = i
+        while j >= gap {
+          let pw = nw[(j - gap) & 1023]
+          let ps = ns[(j - gap) & 1023]
+          if pw > kw || (pw == kw && ps > ks) {
+            nw[j & 1023] = pw
+            ns[j & 1023] = ps
+            j = j - gap
+          } else {
+            break
+          }
+        }
+        nw[j & 1023] = kw
+        ns[j & 1023] = ks
+        i = i + 1
+      }
+    }
+  }
+
+  // 2-queue linear-time Huffman tree merge
+  let mut int_w: [1024]u64 = [0; 1024]
+  let mut leaf_p: [1024]usize = [0; 1024]
+  let mut int_p: [1024]usize = [0; 1024]
+  let mut int_d: [1024]usize = [0; 1024]
+  let mut li: usize = 0
+  let mut head: usize = 0
+  let mut k: usize = 0
+  let merges = n - 1
+  while k < merges {
+    let mut w1: u64 = 0
+    if li < n && (head >= k || nw[li & 1023] <= int_w[head & 1023]) {
+      w1 = nw[li & 1023]
+      leaf_p[li & 1023] = k
+      li = li + 1
+    } else {
+      w1 = int_w[head & 1023]
+      int_p[head & 1023] = k
+      head = head + 1
+    }
+    let mut w2: u64 = 0
+    if li < n && (head >= k || nw[li & 1023] <= int_w[head & 1023]) {
+      w2 = nw[li & 1023]
+      leaf_p[li & 1023] = k
+      li = li + 1
+    } else {
+      w2 = int_w[head & 1023]
+      int_p[head & 1023] = k
+      head = head + 1
+    }
+    int_w[k & 1023] = w1 + w2
+    k = k + 1
+  }
+
+  // Top-down exact depths
+  int_d[(merges - 1) & 1023] = 0
+  if merges >= 2 {
+    let mut j = merges - 2
+    while true {
+      let pj = int_p[j & 1023]
+      int_d[j & 1023] = int_d[pj & 1023] + 1
+      if j == 0 {
+        break
+      }
+      j = j - 1
+    }
+  }
+
+  let mut d: [1024]usize = [0; 1024]
+  let target: u64 = 1 << (max_bits as u64)
+  let mut kraft: u64 = 0
+  let mut i: usize = 0
+  while i < n {
+    let pi = leaf_p[i & 1023]
+    let mut dep = int_d[pi & 1023] + 1
+    if dep > max_bits {
+      dep = max_bits
+    }
+    d[i & 1023] = dep
+    kraft = kraft + (1 << ((max_bits - dep) as u64))
+    i = i + 1
+  }
+
+  // Phase 1: if Kraft overflowed after clamping, lengthen least-frequent symbols with d < max_bits
+  while kraft > target {
+    let mut pick: usize = 0
+    let mut found = false
+    let mut j: usize = 0
+    while j < n {
+      if d[j & 1023] < max_bits {
+        pick = j
+        found = true
+        break
+      }
+      j = j + 1
+    }
+    if !found {
+      break
+    }
+    let nd = d[pick & 1023] + 1
+    d[pick & 1023] = nd
+    kraft = kraft - (1 << ((max_bits - nd) as u64))
+  }
+
+  // Phase 2: if Kraft underflowed, shorten most-frequent symbols whose doubling fits in `target - kraft`
+  while kraft < target {
+    let gap = target - kraft
+    let mut pick: usize = 0
+    let mut found = false
+    let mut j = n - 1
+    while true {
+      let cur_d = d[j & 1023]
+      if cur_d > 1 {
+        let step: u64 = 1 << ((max_bits - cur_d) as u64)
+        if step <= gap {
+          pick = j
+          found = true
+          break
+        }
+      }
+      if j == 0 {
+        break
+      }
+      j = j - 1
+    }
+    if !found {
+      break
+    }
+    let cur_d = d[pick & 1023]
+    kraft = kraft + (1 << ((max_bits - cur_d) as u64))
+    d[pick & 1023] = cur_d - 1
+  }
+
+  i = 0
+  while i < n {
+    let sym: usize = ns[i & 1023] as usize
+    lens[sym & lm] = d[i & 1023] as u32
+    i = i + 1
+  }
+  n
+}
+
+@noinline
+fn br_assign_canonical_codes(
+  lens: Slice<u32>,
+  alpha: usize,
+  rev8: Slice<u32>,
+  inout codes: Buf<u32>,
+) {
+  if lens.len == 0 || codes.len == 0 {
+    return
+  }
+  let lm = lens.len - 1
+  let cm = codes.len - 1
+  let mut bl_count: [16]u32 = [0; 16]
+  let mut s: usize = 0
+  while s < alpha {
+    let l = lens[s & lm]
+    if l > 0 && l <= 15 {
+      let li: usize = (l as usize) & 15
+      bl_count[li] = bl_count[li] + 1
+    }
+    s = s + 1
+  }
+  let mut next_code: [16]u32 = [0; 16]
+  let mut code: u32 = 0
+  for l in 1..16 {
+    code = (code + bl_count[(l - 1) & 15]) << 1
+    next_code[l & 15] = code
+  }
+  s = 0
+  while s < alpha {
+    let l = lens[s & lm]
+    if l > 0 && l <= 15 {
+      let li: usize = (l as usize) & 15
+      let c = next_code[li]
+      next_code[li] = c + 1
+      codes[s & cm] = br_enc_rev_bits(rev8, c, l)
+    } else {
+      codes[s & cm] = 0
+    }
+    s = s + 1
+  }
+}
+
+@inline
+fn br_emit_cl_fixed(inout dst: Buf<u8>, inout bw: BrBitWriter, cval: u32) with { Alloc } {
+  if cval == 0 {
+    br_bw_put(inout dst, inout bw, 0, 2)
+  } else if cval == 4 {
+    br_bw_put(inout dst, inout bw, 1, 2)
+  } else if cval == 3 {
+    br_bw_put(inout dst, inout bw, 2, 2)
+  } else if cval == 2 {
+    br_bw_put(inout dst, inout bw, 3, 3)
+  } else if cval == 1 {
+    br_bw_put(inout dst, inout bw, 7, 4)
+  } else {
+    br_bw_put(inout dst, inout bw, 15, 4)
+  }
+}
+
+// Writes an RFC 7932 prefix code (Simple if <= 4 symbols, Complex if >= 5) and populates
+// exact bit-reversed `codes` and `lens` for encoding the meta-block payload.
+@noinline
+fn br_write_prefix_code(
+  inout dst: Buf<u8>,
+  inout bw: BrBitWriter,
+  freqs: Slice<u32>,
+  alpha: usize,
+  abits: u64,
+  rev8: Slice<u32>,
+  inout lens: Buf<u32>,
+  inout codes: Buf<u32>,
+) with { Alloc } {
+  if freqs.len == 0 || lens.len == 0 || codes.len == 0 {
+    return
+  }
+  let fm = freqs.len - 1
+  let lm = lens.len - 1
+  let cm = codes.len - 1
+
+  let mut used: usize = 0
+  let mut small_s: [4]usize = [0; 4]
+  let mut small_f: [4]u32 = [0; 4]
+  let mut s: usize = 0
+  while s < alpha {
+    lens[s & lm] = 0
+    codes[s & cm] = 0
+    let f = freqs[s & fm]
+    if f > 0 {
+      if used < 4 {
+        small_s[used & 3] = s
+        small_f[used & 3] = f
+      }
+      used = used + 1
+    }
+    s = s + 1
+  }
+
+  // Case 0: no symbols used (emit Simple 1-sym code for symbol 0)
+  if used == 0 {
+    br_bw_put(inout dst, inout bw, 1, 2)  // HSKIP = 1 (simple)
+    br_bw_put(inout dst, inout bw, 0, 2)  // NSYM - 1 = 0
+    br_bw_put(inout dst, inout bw, 0, abits)
+    return
+  }
+
+  // Case 1..4: Simple Prefix Code (RFC 7932 Section 3.4)
+  if used <= 4 {
+    br_bw_put(inout dst, inout bw, 1, 2)  // HSKIP = 1
+    br_bw_put(inout dst, inout bw, (used - 1) as u64, 2)
+    if used == 1 {
+      let s0 = small_s[0]
+      br_bw_put(inout dst, inout bw, s0 as u64, abits)
+      lens[s0 & lm] = 0
+      codes[s0 & cm] = 0
+      return
+    }
+    if used == 2 {
+      let s0 = small_s[0]
+      let s1 = small_s[1]
+      br_bw_put(inout dst, inout bw, s0 as u64, abits)
+      br_bw_put(inout dst, inout bw, s1 as u64, abits)
+      lens[s0 & lm] = 1
+      codes[s0 & cm] = 0
+      lens[s1 & lm] = 1
+      codes[s1 & cm] = 1
+      return
+    }
+    if used == 3 {
+      // Pick most frequent symbol as 1-bit code `s0`, remaining two sorted as 2-bit codes `s1 < s2`
+      let mut best: usize = 0
+      if small_f[1] > small_f[best] { best = 1 }
+      if small_f[2] > small_f[best] { best = 2 }
+      let s0 = small_s[best]
+      let mut s1: usize = 0
+      let mut s2: usize = 0
+      if best == 0 {
+        s1 = small_s[1]
+        s2 = small_s[2]
+      } else if best == 1 {
+        s1 = small_s[0]
+        s2 = small_s[2]
+      } else {
+        s1 = small_s[0]
+        s2 = small_s[1]
+      }
+      br_bw_put(inout dst, inout bw, s0 as u64, abits)
+      br_bw_put(inout dst, inout bw, s1 as u64, abits)
+      br_bw_put(inout dst, inout bw, s2 as u64, abits)
+      lens[s0 & lm] = 1
+      codes[s0 & cm] = 0
+      lens[s1 & lm] = 2
+      codes[s1 & cm] = 1  // bit-rev of 10
+      lens[s2 & lm] = 2
+      codes[s2 & cm] = 3  // bit-rev of 11
+      return
+    }
+    // used == 4: already sorted s0 < s1 < s2 < s3 (tree_sel = 0 -> all 2-bit codes)
+    let s0 = small_s[0]
+    let s1 = small_s[1]
+    let s2 = small_s[2]
+    let s3 = small_s[3]
+    br_bw_put(inout dst, inout bw, s0 as u64, abits)
+    br_bw_put(inout dst, inout bw, s1 as u64, abits)
+    br_bw_put(inout dst, inout bw, s2 as u64, abits)
+    br_bw_put(inout dst, inout bw, s3 as u64, abits)
+    br_bw_put(inout dst, inout bw, 0, 1)  // tree_sel = 0
+    lens[s0 & lm] = 2
+    codes[s0 & cm] = 0  // 00
+    lens[s1 & lm] = 2
+    codes[s1 & cm] = 2  // 10 (bit-rev of 01)
+    lens[s2 & lm] = 2
+    codes[s2 & cm] = 1  // 01 (bit-rev of 10)
+    lens[s3 & lm] = 2
+    codes[s3 & cm] = 3  // 11
+    return
+  }
+
+  // Case >= 5: Complex Prefix Code (RFC 7932 Section 3.5)
+  let _ = br_build_huff_lens(freqs, alpha, 15, inout lens)
+  br_assign_canonical_codes(lens.as_slice(), alpha, rev8, inout codes)
+
+  let mut last_nz: usize = 0
+  s = 0
+  while s < alpha {
+    if lens[s & lm] > 0 {
+      last_nz = s
+    }
+    s = s + 1
+  }
+
+  // RLE-encode `lens[0..=last_nz]` with bijective base-4 (sym 16) and bijective base-8 (sym 17)
+  let mut rle_sym: [1024]u32 = [0; 1024]
+  let mut rle_ex: [1024]u32 = [0; 1024]
+  let mut rle_n: usize = 0
+  let mut prev_nz: u32 = 8
+  let mut idx: usize = 0
+  let end_nz = last_nz + 1
+  while idx < end_nz {
+    let cur = lens[idx & lm]
+    let mut run: usize = 1
+    while idx + run < end_nz && lens[(idx + run) & lm] == cur {
+      run = run + 1
+    }
+    if cur == 0 {
+      if run >= 3 {
+        let mut digs: [16]u32 = [0; 16]
+        let mut dn: usize = 0
+        let mut v = run - 2
+        while v > 0 {
+          let vm1 = v - 1
+          digs[dn & 15] = (vm1 & 7) as u32
+          dn = dn + 1
+          v = vm1 >> 3
+        }
+        while dn > 0 {
+          dn = dn - 1
+          rle_sym[rle_n & 1023] = 17
+          rle_ex[rle_n & 1023] = digs[dn & 15]
+          rle_n = rle_n + 1
+        }
+      } else {
+        for _k in 0..run {
+          rle_sym[rle_n & 1023] = 0
+          rle_ex[rle_n & 1023] = 0
+          rle_n = rle_n + 1
+        }
+      }
+      idx = idx + run
+    } else {
+      let mut rem = run
+      if cur != prev_nz {
+        rle_sym[rle_n & 1023] = cur
+        rle_ex[rle_n & 1023] = 0
+        rle_n = rle_n + 1
+        prev_nz = cur
+        rem = rem - 1
+      }
+      if rem >= 3 {
+        let mut digs: [16]u32 = [0; 16]
+        let mut dn: usize = 0
+        let mut v = rem - 2
+        while v > 0 {
+          let vm1 = v - 1
+          digs[dn & 15] = (vm1 & 3) as u32
+          dn = dn + 1
+          v = vm1 >> 2
+        }
+        while dn > 0 {
+          dn = dn - 1
+          rle_sym[rle_n & 1023] = 16
+          rle_ex[rle_n & 1023] = digs[dn & 15]
+          rle_n = rle_n + 1
+        }
+      } else {
+        for _k in 0..rem {
+          rle_sym[rle_n & 1023] = cur
+          rle_ex[rle_n & 1023] = 0
+          rle_n = rle_n + 1
+        }
+      }
+      idx = idx + run
+    }
+  }
+
+  let mut cl_freq = BufU32::zeros(32)
+  defer { cl_freq.free() }
+  let mut cl_lens = BufU32::zeros(32)
+  defer { cl_lens.free() }
+  let mut cl_codes = BufU32::zeros(32)
+  defer { cl_codes.free() }
+  if cl_freq.len == 0 || cl_lens.len == 0 || cl_codes.len == 0 {
+    return
+  }
+  let cfm = cl_freq.len - 1
+  let clm = cl_lens.len - 1
+  let ccm = cl_codes.len - 1
+
+  let mut ri: usize = 0
+  while ri < rle_n {
+    let cs: usize = (rle_sym[ri & 1023] as usize) & cfm
+    cl_freq[cs] = cl_freq[cs] + 1
+    ri = ri + 1
+  }
+
+  let cl_used = br_build_huff_lens(cl_freq.as_slice(), 18, 5, inout cl_lens)
+  if cl_used >= 2 {
+    br_assign_canonical_codes(cl_lens.as_slice(), 18, rev8, inout cl_codes)
+  }
+
+  // Emit HSKIP = 0 (2 bits) + code-length prefix code table
+  br_bw_put(inout dst, inout bw, 0, 2)
+  let mut space: i64 = 32
+  for ci in 0..18 {
+    let target = cl_order_tbl(ci)
+    let cval = cl_lens[target & clm]
+    br_emit_cl_fixed(inout dst, inout bw, cval)
+    if cval != 0 {
+      space = space - ((32 >> cval) as i64)
+      if cl_used >= 2 && space <= 0 {
+        break
+      }
+    }
+  }
+
+  // If only 1 CL symbol was used, its code length during RLE symbol emission is 0 bits
+  if cl_used == 1 {
+    for ci in 0..18 {
+      cl_lens[ci & clm] = 0
+      cl_codes[ci & ccm] = 0
+    }
+  }
+
+  // Emit the RLE-encoded code-length sequence
+  ri = 0
+  while ri < rle_n {
+    let cs: usize = rle_sym[ri & 1023] as usize
+    let cl = cl_lens[cs & clm]
+    if cl > 0 {
+      br_bw_put(inout dst, inout bw, cl_codes[cs & ccm] as u64, cl as u64)
+    }
+    if cs == 16 {
+      br_bw_put(inout dst, inout bw, rle_ex[ri & 1023] as u64, 2)
+    } else if cs == 17 {
+      br_bw_put(inout dst, inout bw, rle_ex[ri & 1023] as u64, 3)
+    }
+    ri = ri + 1
+  }
+}
+
+@inline
+fn br_enc_hash4(src: Slice<u8>, pos: usize) -> usize {
+  if pos <= src.len && pos + 4 <= src.len {
+    let v: u32 = src.load_u32_le(pos)
+    return (((v * 0x1e35a7bd) >> 17) as usize) & BR_ENC_HASH_MASK
+  }
+  0
+}
+
+@inline
+fn br_enc_match_len(src: Slice<u8>, a_in: usize, b_in: usize, limit: usize) -> usize {
+  let slen = src.len
+  let mut a = a_in
+  let mut b = b_in
+  let mut m: usize = 0
+  while b + 8 <= limit {
+    if a <= slen && a + 8 <= slen && b <= slen && b + 8 <= slen {
+      let diff = src.load_u64_le(a) ^ src.load_u64_le(b)
+      if diff != 0 {
+        return m + br_enc_first_diff_byte(diff)
+      }
+      a = a + 8
+      b = b + 8
+      m = m + 8
+    } else {
+      break
+    }
+  }
+  while b < limit {
+    if a < slen && b < slen {
+      if src[a] != src[b] {
+        break
+      }
+      a = a + 1
+      b = b + 1
+      m = m + 1
+    } else {
+      break
+    }
+  }
+  m
+}
+
+// Reusable RFC 7932 Brotli Encoder state.
+pub linear struct BrotliEncoder {
+  head: Buf<u32>,
+  prev: Buf<u32>,
+  c_ilen: Buf<u32>,
+  c_clen: Buf<u32>,
+  c_dist: Buf<u32>,
+  c_sym: Buf<u32>,
+  c_dsym: Buf<u32>,
+  c_dex: Buf<u32>,
+  c_dnb: Buf<u32>,
+  lit_freq: Buf<u32>,
+  cmd_freq: Buf<u32>,
+  dist_freq: Buf<u32>,
+  lit_len: Buf<u32>,
+  lit_code: Buf<u32>,
+  cmd_len: Buf<u32>,
+  cmd_code: Buf<u32>,
+  dist_len: Buf<u32>,
+  dist_code: Buf<u32>,
+  rev8: Buf<u32>,
+}
+
+pub fn brotli_encoder_new() -> BrotliEncoder with { Alloc } {
+  let head = BufU32::zeros(BR_ENC_HASH_SIZE)
+  let prev = BufU32::zeros(BR_ENC_CHAIN_SIZE)
+  let c_ilen = BufU32::zeros(32768)
+  let c_clen = BufU32::zeros(32768)
+  let c_dist = BufU32::zeros(32768)
+  let c_sym = BufU32::zeros(32768)
+  let c_dsym = BufU32::zeros(32768)
+  let c_dex = BufU32::zeros(32768)
+  let c_dnb = BufU32::zeros(32768)
+  let lit_freq = BufU32::zeros(256)
+  let cmd_freq = BufU32::zeros(1024)
+  let dist_freq = BufU32::zeros(64)
+  let lit_len = BufU32::zeros(256)
+  let lit_code = BufU32::zeros(256)
+  let cmd_len = BufU32::zeros(1024)
+  let cmd_code = BufU32::zeros(1024)
+  let dist_len = BufU32::zeros(64)
+  let dist_code = BufU32::zeros(64)
+  let mut rev8 = BufU32::zeros(256)
+  if rev8.len >= 256 {
+    let rm = rev8.len - 1
+    for i in 0..256 {
+      let mut x: u32 = i as u32
+      x = ((x & 0x55) << 1) | ((x >> 1) & 0x55)
+      x = ((x & 0x33) << 2) | ((x >> 2) & 0x33)
+      x = ((x & 0x0f) << 4) | ((x >> 4) & 0x0f)
+      rev8[i & rm] = x
+    }
+  }
+  BrotliEncoder {
+    head: head,
+    prev: prev,
+    c_ilen: c_ilen,
+    c_clen: c_clen,
+    c_dist: c_dist,
+    c_sym: c_sym,
+    c_dsym: c_dsym,
+    c_dex: c_dex,
+    c_dnb: c_dnb,
+    lit_freq: lit_freq,
+    cmd_freq: cmd_freq,
+    dist_freq: dist_freq,
+    lit_len: lit_len,
+    lit_code: lit_code,
+    cmd_len: cmd_len,
+    cmd_code: cmd_code,
+    dist_len: dist_len,
+    dist_code: dist_code,
+    rev8: rev8,
+  }
+}
+
+pub fn brotli_encoder_free(move enc: BrotliEncoder) with { Alloc } {
+  enc.head.free()
+  enc.prev.free()
+  enc.c_ilen.free()
+  enc.c_clen.free()
+  enc.c_dist.free()
+  enc.c_sym.free()
+  enc.c_dsym.free()
+  enc.c_dex.free()
+  enc.c_dnb.free()
+  enc.lit_freq.free()
+  enc.cmd_freq.free()
+  enc.dist_freq.free()
+  enc.lit_len.free()
+  enc.lit_code.free()
+  enc.cmd_len.free()
+  enc.cmd_code.free()
+  enc.dist_len.free()
+  enc.dist_code.free()
+  enc.rev8.free()
+  consume(move enc)
+}
+
+@noinline
+fn br_enc_zero_u32(inout b: Buf<u32>, count: usize) {
+  let lim = select(count <= b.len, count, b.len)
+  let mut i: usize = 0
+  while i + 4 <= lim && i + 4 <= b.len {
+    b[i] = 0
+    b[i + 1] = 0
+    b[i + 2] = 0
+    b[i + 3] = 0
+    i = i + 4
+  }
+  while i < lim && i < b.len {
+    b[i] = 0
+    i = i + 1
+  }
+}
+
+@inline
+fn br_enc_hash_insert(src: Slice<u8>, pos: usize, inout enc: BrotliEncoder) {
+  if enc.head.len == 0 || enc.prev.len == 0 {
+    return
+  }
+  let h = br_enc_hash4(src, pos)
+  let hm = enc.head.len - 1
+  let pm = enc.prev.len - 1
+  let old = enc.head[h & hm]
+  enc.prev[pos & BR_ENC_CHAIN_MASK & pm] = old
+  enc.head[h & hm] = (pos + 1) as u32
+}
+
+@noinline
+fn br_enc_grow_cmds(inout enc: BrotliEncoder) with { Alloc } {
+  let mut ncap = enc.c_ilen.len * 2
+  if ncap < 32768 {
+    ncap = 32768
+  }
+  enc.c_ilen.resize(ncap, 0)
+  enc.c_clen.resize(ncap, 0)
+  enc.c_dist.resize(ncap, 0)
+  enc.c_sym.resize(ncap, 0)
+  enc.c_dsym.resize(ncap, 0)
+  enc.c_dex.resize(ncap, 0)
+  enc.c_dnb.resize(ncap, 0)
+}
+
+@noinline
+fn br_enc_push_cmd(inout enc: BrotliEncoder, ncmds: usize, ilen: usize, clen: usize, dist: usize) with { Alloc } {
+  if ncmds >= enc.c_ilen.len || ncmds >= enc.c_clen.len || ncmds >= enc.c_dist.len {
+    br_enc_grow_cmds(inout enc)
+  }
+  if ncmds < enc.c_ilen.len && ncmds < enc.c_clen.len && ncmds < enc.c_dist.len {
+    enc.c_ilen[ncmds] = ilen as u32
+    enc.c_clen[ncmds] = clen as u32
+    enc.c_dist[ncmds] = dist as u32
+  }
+}
+
+@noinline
+fn br_enc_write_huff_table(
+  inout dst: Buf<u8>,
+  inout bw: BrBitWriter,
+  which: u32,
+  inout enc: BrotliEncoder,
+) with { Alloc } {
+  let alpha: usize = if which == 0 { 256 } else if which == 1 { 704 } else { 64 }
+  let abits: u64 = if which == 0 { 8 } else if which == 1 { 10 } else { 6 }
+  let mut freqs_copy = BufU32::zeros(1024)
+  defer { freqs_copy.free() }
+  let mut lens_tmp = BufU32::zeros(1024)
+  defer { lens_tmp.free() }
+  let mut codes_tmp = BufU32::zeros(1024)
+  defer { codes_tmp.free() }
+  if freqs_copy.len == 0 || lens_tmp.len == 0 || codes_tmp.len == 0 {
+    return
+  }
+  let fm = freqs_copy.len - 1
+  let ltm = lens_tmp.len - 1
+  let ctm = codes_tmp.len - 1
+  if which == 0 {
+    if enc.lit_freq.len == 0 || enc.lit_len.len == 0 || enc.lit_code.len == 0 { return }
+    let sm = enc.lit_freq.len - 1
+    for i in 0..256 {
+      freqs_copy[i & fm] = enc.lit_freq[i & sm]
+    }
+    br_write_prefix_code(inout dst, inout bw, freqs_copy.as_slice(), alpha, abits, enc.rev8.as_slice(), inout lens_tmp, inout codes_tmp)
+    if lens_tmp.len == 0 || codes_tmp.len == 0 { return }
+    let ltm2 = lens_tmp.len - 1
+    let ctm2 = codes_tmp.len - 1
+    let lm = enc.lit_len.len - 1
+    let cm = enc.lit_code.len - 1
+    for i in 0..256 {
+      enc.lit_len[i & lm] = lens_tmp[i & ltm2]
+      enc.lit_code[i & cm] = codes_tmp[i & ctm2]
+    }
+  } else if which == 1 {
+    if enc.cmd_freq.len == 0 || enc.cmd_len.len == 0 || enc.cmd_code.len == 0 { return }
+    let sm = enc.cmd_freq.len - 1
+    for i in 0..704 {
+      freqs_copy[i & fm] = enc.cmd_freq[i & sm]
+    }
+    br_write_prefix_code(inout dst, inout bw, freqs_copy.as_slice(), alpha, abits, enc.rev8.as_slice(), inout lens_tmp, inout codes_tmp)
+    if lens_tmp.len == 0 || codes_tmp.len == 0 { return }
+    let ltm2 = lens_tmp.len - 1
+    let ctm2 = codes_tmp.len - 1
+    let lm = enc.cmd_len.len - 1
+    let cm = enc.cmd_code.len - 1
+    for i in 0..704 {
+      enc.cmd_len[i & lm] = lens_tmp[i & ltm2]
+      enc.cmd_code[i & cm] = codes_tmp[i & ctm2]
+    }
+  } else {
+    if enc.dist_freq.len == 0 || enc.dist_len.len == 0 || enc.dist_code.len == 0 { return }
+    let sm = enc.dist_freq.len - 1
+    for i in 0..64 {
+      freqs_copy[i & fm] = enc.dist_freq[i & sm]
+    }
+    br_write_prefix_code(inout dst, inout bw, freqs_copy.as_slice(), alpha, abits, enc.rev8.as_slice(), inout lens_tmp, inout codes_tmp)
+    if lens_tmp.len == 0 || codes_tmp.len == 0 { return }
+    let ltm2 = lens_tmp.len - 1
+    let ctm2 = codes_tmp.len - 1
+    let lm = enc.dist_len.len - 1
+    let cm = enc.dist_code.len - 1
+    for i in 0..64 {
+      enc.dist_len[i & lm] = lens_tmp[i & ltm2]
+      enc.dist_code[i & cm] = codes_tmp[i & ctm2]
+    }
+  }
+}
+
+@noinline
+fn br_enc_find_match(
+  src: Slice<u8>,
+  pos: usize,
+  blk_end: usize,
+  d0: usize,
+  max_chain: usize,
+  head: Slice<u32>,
+  prev: Slice<u32>,
+) -> u64 {
+  if pos + 4 > blk_end || head.len == 0 || prev.len == 0 {
+    return 0
+  }
+  let slen = src.len
+  let hm = head.len - 1
+  let pm = prev.len - 1
+  let mut best_len: usize = 3
+  let mut best_dist: usize = 0
+
+  // Check last distance `d0` first (bonus: free implicit distance 0!)
+  if d0 > 0 && d0 <= pos && d0 <= BR_ENC_MAX_WINDOW {
+    let ref_p = pos - d0
+    if ref_p <= slen && ref_p + 4 <= slen && pos <= slen && pos + 4 <= slen {
+      if src.load_u32_le(ref_p) == src.load_u32_le(pos) {
+        let ml = 4 + br_enc_match_len(src, ref_p + 4, pos + 4, blk_end)
+        best_len = ml
+        best_dist = d0
+        if ml >= 64 {
+          return ((best_len as u64) << 32) | (best_dist as u64)
+        }
+      }
+    }
+  }
+
+  let h = br_enc_hash4(src, pos)
+  let mut cur_tag: usize = head[h & hm] as usize
+  let cur_w = if pos <= slen && pos + 4 <= slen { src.load_u32_le(pos) } else { 0 }
+  let mut steps: usize = 0
+  while cur_tag != 0 && steps < max_chain {
+    let cand = cur_tag - 1
+    if cand >= pos {
+      break
+    }
+    let dist = pos - cand
+    if dist > BR_ENC_MAX_WINDOW {
+      break
+    }
+    let cb = cand + best_len
+    let pb = pos + best_len
+    if cb < slen && pb < slen && cand <= slen && cand + 4 <= slen {
+      if src[cb] == src[pb] && src.load_u32_le(cand) == cur_w {
+        let ml = 4 + br_enc_match_len(src, cand + 4, pos + 4, blk_end)
+        if ml > best_len || (ml == best_len && dist < best_dist) {
+          best_len = ml
+          best_dist = dist
+          if best_len >= 64 || pos + best_len >= blk_end {
+            break
+          }
+        }
+      }
+    }
+    if dist >= BR_ENC_CHAIN_SIZE {
+      break
+    }
+    let next_tag: usize = prev[cand & BR_ENC_CHAIN_MASK & pm] as usize
+    if next_tag >= cur_tag {
+      break
+    }
+    cur_tag = next_tag
+    steps = steps + 1
+  }
+
+  if best_len < 4 {
+    return 0
+  }
+  ((best_len as u64) << 32) | (best_dist as u64)
+}
+
+@noinline
+fn br_enc_write_mlen(inout dst: Buf<u8>, inout bw: BrBitWriter, mlen: usize) with { Alloc } {
+  let raw: u64 = (mlen - 1) as u64
+  if raw < 65536 {
+    br_bw_put(inout dst, inout bw, 0, 2)  // 4 nibbles
+    br_bw_put(inout dst, inout bw, raw, 16)
+  } else if raw < 1048576 {
+    br_bw_put(inout dst, inout bw, 1, 2)  // 5 nibbles
+    br_bw_put(inout dst, inout bw, raw, 20)
+  } else {
+    br_bw_put(inout dst, inout bw, 2, 2)  // 6 nibbles
+    br_bw_put(inout dst, inout bw, raw, 24)
+  }
+}
+
+@noinline
+fn br_enc_write_uncompressed_block(
+  src: Slice<u8>,
+  blk_start: usize,
+  mlen: usize,
+  is_last: bool,
+  inout dst: Buf<u8>,
+  inout bw: BrBitWriter,
+) with { Alloc } {
+  // RFC 7932: uncompressed meta-block MUST have ISLAST=0, ISUNCOMPRESSED=1
+  br_bw_put(inout dst, inout bw, 0, 1)  // ISLAST = 0
+  br_enc_write_mlen(inout dst, inout bw, mlen)
+  br_bw_put(inout dst, inout bw, 1, 1)  // ISUNCOMPRESSED = 1
+  br_bw_align(inout dst, inout bw)
+  let op = bw.op
+  if op + mlen + 16 > dst.len {
+    br_bw_grow(inout dst, op + mlen + 64)
+  }
+  let mut i: usize = 0
+  while i + 16 <= mlen {
+    let si = blk_start + i
+    let di = op + i
+    if si <= src.len && si + 16 <= src.len && di <= dst.len && di + 16 <= dst.len {
+      u8x16::load(src, si).store(dst, di)
+      i = i + 16
+    } else {
+      break
+    }
+  }
+  while i < mlen {
+    let si = blk_start + i
+    let di = op + i
+    if si < src.len && di < dst.len {
+      dst[di] = src[si]
+    }
+    i = i + 1
+  }
+  bw.op = op + mlen
+  if is_last {
+    // Emit empty last meta-block: ISLAST=1, ISLASTEMPTY=1
+    br_bw_put(inout dst, inout bw, 3, 2)
+  }
+}
+
+// Reusable RFC 7932 Brotli compression into `dst`.
+// Automatically grows `dst` as needed; returns `Ok(compressed_len)`.
+pub fn brotli_compress_into(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout enc: BrotliEncoder,
+) -> Result<usize, i32> with { Alloc } {
+  let slen = src.len
+  if dst.len < 64 {
+    br_bw_grow(inout dst, 4096)
+  }
+  let mut bw = BrBitWriter { op: 0, acc: 0, nbits: 0 }
+
+  // Empty input: canonical 1-byte RFC 7932 stream `0x06` (WBITS=16, ISLAST=1, ISLASTEMPTY=1)
+  if slen == 0 {
+    br_bw_put(inout dst, inout bw, 0, 1)  // WBITS = 16
+    br_bw_put(inout dst, inout bw, 3, 2)  // ISLAST = 1, ISLASTEMPTY = 1
+    br_bw_align(inout dst, inout bw)
+    return Ok(bw.op)
+  }
+
+  // Stream header: WBITS = 22 (1 bit `1` + 3 bits `5` = 0b1011 = 11)
+  br_bw_put(inout dst, inout bw, 11, 4)
+
+  // Reset hash table head for this stream
+  br_enc_zero_u32(inout enc.head, BR_ENC_HASH_SIZE)
+
+  // Persistent 4-entry distance ring buffer across meta-blocks (RFC 7932 Section 4)
+  let mut d0: usize = 4
+  let mut d1: usize = 11
+  let mut d2: usize = 15
+  let mut d3: usize = 16
+
+  let mut blk_start: usize = 0
+  while blk_start < slen {
+    let rem = slen - blk_start
+    let mlen = select(rem < BR_ENC_METABLOCK_SIZE, rem, BR_ENC_METABLOCK_SIZE)
+    let blk_end = blk_start + mlen
+    let is_last = blk_end >= slen
+
+    // Tiny blocks (< 16 bytes): uncompressed is smaller than prefix code headers
+    if mlen < 16 {
+      let mut ip_ins = blk_start
+      while ip_ins + 4 <= blk_end {
+        br_enc_hash_insert(src, ip_ins, inout enc)
+        ip_ins = ip_ins + 1
+      }
+      br_enc_write_uncompressed_block(src, blk_start, mlen, is_last, inout dst, inout bw)
+      blk_start = blk_end
+      continue
+    }
+
+    // Snapshot bitwriter & distance cache for uncompressed fallback
+    let saved_op = bw.op
+    let saved_acc = bw.acc
+    let saved_nbits = bw.nbits
+    let saved_d0 = d0
+    let saved_d1 = d1
+    let saved_d2 = d2
+    let saved_d3 = d3
+
+    // 1. LZ77 Hash-Chain Match Finding with 1-step lazy lookahead
+    let mut ncmds: usize = 0
+    let mut pos = blk_start
+    let mut lit_start = blk_start
+
+    while pos < blk_end {
+      let mut m_pack: u64 = 0
+      if pos + 4 <= blk_end {
+        m_pack = br_enc_find_match(src, pos, blk_end, d0, 16, enc.head.as_slice(), enc.prev.as_slice())
+      }
+      let mut mlen_best: usize = (m_pack >> 32) as usize
+      let mut mdist_best: usize = (m_pack & 0xffffffff) as usize
+
+      if mlen_best >= 4 {
+        // 1-step lazy lookahead for short/medium matches
+        if mlen_best < 32 && pos + 5 <= blk_end {
+          br_enc_hash_insert(src, pos, inout enc)
+          let next_pack = br_enc_find_match(src, pos + 1, blk_end, d0, 6, enc.head.as_slice(), enc.prev.as_slice())
+          let next_len: usize = (next_pack >> 32) as usize
+          let next_dist: usize = (next_pack & 0xffffffff) as usize
+          if next_len >= mlen_best + 2 {
+            pos = pos + 1
+            mlen_best = next_len
+            mdist_best = next_dist
+          } else {
+            let ilen = pos - lit_start
+            br_enc_push_cmd(inout enc, ncmds, ilen, mlen_best, mdist_best)
+            ncmds = ncmds + 1
+
+            let ins_lim = select(mlen_best <= 32, mlen_best, 16)
+            let mut k: usize = 1
+            while k < ins_lim && pos + k + 4 <= slen {
+              br_enc_hash_insert(src, pos + k, inout enc)
+              k = k + 1
+            }
+            if mlen_best > 32 && pos + mlen_best >= 4 {
+              let mut t = pos + mlen_best - 4
+              while t < pos + mlen_best && t + 4 <= slen {
+                br_enc_hash_insert(src, t, inout enc)
+                t = t + 1
+              }
+            }
+            pos = pos + mlen_best
+            lit_start = pos
+            continue
+          }
+        }
+
+        let ilen = pos - lit_start
+        br_enc_push_cmd(inout enc, ncmds, ilen, mlen_best, mdist_best)
+        ncmds = ncmds + 1
+
+        let ins_lim = select(mlen_best <= 32, mlen_best, 16)
+        let mut k: usize = 0
+        while k < ins_lim && pos + k + 4 <= slen {
+          br_enc_hash_insert(src, pos + k, inout enc)
+          k = k + 1
+        }
+        if mlen_best > 32 && pos + mlen_best >= 4 {
+          let mut t = pos + mlen_best - 4
+          while t < pos + mlen_best && t + 4 <= slen {
+            br_enc_hash_insert(src, t, inout enc)
+            t = t + 1
+          }
+        }
+        pos = pos + mlen_best
+        lit_start = pos
+      } else {
+        if pos + 4 <= slen {
+          br_enc_hash_insert(src, pos, inout enc)
+        }
+        pos = pos + 1
+      }
+    }
+
+    // Trailing literals (dummy copy_len = 0 sentinel -> encoded as cc=2 (copy_len=4), no dist emitted!)
+    let tail_lits = blk_end - lit_start
+    if tail_lits > 0 {
+      br_enc_push_cmd(inout enc, ncmds, tail_lits, 0, 0)
+      ncmds = ncmds + 1
+    }
+
+    // 2. Encode commands & tally literal/command/distance symbol frequencies
+    br_enc_zero_u32(inout enc.lit_freq, 256)
+    br_enc_zero_u32(inout enc.cmd_freq, 704)
+    br_enc_zero_u32(inout enc.dist_freq, 64)
+
+    if enc.lit_freq.len == 0 || enc.cmd_freq.len == 0 || enc.dist_freq.len == 0 {
+      return Err(BROTLI_ERR_CORRUPT)
+    }
+    let lfm = enc.lit_freq.len - 1
+    let cfm = enc.cmd_freq.len - 1
+    let dfm = enc.dist_freq.len - 1
+
+    let mut cur_src = blk_start
+    let mut ci: usize = 0
+    while ci < ncmds {
+      if ci >= enc.c_ilen.len || ci >= enc.c_clen.len || ci >= enc.c_dist.len || ci >= enc.c_sym.len || ci >= enc.c_dsym.len || ci >= enc.c_dex.len || ci >= enc.c_dnb.len {
+        break
+      }
+      let ilen: usize = enc.c_ilen[ci] as usize
+      let clen: usize = enc.c_clen[ci] as usize
+      let dist: usize = enc.c_dist[ci] as usize
+
+      let mut li: usize = 0
+      while li < ilen {
+        let si = cur_src + li
+        if si < slen {
+          let b: usize = (src[si] as usize) & lfm
+          enc.lit_freq[b] = enc.lit_freq[b] + 1
+        }
+        li = li + 1
+      }
+      cur_src = cur_src + ilen + clen
+
+      let ic = br_enc_ins_code(ilen)
+      if clen == 0 {
+        // Trailing-literal-only final command (decoder stops right after literals!)
+        let cc: usize = 2  // dummy copy_len = 4, 0 extra bits
+        let impl_d0 = ic < 8
+        let csym = br_enc_cmd_sym(ic, cc, impl_d0)
+        enc.c_sym[ci] = csym as u32
+        enc.c_dsym[ci] = 0xffffffff
+        enc.c_dex[ci] = 0
+        enc.c_dnb[ci] = 0
+        enc.cmd_freq[csym & cfm] = enc.cmd_freq[csym & cfm] + 1
+      } else {
+        let cc = br_enc_cpy_code(clen)
+        let dpack = br_enc_dist_code(dist, d0, d1, d2, d3)
+        let dc: usize = (dpack & 255) as usize
+        let dnb: u32 = ((dpack >> 8) & 255) as u32
+        let dex: u32 = (dpack >> 16) as u32
+        let can_impl = dc == 0 && ic < 8 && cc < 16
+        let csym = br_enc_cmd_sym(ic, cc, can_impl)
+        enc.c_sym[ci] = csym as u32
+        enc.cmd_freq[csym & cfm] = enc.cmd_freq[csym & cfm] + 1
+        if can_impl {
+          enc.c_dsym[ci] = 0xffffffff
+          enc.c_dex[ci] = 0
+          enc.c_dnb[ci] = 0
+        } else {
+          enc.c_dsym[ci] = dc as u32
+          enc.c_dex[ci] = dex
+          enc.c_dnb[ci] = dnb
+          enc.dist_freq[dc & dfm] = enc.dist_freq[dc & dfm] + 1
+        }
+        if dc != 0 {
+          d3 = d2
+          d2 = d1
+          d1 = d0
+          d0 = dist
+        }
+      }
+      ci = ci + 1
+    }
+
+    // 3. Emit Compressed Meta-block Header (RFC 7932 Section 9.2)
+    if is_last {
+      br_bw_put(inout dst, inout bw, 1, 1)  // ISLAST = 1
+      br_bw_put(inout dst, inout bw, 0, 1)  // ISLASTEMPTY = 0
+      br_enc_write_mlen(inout dst, inout bw, mlen)
+    } else {
+      br_bw_put(inout dst, inout bw, 0, 1)  // ISLAST = 0
+      br_enc_write_mlen(inout dst, inout bw, mlen)
+      br_bw_put(inout dst, inout bw, 0, 1)  // ISUNCOMPRESSED = 0
+    }
+    // Single block type for L, I, D (3 bits = 0)
+    // NPOSTFIX = 0 (2 bits = 0), NDIRECT = 0 (4 bits = 0)
+    // CMODE[0] = 0 (2 bits = 0), NTREESL = 1 (1 bit = 0), NTREESD = 1 (1 bit = 0)
+    // Total: 13 zero bits!
+    br_bw_put(inout dst, inout bw, 0, 13)
+
+    // 4. Emit the 3 Prefix Codes (Literals: 256, Commands: 704, Distances: 64)
+    br_enc_write_huff_table(inout dst, inout bw, 0, inout enc)
+    br_enc_write_huff_table(inout dst, inout bw, 1, inout enc)
+    br_enc_write_huff_table(inout dst, inout bw, 2, inout enc)
+
+    // 5. Emit Meta-block Command & Literal Bitstream
+    if enc.lit_len.len == 0 || enc.lit_code.len == 0 || enc.cmd_len.len == 0 || enc.cmd_code.len == 0 || enc.dist_len.len == 0 || enc.dist_code.len == 0 {
+      return Err(BROTLI_ERR_CORRUPT)
+    }
+    let llm = enc.lit_len.len - 1
+    let lcm = enc.lit_code.len - 1
+    let clm = enc.cmd_len.len - 1
+    let ccm = enc.cmd_code.len - 1
+    let dlm = enc.dist_len.len - 1
+    let dcm = enc.dist_code.len - 1
+
+    cur_src = blk_start
+    ci = 0
+    while ci < ncmds {
+      if ci >= enc.c_ilen.len || ci >= enc.c_clen.len || ci >= enc.c_sym.len || ci >= enc.c_dsym.len || ci >= enc.c_dex.len || ci >= enc.c_dnb.len {
+        break
+      }
+      let ilen: usize = enc.c_ilen[ci] as usize
+      let clen: usize = enc.c_clen[ci] as usize
+      let csym: usize = enc.c_sym[ci] as usize
+
+      let cl_bits = enc.cmd_len[csym & clm] as u64
+      if cl_bits > 0 {
+        br_bw_put(inout dst, inout bw, enc.cmd_code[csym & ccm] as u64, cl_bits)
+      }
+
+      let ic = br_enc_ins_code(ilen)
+      let iex = br_enc_ins_ex(ic)
+      if iex > 0 {
+        br_bw_put(inout dst, inout bw, (ilen - br_enc_ins_off(ic)) as u64, iex)
+      }
+
+      if clen > 0 {
+        let cc = br_enc_cpy_code(clen)
+        let cex = br_enc_cpy_ex(cc)
+        if cex > 0 {
+          br_bw_put(inout dst, inout bw, (clen - br_enc_cpy_off(cc)) as u64, cex)
+        }
+      }
+
+      let mut li: usize = 0
+      while li < ilen {
+        let si = cur_src + li
+        if si < slen {
+          let b: usize = src[si] as usize
+          let ll = enc.lit_len[b & llm] as u64
+          if ll > 0 {
+            br_bw_put(inout dst, inout bw, enc.lit_code[b & lcm] as u64, ll)
+          }
+        }
+        li = li + 1
+      }
+      cur_src = cur_src + ilen + clen
+
+      let dsym = enc.c_dsym[ci]
+      if dsym != 0xffffffff {
+        let di: usize = dsym as usize
+        let dl = enc.dist_len[di & dlm] as u64
+        if dl > 0 {
+          br_bw_put(inout dst, inout bw, enc.dist_code[di & dcm] as u64, dl)
+        }
+        let dnb = enc.c_dnb[ci] as u64
+        if dnb > 0 {
+          br_bw_put(inout dst, inout bw, enc.c_dex[ci] as u64, dnb)
+        }
+      }
+
+      ci = ci + 1
+    }
+
+    // 6. Uncompressed fallback if compressed meta-block did not shrink the block
+    let comp_bytes = bw.op - saved_op
+    if comp_bytes >= mlen + 4 {
+      bw.op = saved_op
+      bw.acc = saved_acc
+      bw.nbits = saved_nbits
+      d0 = saved_d0
+      d1 = saved_d1
+      d2 = saved_d2
+      d3 = saved_d3
+      br_enc_write_uncompressed_block(src, blk_start, mlen, is_last, inout dst, inout bw)
+    }
+
+    blk_start = blk_end
+  }
+
+  br_bw_align(inout dst, inout bw)
+  Ok(bw.op)
+}
+
+// One-shot RFC 7932 Brotli compression returning an exact-sized `Buf<u8>`.
+pub fn brotli_compress(src: Slice<u8>) -> Result<Buf<u8>, i32> with { Alloc } {
+  let mut enc = brotli_encoder_new()
+  defer { brotli_encoder_free(move enc) }
+  let mut init_cap = src.len + (src.len >> 4) + 128
+  if init_cap < 4096 { init_cap = 4096 }
+  let mut dst = BufU8::zeros(init_cap)
+  let r = brotli_compress_into(src, inout dst, inout enc)
+  match r {
+    Ok(n) => {
+      dst.resize(n, 0)
+      Ok(dst)
+    }
+    Err(code) => {
+      dst.free()
+      Err(code)
+    }
+  }
+}

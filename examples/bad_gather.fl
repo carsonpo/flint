@@ -1,0 +1,10 @@
+// Negative control: off-by-one refined index `0..100001` into `[100000]u64` MUST fail with F301!
+
+fn bad_gather(table: [100000]u64, indices: Slice<u32 in 0..100001>) -> u64 {
+  let mut sum: u64 = 0
+  for i in 0..indices.len {
+    let idx = indices[i]
+    sum = sum + table[idx]
+  }
+  sum
+}

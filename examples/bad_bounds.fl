@@ -1,0 +1,13 @@
+// Negative control: off-by-one SIMD guard MUST fail Tier-1 bounds proof (F301)
+
+fn bad_simd(xs: Slice<u8>, needle: u8) -> usize {
+  let v = u8x16::splat(needle)
+  let mut i: usize = 0
+  let mut total: usize = 0
+  while i + 15 <= xs.len {
+    let chunk = u8x16::load(xs, i)
+    total = total + chunk.eq(v).count()
+    i = i + 16
+  }
+  total
+}

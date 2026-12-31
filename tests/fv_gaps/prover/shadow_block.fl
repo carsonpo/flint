@@ -1,0 +1,6 @@
+fn f(n: u64) -> u64
+  ensures result == 0
+{ let r = n
+  if n > 0 { let r = 0 }
+  r } proof { omega }
+fn main() with { Fs } { Fs.print_u64(f(7)) }

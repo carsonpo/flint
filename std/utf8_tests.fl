@@ -1,0 +1,306 @@
+// std/utf8_tests.fl — Exhaustive RFC 3629 UTF-8 validation, decoding, encoding,
+// and round-trip test suite for `std/utf8.fl`.
+
+use "std/utf8.fl"
+
+fn opt_is_none(o: Option<usize>) -> bool {
+  match o {
+    None => true,
+    Some(_) => false,
+  }
+}
+
+fn opt_eq_usize(o: Option<usize>, expected: usize) -> bool {
+  match o {
+    Some(v) => v == expected,
+    None => false,
+  }
+}
+
+fn set_bytes2(inout buf: Buf<u8>, a: u8, b: u8) with { Alloc } {
+  buf.clear()
+  buf.push(a)
+  buf.push(b)
+}
+
+fn set_bytes3(inout buf: Buf<u8>, a: u8, b: u8, c: u8) with { Alloc } {
+  buf.clear()
+  buf.push(a)
+  buf.push(b)
+  buf.push(c)
+}
+
+fn set_bytes4(inout buf: Buf<u8>, a: u8, b: u8, c: u8, d: u8) with { Alloc } {
+  buf.clear()
+  buf.push(a)
+  buf.push(b)
+  buf.push(c)
+  buf.push(d)
+}
+
+test "utf8: valid 1/2/3/4-byte boundary sequences and count_chars" {
+  provide { Alloc } {
+    // Empty and pure ASCII
+    check is_valid_utf8("")
+    check utf8_is_valid("")
+    check opt_is_none(validate_utf8_err_pos(""))
+    check count_chars("") == 0
+
+    check is_valid_utf8("Hello, Flint! 0123456789")
+    check count_chars("Hello, Flint! 0123456789") == 24
+
+    // Boundary codepoints: U+0000, U+007F, U+0080, U+07FF, U+0800, U+D7FF, U+E000, U+FFFF, U+10000, U+10FFFF
+    let mut all = BufU8::with_cap(64)
+    // U+0000 (1 byte)
+    check encode_char(0x0000, inout all) == 1
+    // U+007F (1 byte)
+    check encode_char(0x007F, inout all) == 1
+    // U+0080 (2 bytes: C2 80)
+    check encode_char(0x0080, inout all) == 2
+    // U+07FF (2 bytes: DF BF)
+    check encode_char(0x07FF, inout all) == 2
+    // U+0800 (3 bytes: E0 A0 80)
+    check encode_char(0x0800, inout all) == 3
+    // U+D7FF (3 bytes: ED 9F BF)
+    check encode_char(0xD7FF, inout all) == 3
+    // U+E000 (3 bytes: EE 80 80)
+    check encode_char(0xE000, inout all) == 3
+    // U+FFFF (3 bytes: EF BF BF)
+    check encode_char(0xFFFF, inout all) == 3
+    // U+10000 (4 bytes: F0 90 80 80)
+    check encode_char(0x10000, inout all) == 4
+    // U+1F600 (4 bytes: F0 9F 98 80)
+    check encode_char(0x1F600, inout all) == 4
+    // U+10FFFF (4 bytes: F4 8F BF BF)
+    check encode_char(0x10FFFF, inout all) == 4
+
+    let s = all.as_slice()
+    check s.len == 30  // 1+1+2+2+3+3+3+3+4+4+4
+    check is_valid_utf8(s)
+    check utf8_is_valid(s)
+    check opt_is_none(validate_utf8_err_pos(s))
+    check count_chars(s) == 11
+    check utf8_count_chars(s) == 11
+    check utf8_complete_prefix_len(s) == 30
+
+    // Decode every scalar value back and verify exact codepoint & width
+    let mut pos: usize = 0
+    let c0 = decode_next(s, pos)
+    check c0.valid && c0.cp == 0x0000 && c0.width == 1
+    pos = pos + c0.width
+    let c1 = decode_next(s, pos)
+    check c1.valid && c1.cp == 0x007F && c1.width == 1
+    pos = pos + c1.width
+    let c2 = decode_next(s, pos)
+    check c2.valid && c2.cp == 0x0080 && c2.width == 2
+    pos = pos + c2.width
+    let c3 = decode_next(s, pos)
+    check c3.valid && c3.cp == 0x07FF && c3.width == 2
+    pos = pos + c3.width
+    let c4 = decode_next(s, pos)
+    check c4.valid && c4.cp == 0x0800 && c4.width == 3
+    pos = pos + c4.width
+    let c5 = decode_next(s, pos)
+    check c5.valid && c5.cp == 0xD7FF && c5.width == 3
+    pos = pos + c5.width
+    let c6 = decode_next(s, pos)
+    check c6.valid && c6.cp == 0xE000 && c6.width == 3
+    pos = pos + c6.width
+    let c7 = decode_next(s, pos)
+    check c7.valid && c7.cp == 0xFFFF && c7.width == 3
+    pos = pos + c7.width
+    let c8 = decode_next(s, pos)
+    check c8.valid && c8.cp == 0x10000 && c8.width == 4
+    pos = pos + c8.width
+    let c9 = decode_next(s, pos)
+    check c9.valid && c9.cp == 0x1F600 && c9.width == 4
+    pos = pos + c9.width
+    let c10 = decode_next(s, pos)
+    check c10.valid && c10.cp == 0x10FFFF && c10.width == 4
+    pos = pos + c10.width
+    check pos == s.len
+    let ceof = decode_next(s, pos)
+    check !ceof.valid && ceof.width == 0 && ceof.cp == 0
+
+    all.free()
+  }
+}
+
+test "utf8: reject overlongs, surrogates, > U+10FFFF, stray continuations, and truncations" {
+  provide { Alloc } {
+    let mut b = BufU8::with_cap(16)
+
+    // 2-byte overlongs: C0 80, C0 AF, C1 BF
+    set_bytes2(inout b, 0xC0, 0x80)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+    let d_ov2a = decode_next(b.as_slice(), 0)
+    check !d_ov2a.valid
+
+    set_bytes2(inout b, 0xC1, 0xBF)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+
+    // 3-byte overlongs: E0 80 80, E0 9F BF
+    set_bytes3(inout b, 0xE0, 0x80, 0x80)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+    let d_ov3a = decode_next(b.as_slice(), 0)
+    check !d_ov3a.valid
+
+    set_bytes3(inout b, 0xE0, 0x9F, 0xBF)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+
+    // 4-byte overlongs: F0 80 80 80, F0 8F BF BF
+    set_bytes4(inout b, 0xF0, 0x80, 0x80, 0x80)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+    let d_ov4a = decode_next(b.as_slice(), 0)
+    check !d_ov4a.valid
+
+    set_bytes4(inout b, 0xF0, 0x8F, 0xBF, 0xBF)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+
+    // UTF-16 surrogates (U+D800..U+DFFF): ED A0 80 .. ED BF BF
+    set_bytes3(inout b, 0xED, 0xA0, 0x80)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+    let d_sur = decode_next(b.as_slice(), 0)
+    check !d_sur.valid
+
+    set_bytes3(inout b, 0xED, 0xAE, 0x80)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+
+    set_bytes3(inout b, 0xED, 0xBF, 0xBF)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+    let d_sur_hi = decode_next(b.as_slice(), 0)
+    check !d_sur_hi.valid
+
+    // Above U+10FFFF: F4 90 80 80 (U+110000), F5 80 80 80
+    set_bytes4(inout b, 0xF4, 0x90, 0x80, 0x80)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+    let d_hi1 = decode_next(b.as_slice(), 0)
+    check !d_hi1.valid
+
+    set_bytes4(inout b, 0xF5, 0x80, 0x80, 0x80)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+
+    // Stray continuation and invalid lead bytes (0x80, 0xBF, 0xFE, 0xFF)
+    b.clear()
+    b.extend_slice("abc")
+    b.push(0xC3)
+    b.push(0xA9)  // 'é' at bytes 3..5
+    b.push(0x80)  // invalid stray continuation at offset 5
+    b.push(b'z')
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 5)
+
+    b.clear()
+    b.extend_slice("hi")
+    b.push(0xFF)
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 2)
+
+    // Truncated 2-, 3-, and 4-byte sequences + utf8_complete_prefix_len holdback
+    b.clear()
+    b.extend_slice("ok")
+    b.push(0xF0)
+    b.push(0x9F)
+    b.push(0x98)  // missing 4th byte of 😀 at offset 2
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 2)
+    check utf8_complete_prefix_len(b.as_slice()) == 2
+    let td = decode_next(b.as_slice(), 2)
+    check !td.valid && td.cp == 0xFFFD && td.width == 1
+
+    // Truncated 2-byte and 3-byte
+    b.clear()
+    b.push(0xC3)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+    check utf8_complete_prefix_len(b.as_slice()) == 0
+
+    b.clear()
+    b.push(0xE2)
+    b.push(0x82)
+    check !is_valid_utf8(b.as_slice())
+    check opt_eq_usize(validate_utf8_err_pos(b.as_slice()), 0)
+    check utf8_complete_prefix_len(b.as_slice()) == 0
+
+    b.free()
+  }
+}
+
+test "utf8: exhaustive encode_char + decode_next round-trip across BMP and Astral planes" {
+  provide { Alloc } {
+    let mut buf = BufU8::with_cap(8)
+
+    // Exhaustive 1-byte (0x00..=0x7F) and 2-byte (0x80..=0x7FF)
+    let mut cp: u32 = 0
+    while cp <= 0x07FF {
+      buf.clear()
+      let w = encode_char(cp, inout buf)
+      let expected_w: usize = if cp < 0x80 { 1 } else { 2 }
+      check w == expected_w
+      check buf.len == expected_w
+      check is_valid_utf8(buf.as_slice())
+      let dec = decode_next(buf.as_slice(), 0)
+      check dec.valid && dec.cp == cp && dec.width == expected_w
+      cp = cp + 1
+    }
+
+    // Surrogate range 0xD800..=0xDFFF must be rejected by encode_char (returns 0)
+    let mut s_cp: u32 = 0xD800
+    while s_cp <= 0xDFFF {
+      buf.clear()
+      check encode_char(s_cp, inout buf) == 0
+      check buf.len == 0
+      check utf8_encoded_len(s_cp) == 0
+      s_cp = s_cp + 1
+    }
+
+    // Out-of-range codepoints (> 0x10FFFF) must be rejected by encode_char
+    buf.clear()
+    check encode_char(0x110000, inout buf) == 0
+    check encode_char(0xFFFFFFFF, inout buf) == 0
+    check buf.len == 0
+
+    // BMP 3-byte (0x0800..=0xD7FF and 0xE000..=0xFFFF, stride 17 + endpoints)
+    let mut b3: u32 = 0x0800
+    while b3 <= 0xD7FF {
+      buf.clear()
+      let w = encode_char(b3, inout buf)
+      check w == 3 && is_valid_utf8(buf.as_slice())
+      let dec = decode_next(buf.as_slice(), 0)
+      check dec.valid && dec.cp == b3 && dec.width == 3
+      b3 = b3 + 17
+    }
+    let mut b3h: u32 = 0xE000
+    while b3h <= 0xFFFF {
+      buf.clear()
+      let w = encode_char(b3h, inout buf)
+      check w == 3 && is_valid_utf8(buf.as_slice())
+      let dec = decode_next(buf.as_slice(), 0)
+      check dec.valid && dec.cp == b3h && dec.width == 3
+      b3h = b3h + 17
+    }
+
+    // Astral 4-byte (0x10000..=0x10FFFF, stride 257 + endpoint 0x10FFFF)
+    let mut b4: u32 = 0x10000
+    while b4 <= 0x10FFFF {
+      buf.clear()
+      let w = encode_char(b4, inout buf)
+      check w == 4 && is_valid_utf8(buf.as_slice())
+      let dec = decode_next(buf.as_slice(), 0)
+      check dec.valid && dec.cp == b4 && dec.width == 4
+      b4 = b4 + 257
+    }
+
+    buf.free()
+  }
+}

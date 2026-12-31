@@ -1,0 +1,1638 @@
+// std/collections/btree.fl — Arena-allocated B-Tree (`BTreeMap<K, V>`, `BTreeSet<K>`, `StrBTreeMap<V>`, `StrBTreeSet`).
+// Zero `Unsafe` blocks, zero `@trusted`, zero interior pointers (copyable `u32` arena node IDs in SoA `Buf`s).
+// Ordered deterministically by structural `cmp_ord(a, b)` (integers, floats, bool, POD structs, copyable enums;
+// and `StrBTreeMap<V>` / `StrBTreeSet` for arbitrary-length `Slice<u8>` / `StrBuf` keys).
+
+use "std/string.fl"
+
+const BTREE_T: usize = 8
+const BTREE_MIN_KEYS: usize = 7
+const BTREE_MAX_KEYS: usize = 15
+const BTREE_MAX_CHILDREN: usize = 16
+const BTREE_NONE: u32 = 0xFFFF_FFFF
+
+// ============================================================================
+// Part 1: Formally Verified B-Tree Node & Split Invariants
+// ============================================================================
+
+// Splitting a full node (15 keys, 16 children) at midpoint 7 yields two valid
+// minimal nodes of 7 keys each plus 1 promoted median key, with exact conservation.
+pub theorem btree_split_mid_bounds(n: usize)
+  requires n == 15
+  ensures (n / 2) == 7
+  ensures (n / 2) >= 7 && (n / 2) < n
+  ensures (n - 1 - (n / 2)) == 7
+  ensures (n / 2) + 1 + (n - 1 - (n / 2)) == n
+{
+  omega
+}
+
+// Merging two minimal sibling nodes (7 keys each) plus 1 separator key from the parent
+// produces a valid full node (15 keys, 16 children) without overflowing node capacity.
+pub theorem btree_merge_bounds(left_len: usize, right_len: usize)
+  requires left_len <= 7 && right_len <= 7
+  ensures left_len + 1 + right_len <= 15
+  ensures (left_len + 1) + (right_len + 1) <= 16
+{
+  omega
+}
+
+// Flat SoA arena slot indexing safety for keys/vals (stride 15) and children (stride 16).
+pub theorem btree_arena_slot_bounds(nid: usize, num_nodes: usize, slot: usize, child: usize)
+  requires nid < num_nodes
+  requires slot < 15
+  requires child < 16
+  ensures nid * 15 + slot < num_nodes * 15
+  ensures nid * 16 + child < num_nodes * 16
+{
+  omega
+}
+
+// Verified node binary-search index bound: for a node of length `n <= 15`,
+// any split index `mid = lo + ((hi - lo) >> 1)` with `lo < hi <= n` satisfies `mid < 15`.
+pub theorem btree_node_search_mid_bound(lo: usize, hi: usize, n: usize)
+  requires lo < hi && hi <= n && n <= 15
+  ensures lo + ((hi - lo) >> 1) >= lo
+  ensures lo + ((hi - lo) >> 1) < n
+  ensures lo + ((hi - lo) >> 1) < 15
+{
+  omega
+}
+
+// Verified pure helper computing the B-tree split midpoint for a full node of size `2*t - 1`.
+pub fn btree_split_mid(len: usize) -> usize
+  requires len == 15
+  ensures result == 7
+  ensures result < len
+  ensures len - 1 - result == 7
+{
+  len >> 1
+} proof {
+  omega
+}
+
+// ============================================================================
+// Part 2: Generic `BTreeMap<K, V>` (Arena-Allocated SoA B-Tree, Order T=8)
+// ============================================================================
+
+struct BTreeNodeMeta {
+  len: u32,
+  is_leaf: bool,
+}
+
+pub linear struct BTreeMap<K, V> {
+  nodes: Buf<BTreeNodeMeta>,
+  keys: Buf<K>,
+  vals: Buf<V>,
+  children: Buf<u32>,
+  root: u32,
+  free_head: u32,
+  count: usize,
+}
+
+impl<K, V> BTreeMap<K, V> {
+  pub fn new() -> BTreeMap<K, V> with { Alloc } {
+    BTreeMap {
+      nodes: Buf<BTreeNodeMeta>::new(),
+      keys: Buf<K>::new(),
+      vals: Buf<V>::new(),
+      children: Buf<u32>::new(),
+      root: BTREE_NONE,
+      free_head: BTREE_NONE,
+      count: 0,
+    }
+  }
+
+  pub fn len(self) -> usize {
+    self.count
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.count == 0
+  }
+
+  pub fn clear(inout self) {
+    self.nodes.clear()
+    self.keys.clear()
+    self.vals.clear()
+    self.children.clear()
+    self.root = BTREE_NONE
+    self.free_head = BTREE_NONE
+    self.count = 0
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.nodes.free()
+    self.keys.free()
+    self.vals.free()
+    self.children.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.nodes.free()
+    self.keys.free()
+    self.vals.free()
+    self.children.free()
+    consume(move self)
+  }
+
+  // ---- Bounds-proven SoA slot accessors ----
+
+  fn meta_of(self, nid: u32) -> BTreeNodeMeta {
+    let ni = nid as usize
+    if ni < self.nodes.len {
+      return self.nodes[ni]
+    }
+    BTreeNodeMeta { len: 0, is_leaf: true }
+  }
+
+  fn node_len(self, nid: u32) -> usize {
+    let m = self.meta_of(nid)
+    m.len as usize
+  }
+
+  fn node_is_leaf(self, nid: u32) -> bool {
+    let m = self.meta_of(nid)
+    m.is_leaf
+  }
+
+  fn set_meta(inout self, nid: u32, len: usize, is_leaf: bool) {
+    let ni = nid as usize
+    if ni < self.nodes.len {
+      self.nodes[ni] = BTreeNodeMeta { len: len as u32, is_leaf: is_leaf }
+    }
+  }
+
+  fn child_at(self, nid: u32, i: usize) -> u32 {
+    let slot = (nid as usize) * BTREE_MAX_CHILDREN + i
+    if slot < self.children.len {
+      return self.children[slot]
+    }
+    BTREE_NONE
+  }
+
+  fn set_child(inout self, nid: u32, i: usize, c: u32) {
+    let slot = (nid as usize) * BTREE_MAX_CHILDREN + i
+    if slot < self.children.len {
+      self.children[slot] = c
+    }
+  }
+
+  fn copy_child(inout self, dst_nid: u32, dst_i: usize, src_nid: u32, src_i: usize) {
+    let c = self.child_at(src_nid, src_i)
+    self.set_child(dst_nid, dst_i, c)
+  }
+
+  fn copy_kv(inout self, dst_nid: u32, dst_i: usize, src_nid: u32, src_i: usize) {
+    let src = (src_nid as usize) * BTREE_MAX_KEYS + src_i
+    let dst = (dst_nid as usize) * BTREE_MAX_KEYS + dst_i
+    if src < self.keys.len && dst < self.keys.len {
+      let kv = self.keys[src]
+      self.keys[dst] = kv
+    }
+    if src < self.vals.len && dst < self.vals.len {
+      let vv = self.vals[src]
+      self.vals[dst] = vv
+    }
+  }
+
+  fn set_kv(inout self, nid: u32, i: usize, k: K, v: V) {
+    let slot = (nid as usize) * BTREE_MAX_KEYS + i
+    if slot < self.keys.len {
+      self.keys[slot] = k
+    }
+    if slot < self.vals.len {
+      self.vals[slot] = v
+    }
+  }
+
+  fn get_key_opt(self, nid: u32, i: usize) -> Option<K> {
+    let slot = (nid as usize) * BTREE_MAX_KEYS + i
+    if slot < self.keys.len {
+      return Some(self.keys[slot])
+    }
+    None
+  }
+
+  fn get_val_opt(self, nid: u32, i: usize) -> Option<V> {
+    let slot = (nid as usize) * BTREE_MAX_KEYS + i
+    if slot < self.vals.len {
+      return Some(self.vals[slot])
+    }
+    None
+  }
+
+  fn cmp_key_at(self, nid: u32, i: usize, k: K) -> i32 {
+    let slot = (nid as usize) * BTREE_MAX_KEYS + i
+    if slot < self.keys.len {
+      return cmp_ord(self.keys[slot], k)
+    }
+    0
+  }
+
+  // ---- Node allocation & intrusive free list ----
+
+  fn alloc_node(inout self, is_leaf: bool, fill_k: K, fill_v: V) -> u32 with { Alloc } {
+    if self.free_head != BTREE_NONE {
+      let nid = self.free_head
+      self.free_head = self.child_at(nid, 0)
+      self.set_meta(nid, 0, is_leaf)
+      return nid
+    }
+    let nid = self.nodes.len as u32
+    self.nodes.push(BTreeNodeMeta { len: 0, is_leaf: is_leaf })
+    let mut i: usize = 0
+    while i < BTREE_MAX_KEYS {
+      self.keys.push(fill_k)
+      self.vals.push(fill_v)
+      i = i + 1
+    }
+    let mut j: usize = 0
+    while j < BTREE_MAX_CHILDREN {
+      self.children.push(BTREE_NONE)
+      j = j + 1
+    }
+    nid
+  }
+
+  fn recycle_node(inout self, nid: u32) {
+    self.set_meta(nid, 0, true)
+    let fh = self.free_head
+    self.set_child(nid, 0, fh)
+    self.free_head = nid
+  }
+
+  fn find_in_node(self, nid: u32, k: K) -> usize {
+    let n = self.node_len(nid)
+    let mut lo: usize = 0
+    let mut hi: usize = n
+    while lo < hi {
+      let mid = lo + ((hi - lo) >> 1)
+      if self.cmp_key_at(nid, mid, k) < 0 {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    lo
+  }
+
+  // ---- Lookup ----
+
+  pub fn get(self, k: K) -> Option<V> {
+    let mut cur = self.root
+    while cur != BTREE_NONE {
+      let meta = self.meta_of(cur)
+      let n = meta.len as usize
+      let idx = self.find_in_node(cur, k)
+      if idx < n && self.cmp_key_at(cur, idx, k) == 0 {
+        return self.get_val_opt(cur, idx)
+      }
+      if meta.is_leaf {
+        return None
+      }
+      cur = self.child_at(cur, idx)
+    }
+    None
+  }
+
+  pub fn contains(self, k: K) -> bool {
+    let mut cur = self.root
+    while cur != BTREE_NONE {
+      let meta = self.meta_of(cur)
+      let n = meta.len as usize
+      let idx = self.find_in_node(cur, k)
+      if idx < n && self.cmp_key_at(cur, idx, k) == 0 {
+        return true
+      }
+      if meta.is_leaf {
+        return false
+      }
+      cur = self.child_at(cur, idx)
+    }
+    false
+  }
+
+  // ---- Insertion with proactive split ----
+
+  fn split_child(inout self, parent: u32, idx: usize, fill_k: K, fill_v: V) with { Alloc } {
+    let child = self.child_at(parent, idx)
+    let child_leaf = self.node_is_leaf(child)
+    let right = self.alloc_node(child_leaf, fill_k, fill_v)
+    let mid = btree_split_mid(BTREE_MAX_KEYS)
+
+    // Copy right half of keys & vals [8..15] -> right[0..7]
+    let mut j: usize = 0
+    while j < BTREE_MIN_KEYS {
+      self.copy_kv(right, j, child, mid + 1 + j)
+      j = j + 1
+    }
+
+    // If internal, copy right half of children [8..16] -> right[0..8]
+    if !child_leaf {
+      let mut cj: usize = 0
+      while cj < BTREE_T {
+        self.copy_child(right, cj, child, BTREE_T + cj)
+        cj = cj + 1
+      }
+    }
+
+    self.set_meta(child, BTREE_MIN_KEYS, child_leaf)
+    self.set_meta(right, BTREE_MIN_KEYS, child_leaf)
+
+    let pmeta = self.meta_of(parent)
+    let plen = pmeta.len as usize
+
+    // Shift parent children [idx+1..plen+1] right by 1
+    let mut cs: usize = plen
+    while cs > idx {
+      self.copy_child(parent, cs + 1, parent, cs)
+      cs = cs - 1
+    }
+    self.set_child(parent, idx + 1, right)
+
+    // Shift parent keys & vals [idx..plen] right by 1
+    let mut ks: usize = plen
+    while ks > idx {
+      self.copy_kv(parent, ks, parent, ks - 1)
+      ks = ks - 1
+    }
+    // Promote median key/val from child[mid] into parent[idx]
+    self.copy_kv(parent, idx, child, mid)
+    self.set_meta(parent, plen + 1, pmeta.is_leaf)
+  }
+
+  pub fn put(inout self, k: K, v: V) -> Option<V> with { Alloc } {
+    // Fast path: if key already exists, update value in place with zero splits.
+    let mut scan = self.root
+    while scan != BTREE_NONE {
+      let meta = self.meta_of(scan)
+      let n = meta.len as usize
+      let idx = self.find_in_node(scan, k)
+      if idx < n && self.cmp_key_at(scan, idx, k) == 0 {
+        let old_v = self.get_val_opt(scan, idx)
+        let slot = (scan as usize) * BTREE_MAX_KEYS + idx
+        if slot < self.vals.len {
+          self.vals[slot] = v
+        }
+        return old_v
+      }
+      if meta.is_leaf {
+        break
+      }
+      scan = self.child_at(scan, idx)
+    }
+
+    // Empty tree: create root leaf
+    if self.root == BTREE_NONE {
+      let r = self.alloc_node(true, k, v)
+      self.set_kv(r, 0, k, v)
+      self.set_meta(r, 1, true)
+      self.root = r
+      self.count = 1
+      return None
+    }
+
+    // If root is full, split root first
+    let cur_root = self.root
+    if self.node_len(cur_root) == BTREE_MAX_KEYS {
+      let new_root = self.alloc_node(false, k, v)
+      self.set_child(new_root, 0, cur_root)
+      self.root = new_root
+      self.split_child(new_root, 0, k, v)
+    }
+
+    // Iterative top-down insert into non-full node
+    let mut cur = self.root
+    while true {
+      let meta = self.meta_of(cur)
+      let n = meta.len as usize
+      let mut idx = self.find_in_node(cur, k)
+
+      if meta.is_leaf {
+        let mut s: usize = n
+        while s > idx {
+          self.copy_kv(cur, s, cur, s - 1)
+          s = s - 1
+        }
+        self.set_kv(cur, idx, k, v)
+        self.set_meta(cur, n + 1, true)
+        self.count = self.count + 1
+        return None
+      }
+
+      let child = self.child_at(cur, idx)
+      if self.node_len(child) == BTREE_MAX_KEYS {
+        self.split_child(cur, idx, k, v)
+        if self.cmp_key_at(cur, idx, k) < 0 {
+          idx = idx + 1
+        }
+      }
+      cur = self.child_at(cur, idx)
+    }
+    None
+  }
+
+  // ---- Deletion with full borrow/merge rebalancing (zero Alloc) ----
+
+  fn borrow_from_prev(inout self, parent: u32, idx: usize) {
+    if idx == 0 {
+      return
+    }
+    let child = self.child_at(parent, idx)
+    let sib = self.child_at(parent, idx - 1)
+    let cmeta = self.meta_of(child)
+    let smeta = self.meta_of(sib)
+    let clen = cmeta.len as usize
+    let slen = smeta.len as usize
+    if slen == 0 {
+      return
+    }
+
+    let mut i: usize = clen
+    while i > 0 {
+      self.copy_kv(child, i, child, i - 1)
+      i = i - 1
+    }
+    if !cmeta.is_leaf {
+      let mut ci2: usize = clen + 1
+      while ci2 > 0 {
+        self.copy_child(child, ci2, child, ci2 - 1)
+        ci2 = ci2 - 1
+      }
+      self.copy_child(child, 0, sib, slen)
+    }
+    self.copy_kv(child, 0, parent, idx - 1)
+    self.copy_kv(parent, idx - 1, sib, slen - 1)
+    self.set_meta(child, clen + 1, cmeta.is_leaf)
+    self.set_meta(sib, slen - 1, smeta.is_leaf)
+  }
+
+  fn borrow_from_next(inout self, parent: u32, idx: usize) {
+    let child = self.child_at(parent, idx)
+    let sib = self.child_at(parent, idx + 1)
+    let cmeta = self.meta_of(child)
+    let smeta = self.meta_of(sib)
+    let clen = cmeta.len as usize
+    let slen = smeta.len as usize
+    if slen == 0 {
+      return
+    }
+
+    self.copy_kv(child, clen, parent, idx)
+    if !cmeta.is_leaf {
+      self.copy_child(child, clen + 1, sib, 0)
+    }
+    self.copy_kv(parent, idx, sib, 0)
+    let mut i: usize = 1
+    while i < slen {
+      self.copy_kv(sib, i - 1, sib, i)
+      i = i + 1
+    }
+    if !smeta.is_leaf {
+      let mut ci2: usize = 1
+      while ci2 <= slen {
+        self.copy_child(sib, ci2 - 1, sib, ci2)
+        ci2 = ci2 + 1
+      }
+    }
+    self.set_meta(child, clen + 1, cmeta.is_leaf)
+    self.set_meta(sib, slen - 1, smeta.is_leaf)
+  }
+
+  fn merge_children(inout self, parent: u32, idx: usize) {
+    let pmeta = self.meta_of(parent)
+    let plen = pmeta.len as usize
+    if idx >= plen {
+      return
+    }
+    let left = self.child_at(parent, idx)
+    let right = self.child_at(parent, idx + 1)
+    let lmeta = self.meta_of(left)
+    let rmeta = self.meta_of(right)
+    let llen = lmeta.len as usize
+    let rlen = rmeta.len as usize
+
+    // Pull separator key/val down into left[llen]
+    self.copy_kv(left, llen, parent, idx)
+    let mut j: usize = 0
+    while j < rlen {
+      self.copy_kv(left, llen + 1 + j, right, j)
+      j = j + 1
+    }
+    if !lmeta.is_leaf {
+      let mut cj: usize = 0
+      while cj <= rlen {
+        self.copy_child(left, llen + 1 + cj, right, cj)
+        cj = cj + 1
+      }
+    }
+    self.set_meta(left, llen + 1 + rlen, lmeta.is_leaf)
+
+    // Remove parent.keys[idx] and parent.children[idx + 1]
+    let mut k: usize = idx + 1
+    while k < plen {
+      self.copy_kv(parent, k - 1, parent, k)
+      k = k + 1
+    }
+    let mut ck: usize = idx + 2
+    while ck <= plen {
+      self.copy_child(parent, ck - 1, parent, ck)
+      ck = ck + 1
+    }
+    self.set_meta(parent, plen - 1, pmeta.is_leaf)
+    self.recycle_node(right)
+  }
+
+  fn fill_child(inout self, parent: u32, idx: usize) -> usize {
+    let plen = self.node_len(parent)
+    if idx > 0 {
+      let prev = self.child_at(parent, idx - 1)
+      if self.node_len(prev) >= BTREE_T {
+        self.borrow_from_prev(parent, idx)
+        return idx
+      }
+    }
+    if idx < plen {
+      let next = self.child_at(parent, idx + 1)
+      if self.node_len(next) >= BTREE_T {
+        self.borrow_from_next(parent, idx)
+        return idx
+      }
+    }
+    if idx < plen {
+      self.merge_children(parent, idx)
+      return idx
+    }
+    self.merge_children(parent, idx - 1)
+    idx - 1
+  }
+
+  fn remove_from_node(inout self, nid: u32, k: K) -> Option<V> {
+    let meta = self.meta_of(nid)
+    let n = meta.len as usize
+    let idx = self.find_in_node(nid, k)
+
+    if idx < n && self.cmp_key_at(nid, idx, k) == 0 {
+      if meta.is_leaf {
+        let old_v = self.get_val_opt(nid, idx)
+        let mut s: usize = idx + 1
+        while s < n {
+          self.copy_kv(nid, s - 1, nid, s)
+          s = s + 1
+        }
+        self.set_meta(nid, n - 1, true)
+        if self.count > 0 {
+          self.count = self.count - 1
+        }
+        return old_v
+      }
+
+      // Internal node hit: Case 2a / 2b / 2c
+      let left_c = self.child_at(nid, idx)
+      let right_c = self.child_at(nid, idx + 1)
+      if self.node_len(left_c) >= BTREE_T {
+        let mut p = left_c
+        while !self.node_is_leaf(p) {
+          let pl = self.node_len(p)
+          p = self.child_at(p, pl)
+        }
+        let plen = self.node_len(p)
+        let old_v = self.get_val_opt(nid, idx)
+        let pred_k_opt = self.get_key_opt(p, plen - 1)
+        self.copy_kv(nid, idx, p, plen - 1)
+        if let Some(pred_k) = pred_k_opt {
+          let _ignored = self.remove_from_node(left_c, pred_k)
+        }
+        return old_v
+      }
+      if self.node_len(right_c) >= BTREE_T {
+        let mut s = right_c
+        while !self.node_is_leaf(s) {
+          s = self.child_at(s, 0)
+        }
+        let old_v = self.get_val_opt(nid, idx)
+        let succ_k_opt = self.get_key_opt(s, 0)
+        self.copy_kv(nid, idx, s, 0)
+        if let Some(succ_k) = succ_k_opt {
+          let _ignored = self.remove_from_node(right_c, succ_k)
+        }
+        return old_v
+      }
+      self.merge_children(nid, idx)
+      return self.remove_from_node(left_c, k)
+    }
+
+    if meta.is_leaf {
+      return None
+    }
+    let mut child_idx = idx
+    let child = self.child_at(nid, child_idx)
+    if self.node_len(child) < BTREE_T {
+      child_idx = self.fill_child(nid, child_idx)
+    }
+    let next_child = self.child_at(nid, child_idx)
+    self.remove_from_node(next_child, k)
+  }
+
+  pub fn remove(inout self, k: K) -> Option<V> {
+    if self.root == BTREE_NONE {
+      return None
+    }
+    let root_id = self.root
+    let res = self.remove_from_node(root_id, k)
+    let cur_root = self.root
+    let rmeta = self.meta_of(cur_root)
+    if rmeta.len == 0 {
+      if rmeta.is_leaf {
+        self.root = BTREE_NONE
+      } else {
+        self.root = self.child_at(cur_root, 0)
+      }
+      self.recycle_node(cur_root)
+    }
+    res
+  }
+
+  // ---- Ordered min / max / iteration / range queries ----
+
+  pub fn min_key(self) -> Option<K> {
+    if self.root == BTREE_NONE {
+      return None
+    }
+    let mut cur = self.root
+    while cur != BTREE_NONE {
+      let meta = self.meta_of(cur)
+      if meta.is_leaf {
+        if meta.len == 0 {
+          return None
+        }
+        return self.get_key_opt(cur, 0)
+      }
+      cur = self.child_at(cur, 0)
+    }
+    None
+  }
+
+  pub fn max_key(self) -> Option<K> {
+    if self.root == BTREE_NONE {
+      return None
+    }
+    let mut cur = self.root
+    while cur != BTREE_NONE {
+      let meta = self.meta_of(cur)
+      let n = meta.len as usize
+      if meta.is_leaf {
+        if n == 0 {
+          return None
+        }
+        return self.get_key_opt(cur, n - 1)
+      }
+      cur = self.child_at(cur, n)
+    }
+    None
+  }
+
+  fn collect_all_keys(self, nid: u32, inout out: Buf<K>) with { Alloc } {
+    let meta = self.meta_of(nid)
+    let n = meta.len as usize
+    let mut i: usize = 0
+    while i < n {
+      if !meta.is_leaf {
+        self.collect_all_keys(self.child_at(nid, i), inout out)
+      }
+      if let Some(k) = self.get_key_opt(nid, i) {
+        out.push(k)
+      }
+      i = i + 1
+    }
+    if !meta.is_leaf {
+      self.collect_all_keys(self.child_at(nid, n), inout out)
+    }
+  }
+
+  pub fn keys_sorted(self) -> Buf<K> with { Alloc } {
+    let mut out = Buf<K>::with_cap(self.count)
+    if self.root != BTREE_NONE {
+      self.collect_all_keys(self.root, inout out)
+    }
+    out
+  }
+
+  fn collect_range_keys(self, nid: u32, lo: K, hi: K, inout out: Buf<K>) with { Alloc } {
+    let meta = self.meta_of(nid)
+    let n = meta.len as usize
+    let mut i = self.find_in_node(nid, lo)
+    while i < n {
+      let cmp_lo = self.cmp_key_at(nid, i, lo)
+      if !meta.is_leaf && cmp_lo > 0 {
+        self.collect_range_keys(self.child_at(nid, i), lo, hi, inout out)
+      }
+      if self.cmp_key_at(nid, i, hi) > 0 {
+        return
+      }
+      if cmp_lo >= 0 {
+        if let Some(k) = self.get_key_opt(nid, i) {
+          out.push(k)
+        }
+      }
+      i = i + 1
+    }
+    if !meta.is_leaf {
+      self.collect_range_keys(self.child_at(nid, n), lo, hi, inout out)
+    }
+  }
+
+  pub fn range_keys(self, lo: K, hi: K) -> Buf<K> with { Alloc } {
+    let mut out = Buf<K>::new()
+    if self.root == BTREE_NONE || cmp_ord(lo, hi) > 0 {
+      return out
+    }
+    self.collect_range_keys(self.root, lo, hi, inout out)
+    out
+  }
+}
+
+// ============================================================================
+// Part 3: Generic `BTreeSet<K>`
+// ============================================================================
+
+pub linear struct BTreeSet<K> {
+  map: BTreeMap<K, u8>,
+}
+
+impl<K> BTreeSet<K> {
+  pub fn new() -> BTreeSet<K> with { Alloc } {
+    BTreeSet { map: BTreeMap::<K, u8>::new() }
+  }
+
+  pub fn len(self) -> usize {
+    self.map.len()
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.map.is_empty()
+  }
+
+  pub fn insert(inout self, k: K) -> bool with { Alloc } {
+    let prev = self.map.put(k, 1 as u8)
+    prev.is_none()
+  }
+
+  pub fn remove(inout self, k: K) -> bool {
+    let prev = self.map.remove(k)
+    prev.is_some()
+  }
+
+  pub fn contains(self, k: K) -> bool {
+    self.map.contains(k)
+  }
+
+  pub fn min_key(self) -> Option<K> {
+    self.map.min_key()
+  }
+
+  pub fn max_key(self) -> Option<K> {
+    self.map.max_key()
+  }
+
+  pub fn to_sorted_buf(self) -> Buf<K> with { Alloc } {
+    self.map.keys_sorted()
+  }
+
+  pub fn range_keys(self, lo: K, hi: K) -> Buf<K> with { Alloc } {
+    self.map.range_keys(lo, hi)
+  }
+
+  pub fn clear(inout self) {
+    self.map.clear()
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.map.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.map.free()
+    consume(move self)
+  }
+}
+
+// ============================================================================
+// Part 4: `StrBTreeMap<V>` & `StrBTreeSet` (Arbitrary-Length `Slice<u8>` / `StrBuf` Keys)
+// ============================================================================
+
+struct BTreeStrSpan {
+  off: u32,
+  len: u32,
+}
+
+pub linear struct StrBTreeMap<V> {
+  pool: Buf<u8>,
+  nodes: Buf<BTreeNodeMeta>,
+  keys: Buf<BTreeStrSpan>,
+  vals: Buf<V>,
+  children: Buf<u32>,
+  root: u32,
+  free_head: u32,
+  count: usize,
+}
+
+impl<V> StrBTreeMap<V> {
+  pub fn new() -> StrBTreeMap<V> with { Alloc } {
+    StrBTreeMap {
+      pool: Buf<u8>::new(),
+      nodes: Buf<BTreeNodeMeta>::new(),
+      keys: Buf<BTreeStrSpan>::new(),
+      vals: Buf<V>::new(),
+      children: Buf<u32>::new(),
+      root: BTREE_NONE,
+      free_head: BTREE_NONE,
+      count: 0,
+    }
+  }
+
+  pub fn len(self) -> usize {
+    self.count
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.count == 0
+  }
+
+  pub fn clear(inout self) {
+    self.pool.clear()
+    self.nodes.clear()
+    self.keys.clear()
+    self.vals.clear()
+    self.children.clear()
+    self.root = BTREE_NONE
+    self.free_head = BTREE_NONE
+    self.count = 0
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.pool.free()
+    self.nodes.free()
+    self.keys.free()
+    self.vals.free()
+    self.children.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.pool.free()
+    self.nodes.free()
+    self.keys.free()
+    self.vals.free()
+    self.children.free()
+    consume(move self)
+  }
+
+  // ---- Bounds-proven SoA slot accessors ----
+
+  fn meta_of(self, nid: u32) -> BTreeNodeMeta {
+    let ni = nid as usize
+    if ni < self.nodes.len {
+      return self.nodes[ni]
+    }
+    BTreeNodeMeta { len: 0, is_leaf: true }
+  }
+
+  fn node_len(self, nid: u32) -> usize {
+    let m = self.meta_of(nid)
+    m.len as usize
+  }
+
+  fn node_is_leaf(self, nid: u32) -> bool {
+    let m = self.meta_of(nid)
+    m.is_leaf
+  }
+
+  fn set_meta(inout self, nid: u32, len: usize, is_leaf: bool) {
+    let ni = nid as usize
+    if ni < self.nodes.len {
+      self.nodes[ni] = BTreeNodeMeta { len: len as u32, is_leaf: is_leaf }
+    }
+  }
+
+  fn child_at(self, nid: u32, i: usize) -> u32 {
+    let slot = (nid as usize) * BTREE_MAX_CHILDREN + i
+    if slot < self.children.len {
+      return self.children[slot]
+    }
+    BTREE_NONE
+  }
+
+  fn set_child(inout self, nid: u32, i: usize, c: u32) {
+    let slot = (nid as usize) * BTREE_MAX_CHILDREN + i
+    if slot < self.children.len {
+      self.children[slot] = c
+    }
+  }
+
+  fn copy_child(inout self, dst_nid: u32, dst_i: usize, src_nid: u32, src_i: usize) {
+    let c = self.child_at(src_nid, src_i)
+    self.set_child(dst_nid, dst_i, c)
+  }
+
+  fn copy_kv(inout self, dst_nid: u32, dst_i: usize, src_nid: u32, src_i: usize) {
+    let src = (src_nid as usize) * BTREE_MAX_KEYS + src_i
+    let dst = (dst_nid as usize) * BTREE_MAX_KEYS + dst_i
+    if src < self.keys.len && dst < self.keys.len {
+      let kv = self.keys[src]
+      self.keys[dst] = kv
+    }
+    if src < self.vals.len && dst < self.vals.len {
+      let vv = self.vals[src]
+      self.vals[dst] = vv
+    }
+  }
+
+  fn set_kv(inout self, nid: u32, i: usize, sp: BTreeStrSpan, v: V) {
+    let slot = (nid as usize) * BTREE_MAX_KEYS + i
+    if slot < self.keys.len {
+      self.keys[slot] = sp
+    }
+    if slot < self.vals.len {
+      self.vals[slot] = v
+    }
+  }
+
+  fn span_at(self, nid: u32, i: usize) -> BTreeStrSpan {
+    let slot = (nid as usize) * BTREE_MAX_KEYS + i
+    if slot < self.keys.len {
+      return self.keys[slot]
+    }
+    BTreeStrSpan { off: 0, len: 0 }
+  }
+
+  fn get_val_opt(self, nid: u32, i: usize) -> Option<V> {
+    let slot = (nid as usize) * BTREE_MAX_KEYS + i
+    if slot < self.vals.len {
+      return Some(self.vals[slot])
+    }
+    None
+  }
+
+  fn span_slice(self, sp: BTreeStrSpan) -> Slice<u8> {
+    let lo = sp.off as usize
+    let hi = lo + (sp.len as usize)
+    if hi <= self.pool.len {
+      return self.pool.slice(lo, hi)
+    }
+    ""
+  }
+
+  fn cmp_key_slice(self, nid: u32, i: usize, s: Slice<u8>) -> i32 {
+    let sp = self.span_at(nid, i)
+    cmp_ord(self.span_slice(sp), s)
+  }
+
+  fn cmp_key_span(self, nid: u32, i: usize, other: BTreeStrSpan) -> i32 {
+    let sp = self.span_at(nid, i)
+    cmp_ord(self.span_slice(sp), self.span_slice(other))
+  }
+
+  fn intern_str(inout self, s: Slice<u8>) -> BTreeStrSpan with { Alloc } {
+    let off = self.pool.len as u32
+    self.pool.extend_slice(s)
+    BTreeStrSpan { off: off, len: s.len as u32 }
+  }
+
+  fn alloc_node(inout self, is_leaf: bool, fill_v: V) -> u32 with { Alloc } {
+    if self.free_head != BTREE_NONE {
+      let nid = self.free_head
+      self.free_head = self.child_at(nid, 0)
+      self.set_meta(nid, 0, is_leaf)
+      return nid
+    }
+    let nid = self.nodes.len as u32
+    self.nodes.push(BTreeNodeMeta { len: 0, is_leaf: is_leaf })
+    let zero_sp = BTreeStrSpan { off: 0, len: 0 }
+    let mut i: usize = 0
+    while i < BTREE_MAX_KEYS {
+      self.keys.push(zero_sp)
+      self.vals.push(fill_v)
+      i = i + 1
+    }
+    let mut j: usize = 0
+    while j < BTREE_MAX_CHILDREN {
+      self.children.push(BTREE_NONE)
+      j = j + 1
+    }
+    nid
+  }
+
+  fn recycle_node(inout self, nid: u32) {
+    self.set_meta(nid, 0, true)
+    let fh = self.free_head
+    self.set_child(nid, 0, fh)
+    self.free_head = nid
+  }
+
+  fn find_in_node(self, nid: u32, k: Slice<u8>) -> usize {
+    let n = self.node_len(nid)
+    let mut lo: usize = 0
+    let mut hi: usize = n
+    while lo < hi {
+      let mid = lo + ((hi - lo) >> 1)
+      if self.cmp_key_slice(nid, mid, k) < 0 {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    lo
+  }
+
+  fn find_in_node_span(self, nid: u32, ksp: BTreeStrSpan) -> usize {
+    let n = self.node_len(nid)
+    let mut lo: usize = 0
+    let mut hi: usize = n
+    while lo < hi {
+      let mid = lo + ((hi - lo) >> 1)
+      if self.cmp_key_span(nid, mid, ksp) < 0 {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    lo
+  }
+
+  pub fn get(self, k: Slice<u8>) -> Option<V> {
+    let mut cur = self.root
+    while cur != BTREE_NONE {
+      let meta = self.meta_of(cur)
+      let n = meta.len as usize
+      let idx = self.find_in_node(cur, k)
+      if idx < n && self.cmp_key_slice(cur, idx, k) == 0 {
+        return self.get_val_opt(cur, idx)
+      }
+      if meta.is_leaf {
+        return None
+      }
+      cur = self.child_at(cur, idx)
+    }
+    None
+  }
+
+  pub fn get_strbuf(self, k: StrBuf) -> Option<V> {
+    self.get(k.as_slice())
+  }
+
+  pub fn contains(self, k: Slice<u8>) -> bool {
+    let mut cur = self.root
+    while cur != BTREE_NONE {
+      let meta = self.meta_of(cur)
+      let n = meta.len as usize
+      let idx = self.find_in_node(cur, k)
+      if idx < n && self.cmp_key_slice(cur, idx, k) == 0 {
+        return true
+      }
+      if meta.is_leaf {
+        return false
+      }
+      cur = self.child_at(cur, idx)
+    }
+    false
+  }
+
+  pub fn contains_strbuf(self, k: StrBuf) -> bool {
+    self.contains(k.as_slice())
+  }
+
+  fn split_child(inout self, parent: u32, idx: usize, fill_v: V) with { Alloc } {
+    let child = self.child_at(parent, idx)
+    let child_leaf = self.node_is_leaf(child)
+    let right = self.alloc_node(child_leaf, fill_v)
+    let mid = btree_split_mid(BTREE_MAX_KEYS)
+
+    let mut j: usize = 0
+    while j < BTREE_MIN_KEYS {
+      self.copy_kv(right, j, child, mid + 1 + j)
+      j = j + 1
+    }
+    if !child_leaf {
+      let mut cj: usize = 0
+      while cj < BTREE_T {
+        self.copy_child(right, cj, child, BTREE_T + cj)
+        cj = cj + 1
+      }
+    }
+    self.set_meta(child, BTREE_MIN_KEYS, child_leaf)
+    self.set_meta(right, BTREE_MIN_KEYS, child_leaf)
+
+    let pmeta = self.meta_of(parent)
+    let plen = pmeta.len as usize
+    let mut cs: usize = plen
+    while cs > idx {
+      self.copy_child(parent, cs + 1, parent, cs)
+      cs = cs - 1
+    }
+    self.set_child(parent, idx + 1, right)
+
+    let mut ks: usize = plen
+    while ks > idx {
+      self.copy_kv(parent, ks, parent, ks - 1)
+      ks = ks - 1
+    }
+    self.copy_kv(parent, idx, child, mid)
+    self.set_meta(parent, plen + 1, pmeta.is_leaf)
+  }
+
+  pub fn put(inout self, k: Slice<u8>, v: V) -> Option<V> with { Alloc } {
+    let mut scan = self.root
+    while scan != BTREE_NONE {
+      let meta = self.meta_of(scan)
+      let n = meta.len as usize
+      let idx = self.find_in_node(scan, k)
+      if idx < n && self.cmp_key_slice(scan, idx, k) == 0 {
+        let old_v = self.get_val_opt(scan, idx)
+        let slot = (scan as usize) * BTREE_MAX_KEYS + idx
+        if slot < self.vals.len {
+          self.vals[slot] = v
+        }
+        return old_v
+      }
+      if meta.is_leaf {
+        break
+      }
+      scan = self.child_at(scan, idx)
+    }
+
+    let sp = self.intern_str(k)
+    if self.root == BTREE_NONE {
+      let r = self.alloc_node(true, v)
+      self.set_kv(r, 0, sp, v)
+      self.set_meta(r, 1, true)
+      self.root = r
+      self.count = 1
+      return None
+    }
+
+    let cur_root = self.root
+    if self.node_len(cur_root) == BTREE_MAX_KEYS {
+      let new_root = self.alloc_node(false, v)
+      self.set_child(new_root, 0, cur_root)
+      self.root = new_root
+      self.split_child(new_root, 0, v)
+    }
+
+    let mut cur = self.root
+    while true {
+      let meta = self.meta_of(cur)
+      let n = meta.len as usize
+      let mut idx = self.find_in_node(cur, k)
+
+      if meta.is_leaf {
+        let mut s: usize = n
+        while s > idx {
+          self.copy_kv(cur, s, cur, s - 1)
+          s = s - 1
+        }
+        self.set_kv(cur, idx, sp, v)
+        self.set_meta(cur, n + 1, true)
+        self.count = self.count + 1
+        return None
+      }
+
+      let child = self.child_at(cur, idx)
+      if self.node_len(child) == BTREE_MAX_KEYS {
+        self.split_child(cur, idx, v)
+        if self.cmp_key_slice(cur, idx, k) < 0 {
+          idx = idx + 1
+        }
+      }
+      cur = self.child_at(cur, idx)
+    }
+    None
+  }
+
+  pub fn put_strbuf(inout self, k: StrBuf, v: V) -> Option<V> with { Alloc } {
+    self.put(k.as_slice(), v)
+  }
+
+  fn borrow_from_prev(inout self, parent: u32, idx: usize) {
+    if idx == 0 {
+      return
+    }
+    let child = self.child_at(parent, idx)
+    let sib = self.child_at(parent, idx - 1)
+    let cmeta = self.meta_of(child)
+    let smeta = self.meta_of(sib)
+    let clen = cmeta.len as usize
+    let slen = smeta.len as usize
+    if slen == 0 {
+      return
+    }
+    let mut i: usize = clen
+    while i > 0 {
+      self.copy_kv(child, i, child, i - 1)
+      i = i - 1
+    }
+    if !cmeta.is_leaf {
+      let mut ci2: usize = clen + 1
+      while ci2 > 0 {
+        self.copy_child(child, ci2, child, ci2 - 1)
+        ci2 = ci2 - 1
+      }
+      self.copy_child(child, 0, sib, slen)
+    }
+    self.copy_kv(child, 0, parent, idx - 1)
+    self.copy_kv(parent, idx - 1, sib, slen - 1)
+    self.set_meta(child, clen + 1, cmeta.is_leaf)
+    self.set_meta(sib, slen - 1, smeta.is_leaf)
+  }
+
+  fn borrow_from_next(inout self, parent: u32, idx: usize) {
+    let child = self.child_at(parent, idx)
+    let sib = self.child_at(parent, idx + 1)
+    let cmeta = self.meta_of(child)
+    let smeta = self.meta_of(sib)
+    let clen = cmeta.len as usize
+    let slen = smeta.len as usize
+    if slen == 0 {
+      return
+    }
+    self.copy_kv(child, clen, parent, idx)
+    if !cmeta.is_leaf {
+      self.copy_child(child, clen + 1, sib, 0)
+    }
+    self.copy_kv(parent, idx, sib, 0)
+    let mut i: usize = 1
+    while i < slen {
+      self.copy_kv(sib, i - 1, sib, i)
+      i = i + 1
+    }
+    if !smeta.is_leaf {
+      let mut ci2: usize = 1
+      while ci2 <= slen {
+        self.copy_child(sib, ci2 - 1, sib, ci2)
+        ci2 = ci2 + 1
+      }
+    }
+    self.set_meta(child, clen + 1, cmeta.is_leaf)
+    self.set_meta(sib, slen - 1, smeta.is_leaf)
+  }
+
+  fn merge_children(inout self, parent: u32, idx: usize) {
+    let pmeta = self.meta_of(parent)
+    let plen = pmeta.len as usize
+    if idx >= plen {
+      return
+    }
+    let left = self.child_at(parent, idx)
+    let right = self.child_at(parent, idx + 1)
+    let lmeta = self.meta_of(left)
+    let rmeta = self.meta_of(right)
+    let llen = lmeta.len as usize
+    let rlen = rmeta.len as usize
+
+    self.copy_kv(left, llen, parent, idx)
+    let mut j: usize = 0
+    while j < rlen {
+      self.copy_kv(left, llen + 1 + j, right, j)
+      j = j + 1
+    }
+    if !lmeta.is_leaf {
+      let mut cj: usize = 0
+      while cj <= rlen {
+        self.copy_child(left, llen + 1 + cj, right, cj)
+        cj = cj + 1
+      }
+    }
+    self.set_meta(left, llen + 1 + rlen, lmeta.is_leaf)
+
+    let mut k: usize = idx + 1
+    while k < plen {
+      self.copy_kv(parent, k - 1, parent, k)
+      k = k + 1
+    }
+    let mut ck: usize = idx + 2
+    while ck <= plen {
+      self.copy_child(parent, ck - 1, parent, ck)
+      ck = ck + 1
+    }
+    self.set_meta(parent, plen - 1, pmeta.is_leaf)
+    self.recycle_node(right)
+  }
+
+  fn fill_child(inout self, parent: u32, idx: usize) -> usize {
+    let plen = self.node_len(parent)
+    if idx > 0 {
+      let prev = self.child_at(parent, idx - 1)
+      if self.node_len(prev) >= BTREE_T {
+        self.borrow_from_prev(parent, idx)
+        return idx
+      }
+    }
+    if idx < plen {
+      let next = self.child_at(parent, idx + 1)
+      if self.node_len(next) >= BTREE_T {
+        self.borrow_from_next(parent, idx)
+        return idx
+      }
+    }
+    if idx < plen {
+      self.merge_children(parent, idx)
+      return idx
+    }
+    self.merge_children(parent, idx - 1)
+    idx - 1
+  }
+
+  fn remove_from_node_span(inout self, nid: u32, ksp: BTreeStrSpan) -> Option<V> {
+    let meta = self.meta_of(nid)
+    let n = meta.len as usize
+    let idx = self.find_in_node_span(nid, ksp)
+
+    if idx < n && self.cmp_key_span(nid, idx, ksp) == 0 {
+      if meta.is_leaf {
+        let old_v = self.get_val_opt(nid, idx)
+        let mut s: usize = idx + 1
+        while s < n {
+          self.copy_kv(nid, s - 1, nid, s)
+          s = s + 1
+        }
+        self.set_meta(nid, n - 1, true)
+        if self.count > 0 {
+          self.count = self.count - 1
+        }
+        return old_v
+      }
+
+      let left_c = self.child_at(nid, idx)
+      let right_c = self.child_at(nid, idx + 1)
+      if self.node_len(left_c) >= BTREE_T {
+        let mut p = left_c
+        while !self.node_is_leaf(p) {
+          let pl = self.node_len(p)
+          p = self.child_at(p, pl)
+        }
+        let plen = self.node_len(p)
+        let old_v = self.get_val_opt(nid, idx)
+        let pred_sp = self.span_at(p, plen - 1)
+        self.copy_kv(nid, idx, p, plen - 1)
+        let _ignored = self.remove_from_node_span(left_c, pred_sp)
+        return old_v
+      }
+      if self.node_len(right_c) >= BTREE_T {
+        let mut s = right_c
+        while !self.node_is_leaf(s) {
+          s = self.child_at(s, 0)
+        }
+        let old_v = self.get_val_opt(nid, idx)
+        let succ_sp = self.span_at(s, 0)
+        self.copy_kv(nid, idx, s, 0)
+        let _ignored = self.remove_from_node_span(right_c, succ_sp)
+        return old_v
+      }
+      self.merge_children(nid, idx)
+      return self.remove_from_node_span(left_c, ksp)
+    }
+
+    if meta.is_leaf {
+      return None
+    }
+    let mut child_idx = idx
+    let child = self.child_at(nid, child_idx)
+    if self.node_len(child) < BTREE_T {
+      child_idx = self.fill_child(nid, child_idx)
+    }
+    let next_child = self.child_at(nid, child_idx)
+    self.remove_from_node_span(next_child, ksp)
+  }
+
+  fn remove_from_node(inout self, nid: u32, k: Slice<u8>) -> Option<V> {
+    let meta = self.meta_of(nid)
+    let n = meta.len as usize
+    let idx = self.find_in_node(nid, k)
+
+    if idx < n && self.cmp_key_slice(nid, idx, k) == 0 {
+      if meta.is_leaf {
+        let old_v = self.get_val_opt(nid, idx)
+        let mut s: usize = idx + 1
+        while s < n {
+          self.copy_kv(nid, s - 1, nid, s)
+          s = s + 1
+        }
+        self.set_meta(nid, n - 1, true)
+        if self.count > 0 {
+          self.count = self.count - 1
+        }
+        return old_v
+      }
+
+      let left_c = self.child_at(nid, idx)
+      let right_c = self.child_at(nid, idx + 1)
+      if self.node_len(left_c) >= BTREE_T {
+        let mut p = left_c
+        while !self.node_is_leaf(p) {
+          let pl = self.node_len(p)
+          p = self.child_at(p, pl)
+        }
+        let plen = self.node_len(p)
+        let old_v = self.get_val_opt(nid, idx)
+        let pred_sp = self.span_at(p, plen - 1)
+        self.copy_kv(nid, idx, p, plen - 1)
+        let _ignored = self.remove_from_node_span(left_c, pred_sp)
+        return old_v
+      }
+      if self.node_len(right_c) >= BTREE_T {
+        let mut s = right_c
+        while !self.node_is_leaf(s) {
+          s = self.child_at(s, 0)
+        }
+        let old_v = self.get_val_opt(nid, idx)
+        let succ_sp = self.span_at(s, 0)
+        self.copy_kv(nid, idx, s, 0)
+        let _ignored = self.remove_from_node_span(right_c, succ_sp)
+        return old_v
+      }
+      self.merge_children(nid, idx)
+      return self.remove_from_node(left_c, k)
+    }
+
+    if meta.is_leaf {
+      return None
+    }
+    let mut child_idx = idx
+    let child = self.child_at(nid, child_idx)
+    if self.node_len(child) < BTREE_T {
+      child_idx = self.fill_child(nid, child_idx)
+    }
+    let next_child = self.child_at(nid, child_idx)
+    self.remove_from_node(next_child, k)
+  }
+
+  pub fn remove(inout self, k: Slice<u8>) -> Option<V> {
+    if self.root == BTREE_NONE {
+      return None
+    }
+    let root_id = self.root
+    let res = self.remove_from_node(root_id, k)
+    let cur_root = self.root
+    let rmeta = self.meta_of(cur_root)
+    if rmeta.len == 0 {
+      if rmeta.is_leaf {
+        self.root = BTREE_NONE
+      } else {
+        self.root = self.child_at(cur_root, 0)
+      }
+      self.recycle_node(cur_root)
+    }
+    res
+  }
+
+  pub fn remove_strbuf(inout self, k: StrBuf) -> Option<V> {
+    self.remove(k.as_slice())
+  }
+
+  pub fn min_key(self) -> Option<StrBuf> with { Alloc } {
+    if self.root == BTREE_NONE {
+      return None
+    }
+    let mut cur = self.root
+    while cur != BTREE_NONE {
+      let meta = self.meta_of(cur)
+      if meta.is_leaf {
+        if meta.len == 0 {
+          return None
+        }
+        return Some(StrBuf::from_slice(self.span_slice(self.span_at(cur, 0))))
+      }
+      cur = self.child_at(cur, 0)
+    }
+    None
+  }
+
+  pub fn max_key(self) -> Option<StrBuf> with { Alloc } {
+    if self.root == BTREE_NONE {
+      return None
+    }
+    let mut cur = self.root
+    while cur != BTREE_NONE {
+      let meta = self.meta_of(cur)
+      let n = meta.len as usize
+      if meta.is_leaf {
+        if n == 0 {
+          return None
+        }
+        return Some(StrBuf::from_slice(self.span_slice(self.span_at(cur, n - 1))))
+      }
+      cur = self.child_at(cur, n)
+    }
+    None
+  }
+
+  fn collect_all_keys(self, nid: u32, inout out: Buf<StrBuf>) with { Alloc } {
+    let meta = self.meta_of(nid)
+    let n = meta.len as usize
+    let mut i: usize = 0
+    while i < n {
+      if !meta.is_leaf {
+        self.collect_all_keys(self.child_at(nid, i), inout out)
+      }
+      let s = StrBuf::from_slice(self.span_slice(self.span_at(nid, i)))
+      out.push(move s)
+      i = i + 1
+    }
+    if !meta.is_leaf {
+      self.collect_all_keys(self.child_at(nid, n), inout out)
+    }
+  }
+
+  pub fn keys_sorted(self) -> Buf<StrBuf> with { Alloc } {
+    let mut out = Buf<StrBuf>::with_cap(self.count)
+    if self.root != BTREE_NONE {
+      self.collect_all_keys(self.root, inout out)
+    }
+    out
+  }
+
+  fn collect_range_keys(self, nid: u32, lo: Slice<u8>, hi: Slice<u8>, inout out: Buf<StrBuf>) with { Alloc } {
+    let meta = self.meta_of(nid)
+    let n = meta.len as usize
+    let mut i = self.find_in_node(nid, lo)
+    while i < n {
+      let cmp_lo = self.cmp_key_slice(nid, i, lo)
+      if !meta.is_leaf && cmp_lo > 0 {
+        self.collect_range_keys(self.child_at(nid, i), lo, hi, inout out)
+      }
+      if self.cmp_key_slice(nid, i, hi) > 0 {
+        return
+      }
+      if cmp_lo >= 0 {
+        let s = StrBuf::from_slice(self.span_slice(self.span_at(nid, i)))
+        out.push(move s)
+      }
+      i = i + 1
+    }
+    if !meta.is_leaf {
+      self.collect_range_keys(self.child_at(nid, n), lo, hi, inout out)
+    }
+  }
+
+  pub fn range_keys(self, lo: Slice<u8>, hi: Slice<u8>) -> Buf<StrBuf> with { Alloc } {
+    let mut out = Buf<StrBuf>::new()
+    if self.root == BTREE_NONE || cmp_ord(lo, hi) > 0 {
+      return out
+    }
+    self.collect_range_keys(self.root, lo, hi, inout out)
+    out
+  }
+}
+
+pub linear struct StrBTreeSet {
+  map: StrBTreeMap<u8>,
+}
+
+impl StrBTreeSet {
+  pub fn new() -> StrBTreeSet with { Alloc } {
+    StrBTreeSet { map: StrBTreeMap::<u8>::new() }
+  }
+
+  pub fn len(self) -> usize {
+    self.map.len()
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.map.is_empty()
+  }
+
+  pub fn insert(inout self, k: Slice<u8>) -> bool with { Alloc } {
+    let prev = self.map.put(k, 1 as u8)
+    prev.is_none()
+  }
+
+  pub fn insert_strbuf(inout self, k: StrBuf) -> bool with { Alloc } {
+    self.insert(k.as_slice())
+  }
+
+  pub fn remove(inout self, k: Slice<u8>) -> bool {
+    let prev = self.map.remove(k)
+    prev.is_some()
+  }
+
+  pub fn contains(self, k: Slice<u8>) -> bool {
+    self.map.contains(k)
+  }
+
+  pub fn to_sorted_buf(self) -> Buf<StrBuf> with { Alloc } {
+    self.map.keys_sorted()
+  }
+
+  pub fn clear(inout self) {
+    self.map.clear()
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.map.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.map.free()
+    consume(move self)
+  }
+}

@@ -1,0 +1,5 @@
+fn g(x: u64) -> u64
+  ensures result == x % 6
+{
+  x & 5
+} proof { omega }

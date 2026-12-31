@@ -1,0 +1,916 @@
+// std/collections/trees_tests.fl — Comprehensive test suite for:
+//   - `std/sort.fl` (introsort, heapsort fallback, binary_search, lower/upper_bound, dedup, reverse)
+//   - `std/collections/btree.fl` (`BTreeMap<K, V>`, `BTreeSet<K>`, `StrBTreeMap<V>`, `StrBTreeSet`)
+//   - `std/collections/bplustree.fl` (`BPlusTree<K, V>` with linked leaves & O(log n + k) range scans)
+// Zero `Unsafe`, zero `@trusted`, runs identically on ARM64, WASM32, and x86-64.
+
+use "std/sort.fl"
+use "std/collections/btree.fl"
+use "std/collections/bplustree.fl"
+use "std/string.fl"
+
+struct PodKey {
+  major: i64,
+  minor: u32,
+}
+
+fn xorshift64(state: u64) -> u64 {
+  let mut x = state
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  x
+}
+
+// ============================================================================
+// 1. `std/sort.fl` Tests
+// ============================================================================
+
+test "sort: empty, tiny, sorted, reverse, equal, and random u64/i64/f64/POD" {
+  provide { Alloc } {
+    // Empty
+    let mut b0 = Buf<u64>::new()
+    sort(inout b0)
+    check is_sorted(b0.as_slice())
+    reverse(inout b0)
+    dedup(inout b0)
+    check b0.len == 0
+    b0.free()
+
+    // Single element
+    let mut b1 = Buf<u64>::new()
+    b1.push(42)
+    sort(inout b1)
+    check is_sorted(b1.as_slice()) && b1.len == 1
+    if b1.len >= 1 { check b1[0] == 42 }
+    reverse(inout b1)
+    dedup(inout b1)
+    check b1.len == 1
+    if b1.len >= 1 { check b1[0] == 42 }
+    b1.free()
+
+    // 2 elements reversed & sorted
+    let mut b2 = Buf<u64>::new()
+    b2.push(99)
+    b2.push(11)
+    check !is_sorted(b2.as_slice())
+    sort(inout b2)
+    check is_sorted(b2.as_slice()) && b2.len == 2
+    if b2.len >= 2 {
+      check b2[0] == 11 && b2[1] == 99
+    }
+    reverse(inout b2)
+    if b2.len >= 2 {
+      check b2[0] == 99 && b2[1] == 11
+    }
+    b2.free()
+
+    // Already sorted (500)
+    let mut b_sorted = Buf<u64>::with_cap(500)
+    for i in 0..500 {
+      b_sorted.push(i as u64)
+    }
+    sort(inout b_sorted)
+    check is_sorted(b_sorted.as_slice()) && b_sorted.len == 500
+    for i in 0..b_sorted.len {
+      check b_sorted[i] == (i as u64)
+    }
+    b_sorted.free()
+
+    // Reverse sorted (500)
+    let mut b_rev = Buf<u64>::with_cap(500)
+    for i in 0..500 {
+      b_rev.push((499 - i) as u64)
+    }
+    check !is_sorted(b_rev.as_slice())
+    sort(inout b_rev)
+    check is_sorted(b_rev.as_slice()) && b_rev.len == 500
+    for i in 0..b_rev.len {
+      check b_rev[i] == (i as u64)
+    }
+    b_rev.free()
+
+    // All equal (500)
+    let mut b_eq = Buf<u64>::with_cap(500)
+    for _i in 0..500 {
+      b_eq.push(777)
+    }
+    sort(inout b_eq)
+    check is_sorted(b_eq.as_slice()) && b_eq.len == 500
+    dedup(inout b_eq)
+    check b_eq.len == 1
+    if b_eq.len >= 1 { check b_eq[0] == 777 }
+    b_eq.free()
+
+    // Random u64 permutation (2000 elements) with sum & xor multiset check
+    let mut b_rand = Buf<u64>::with_cap(2000)
+    let mut seed: u64 = 0x1234_5678_9ABC_DEF1
+    let mut sum_before: u64 = 0
+    let mut xor_before: u64 = 0
+    for _i in 0..2000 {
+      seed = xorshift64(seed)
+      let v = seed % 100000
+      b_rand.push(v)
+      sum_before = sum_before + v
+      xor_before = xor_before ^ v
+    }
+    sort(inout b_rand)
+    check is_sorted(b_rand.as_slice()) && b_rand.len == 2000
+    let mut sum_after: u64 = 0
+    let mut xor_after: u64 = 0
+    for i in 0..b_rand.len {
+      sum_after = sum_after + b_rand[i]
+      xor_after = xor_after ^ b_rand[i]
+    }
+    check sum_before == sum_after && xor_before == xor_after
+    b_rand.free()
+
+    // Signed i64 with negatives
+    let mut b_i64 = Buf<i64>::with_cap(400)
+    for i in 0..400 {
+      let idx = ((i * 197 + 53) % 400) as i64
+      b_i64.push(idx - 200)
+    }
+    sort(inout b_i64)
+    check is_sorted(b_i64.as_slice()) && b_i64.len == 400
+    for i in 0..b_i64.len {
+      check b_i64[i] == (i as i64) - 200
+    }
+    b_i64.free()
+
+    // f64 sorting
+    let mut b_f64 = Buf<f64>::new()
+    b_f64.push(3.5)
+    b_f64.push(-10.25)
+    b_f64.push(0.0)
+    b_f64.push(1.5)
+    b_f64.push(-0.5)
+    sort(inout b_f64)
+    check is_sorted(b_f64.as_slice()) && b_f64.len == 5
+    if b_f64.len >= 5 {
+      check b_f64[0] == -10.25 && b_f64[1] == -0.5 && b_f64[2] == 0.0 && b_f64[3] == 1.5 && b_f64[4] == 3.5
+    }
+    b_f64.free()
+
+    // POD struct sorting
+    let mut b_pod = Buf<PodKey>::new()
+    b_pod.push(PodKey { major: 2, minor: 5 })
+    b_pod.push(PodKey { major: -1, minor: 9 })
+    b_pod.push(PodKey { major: 2, minor: 1 })
+    b_pod.push(PodKey { major: -1, minor: 2 })
+    b_pod.push(PodKey { major: 0, minor: 0 })
+    sort(inout b_pod)
+    check is_sorted(b_pod.as_slice()) && b_pod.len == 5
+    if b_pod.len >= 5 {
+      check b_pod[0].major == -1 && b_pod[0].minor == 2
+      check b_pod[1].major == -1 && b_pod[1].minor == 9
+      check b_pod[2].major == 0 && b_pod[2].minor == 0
+      check b_pod[3].major == 2 && b_pod[3].minor == 1
+      check b_pod[4].major == 2 && b_pod[4].minor == 5
+    }
+    b_pod.free()
+  }
+}
+
+test "sort: adversarial median-of-3 killer & organ-pipe triggering heapsort fallback" {
+  provide { Alloc } {
+    // Adversarial median-of-3 killer permutation of 0..2048
+    let n: usize = 2048
+    let half: usize = n >> 1
+    let mut vals = Buf<u64>::zeros(n)
+    for k in 0..half {
+      if k < vals.len {
+        if (k & 1) == 0 {
+          vals[k] = k as u64
+        } else {
+          vals[k] = (half + k) as u64
+        }
+      }
+    }
+    for j in 0..half {
+      let dst = half + j
+      if dst < vals.len {
+        if (j & 1) == 0 {
+          vals[dst] = (half + j) as u64
+        } else {
+          vals[dst] = j as u64
+        }
+      }
+    }
+    sort(inout vals)
+    check is_sorted(vals.as_slice()) && vals.len == n
+    for i in 0..vals.len {
+      check vals[i] == (i as u64)
+    }
+    vals.free()
+
+    // Adversarial organ-pipe pattern of 2048 elements
+    let mut pipe = Buf<u64>::with_cap(2048)
+    for i in 0..1024 {
+      pipe.push((i * 2) as u64)
+    }
+    for i in 0..1024 {
+      pipe.push(((1023 - i) * 2 + 1) as u64)
+    }
+    sort(inout pipe)
+    check is_sorted(pipe.as_slice()) && pipe.len == 2048
+    for i in 0..pipe.len {
+      check pipe[i] == (i as u64)
+    }
+    pipe.free()
+  }
+}
+
+test "sort: binary_search, lower_bound, upper_bound, verified u64 variants, dedup, reverse" {
+  provide { Alloc } {
+    let mut a = Buf<u64>::new()
+    // Empty slice searches
+    check binary_search(a.as_slice(), 10 as u64).is_none()
+    check lower_bound(a.as_slice(), 10 as u64) == 0
+    check upper_bound(a.as_slice(), 10 as u64) == 0
+    check binary_search_u64_checked(a.as_slice(), 10) == 0
+    check lower_bound_u64_checked(a.as_slice(), 10) == 0
+    check upper_bound_u64_checked(a.as_slice(), 10) == 0
+
+    // Sorted with duplicates: [10, 20, 20, 20, 30, 40, 40, 50]
+    a.push(10)
+    a.push(20)
+    a.push(20)
+    a.push(20)
+    a.push(30)
+    a.push(40)
+    a.push(40)
+    a.push(50)
+
+    check is_sorted(a.as_slice())
+    check lower_bound(a.as_slice(), 5 as u64) == 0
+    check upper_bound(a.as_slice(), 5 as u64) == 0
+    check lower_bound(a.as_slice(), 10 as u64) == 0
+    check upper_bound(a.as_slice(), 10 as u64) == 1
+    check lower_bound(a.as_slice(), 20 as u64) == 1
+    check upper_bound(a.as_slice(), 20 as u64) == 4
+    check lower_bound(a.as_slice(), 25 as u64) == 4
+    check upper_bound(a.as_slice(), 25 as u64) == 4
+    check lower_bound(a.as_slice(), 40 as u64) == 5
+    check upper_bound(a.as_slice(), 40 as u64) == 7
+    check lower_bound(a.as_slice(), 50 as u64) == 7
+    check upper_bound(a.as_slice(), 50 as u64) == 8
+    check lower_bound(a.as_slice(), 99 as u64) == 8
+    check upper_bound(a.as_slice(), 99 as u64) == 8
+
+    // Cross-check verified u64 functions match generic functions identically
+    for probe in 0..60 {
+      let pv = probe as u64
+      let lb = lower_bound(a.as_slice(), pv)
+      let ub = upper_bound(a.as_slice(), pv)
+      check lb == lower_bound_u64_checked(a.as_slice(), pv)
+      check ub == upper_bound_u64_checked(a.as_slice(), pv)
+      let bs_v = binary_search_u64_checked(a.as_slice(), pv)
+      let bs_g = binary_search(a.as_slice(), pv)
+      if bs_v < a.len {
+        check a[bs_v] == pv
+        check bs_g.is_some()
+        if let Some(gi) = bs_g {
+          check gi < a.len
+          if gi < a.len {
+            check a[gi] == pv
+          }
+        }
+      } else {
+        check bs_g.is_none()
+      }
+    }
+
+    // dedup & reverse
+    dedup(inout a)
+    check a.len == 5
+    if a.len >= 5 {
+      check a[0] == 10 && a[1] == 20 && a[2] == 30 && a[3] == 40 && a[4] == 50
+    }
+
+    reverse(inout a)
+    if a.len >= 5 {
+      check a[0] == 50 && a[1] == 40 && a[2] == 30 && a[3] == 20 && a[4] == 10
+    }
+    reverse(inout a)
+    if a.len >= 5 {
+      check a[0] == 10 && a[4] == 50
+    }
+    a.free()
+  }
+}
+
+// ============================================================================
+// 2. `BTreeMap<K, V>`, `BTreeSet<K>`, `StrBTreeMap<V>`, `StrBTreeSet` Tests
+// ============================================================================
+
+test "BTreeMap<u64, u64>: edge cases + 2,500 random insert/overwrite/delete/range" {
+  provide { Alloc } {
+    let mut m = BTreeMap::<u64, u64>::new()
+    check m.is_empty() && m.len() == 0
+    check m.get(10).is_none()
+    check !m.contains(10)
+    check m.remove(10).is_none()
+    check m.min_key().is_none()
+    check m.max_key().is_none()
+
+    // Single element lifecycle
+    check m.put(42, 420).is_none()
+    check !m.is_empty() && m.len() == 1
+    check m.contains(42)
+    if let Some(v) = m.get(42) { check v == 420 } else { check false }
+    if let Some(mn) = m.min_key() { check mn == 42 } else { check false }
+    if let Some(mx) = m.max_key() { check mx == 42 } else { check false }
+    if let Some(old) = m.put(42, 999) { check old == 420 } else { check false }
+    check m.len() == 1
+    if let Some(rem) = m.remove(42) { check rem == 999 } else { check false }
+    check m.is_empty() && m.len() == 0
+    check m.remove(42).is_none()
+
+    // Insert 2,500 keys in pseudo-random bijective order: gcd(1597, 2500) == 1
+    let n: usize = 2500
+    for i in 0..n {
+      let k = ((i * 1597 + 137) % n) as u64
+      let v = k * 3 + 7
+      check m.put(k, v).is_none()
+    }
+    check m.len() == n
+    if let Some(mn) = m.min_key() { check mn == 0 } else { check false }
+    if let Some(mx) = m.max_key() { check mx == 2499 } else { check false }
+
+    // Verify sorted order
+    let ks = m.keys_sorted()
+    check ks.len == n
+    for i in 0..ks.len {
+      check ks[i] == (i as u64)
+    }
+    ks.free()
+
+    // Overwrite 1,000 keys and verify returned old values
+    for i in 0..1000 {
+      let k = ((i * 733 + 19) % n) as u64
+      let old_expected = k * 3 + 7
+      let new_val = k * 5 + 11
+      if let Some(prev) = m.put(k, new_val) {
+        check prev == old_expected
+      } else {
+        check false
+      }
+    }
+    check m.len() == n
+
+    // Range queries on full map
+    let r_empty = m.range_keys(500, 400)
+    check r_empty.len == 0
+    r_empty.free()
+
+    let r_pt = m.range_keys(1234, 1234)
+    check r_pt.len == 1
+    if r_pt.len >= 1 { check r_pt[0] == 1234 }
+    r_pt.free()
+
+    let r_mid = m.range_keys(300, 999)
+    check r_mid.len == 700
+    for i in 0..r_mid.len {
+      check r_mid[i] == (300 + i) as u64
+    }
+    r_mid.free()
+
+    // Delete 1,500 keys in another pseudo-random bijective order: gcd(1009, 2500) == 1
+    let mut alive = Buf<u8>::zeros(n)
+    for i in 0..alive.len {
+      alive[i] = 1
+    }
+    for i in 0..1500 {
+      let ki = (i * 1009 + 41) % n
+      let k = ki as u64
+      let got = m.remove(k)
+      check got.is_some()
+      check m.remove(k).is_none()
+      check !m.contains(k)
+      if ki < alive.len {
+        alive[ki] = 0
+      }
+    }
+    check m.len() == 1000
+
+    // Cross-check remaining 1,000 keys against `alive` oracle
+    let ks2 = m.keys_sorted()
+    check ks2.len == 1000
+    let mut expected_idx: usize = 0
+    for k in 0..alive.len {
+      if alive[k] == 1 {
+        check m.contains(k as u64)
+        check expected_idx < ks2.len
+        if expected_idx < ks2.len {
+          check ks2[expected_idx] == (k as u64)
+        }
+        expected_idx = expected_idx + 1
+      } else {
+        check !m.contains(k as u64)
+      }
+    }
+    check expected_idx == 1000
+    ks2.free()
+
+    // Range query on sparse post-delete map vs oracle
+    let r_sparse = m.range_keys(400, 1600)
+    let mut ri: usize = 0
+    for k in 400..1601 {
+      if k < alive.len && alive[k] == 1 {
+        check ri < r_sparse.len
+        if ri < r_sparse.len {
+          check r_sparse[ri] == (k as u64)
+        }
+        ri = ri + 1
+      }
+    }
+    check ri == r_sparse.len
+    r_sparse.free()
+
+    // Re-insert 500 deleted keys (exercises intrusive free list node recycling!)
+    for i in 0..500 {
+      let ki = (i * 1009 + 41) % n
+      let k = ki as u64
+      check m.put(k, k * 10).is_none()
+      if ki < alive.len {
+        alive[ki] = 1
+      }
+    }
+    check m.len() == 1500
+
+    // Delete all remaining keys down to empty
+    for k in 0..alive.len {
+      if alive[k] == 1 {
+        check m.remove(k as u64).is_some()
+        alive[k] = 0
+      }
+    }
+    check m.is_empty() && m.len() == 0
+    check m.min_key().is_none() && m.max_key().is_none()
+
+    // Clear & reuse
+    check m.put(7, 70).is_none()
+    check m.put(3, 30).is_none()
+    m.clear()
+    check m.is_empty() && m.len() == 0
+    check m.put(9, 90).is_none()
+    check m.len() == 1
+    alive.free()
+    m.free()
+  }
+}
+
+test "BTreeMap<i64, i64>, BTreeMap<PodKey, u64>, and BTreeSet<u64>" {
+  provide { Alloc } {
+    // Signed i64 ordering (negatives < 0 < positives)
+    let mut mi = BTreeMap::<i64, i64>::new()
+    for i in 0..400 {
+      let raw = ((i * 173 + 29) % 400) as i64
+      let k = raw - 200
+      check mi.put(k, -k).is_none()
+    }
+    check mi.len() == 400
+    if let Some(mn) = mi.min_key() { check mn == -200 } else { check false }
+    if let Some(mx) = mi.max_key() { check mx == 199 } else { check false }
+    let rneg = mi.range_keys(-50, 50)
+    check rneg.len == 101
+    for i in 0..rneg.len {
+      check rneg[i] == (i as i64) - 50
+    }
+    rneg.free()
+    mi.free()
+
+    // POD struct keys
+    let mut mp = BTreeMap::<PodKey, u64>::new()
+    for maj in 0..10 {
+      for min in 0..10 {
+        let k = PodKey { major: (9 - maj) as i64 - 5, minor: (9 - min) as u32 }
+        check mp.put(k, (maj * 10 + min) as u64).is_none()
+      }
+    }
+    check mp.len() == 100
+    let pks = mp.keys_sorted()
+    check pks.len == 100
+    check is_sorted(pks.as_slice())
+    if pks.len >= 100 {
+      check pks[0].major == -5 && pks[0].minor == 0
+      check pks[99].major == 4 && pks[99].minor == 9
+    }
+    pks.free()
+    mp.free()
+
+    // BTreeSet<u64>
+    let mut s = BTreeSet::<u64>::new()
+    check s.is_empty()
+    for i in 0..300 {
+      let k = ((i * 137 + 11) % 300) as u64
+      check s.insert(k)
+      check !s.insert(k)
+    }
+    check s.len() == 300
+    for i in 0..150 {
+      check s.remove((i * 2) as u64)
+      check !s.remove((i * 2) as u64)
+    }
+    check s.len() == 150
+    let sorted = s.to_sorted_buf()
+    check sorted.len == 150
+    for i in 0..sorted.len {
+      check sorted[i] == ((i * 2 + 1) as u64)
+    }
+    sorted.free()
+    s.clear()
+    check s.is_empty()
+    // Let `s` auto-drop at scope exit!
+  }
+}
+
+test "StrBTreeMap<u64> and StrBTreeSet with StrBuf and Slice<u8> keys" {
+  provide { Alloc } {
+    let mut sm = StrBTreeMap::<u64>::new()
+    check sm.is_empty()
+
+    // Insert 400 zero-padded StrBuf keys in pseudo-random order: "k_0000" .. "k_0399"
+    let n: usize = 400
+    let mut kbuf = StrBuf::new()
+    for i in 0..n {
+      let id = (i * 173 + 59) % n
+      kbuf.clear()
+      kbuf.push_str("k_")
+      if id < 1000 { kbuf.push_byte(b'0') }
+      if id < 100 { kbuf.push_byte(b'0') }
+      if id < 10 { kbuf.push_byte(b'0') }
+      kbuf.push_u64(id as u64)
+      check sm.put_strbuf(kbuf, (id * 7) as u64).is_none()
+    }
+    check sm.len() == n
+
+    // Check min_key and max_key
+    if let Some(mn) = sm.min_key() {
+      check str_eq(mn.as_slice(), "k_0000")
+    } else {
+      check false
+    }
+    if let Some(mx) = sm.max_key() {
+      check str_eq(mx.as_slice(), "k_0399")
+    } else {
+      check false
+    }
+
+    // Overwrite via StrBuf & lookup via Slice<u8>
+    kbuf.clear()
+    kbuf.push_str("k_0123")
+    if let Some(old) = sm.put_strbuf(kbuf, 9999) {
+      check old == 123 * 7
+    } else {
+      check false
+    }
+    if let Some(cur) = sm.get("k_0123") {
+      check cur == 9999
+    } else {
+      check false
+    }
+
+    // Range query ["k_0100", "k_0149"] -> 50 sorted StrBufs
+    let mut rk_mut = sm.range_keys("k_0100", "k_0149")
+    check rk_mut.len == 50
+    let mut expect_id: usize = 149
+    let mut pop_cnt: usize = 0
+    while let Some(item) = rk_mut.pop() {
+      kbuf.clear()
+      kbuf.push_str("k_0")
+      kbuf.push_u64(expect_id as u64)
+      check str_eq(item.as_slice(), kbuf.as_slice())
+      if expect_id > 0 {
+        expect_id = expect_id - 1
+      }
+      pop_cnt = pop_cnt + 1
+    }
+    check pop_cnt == 50
+    rk_mut.free()
+
+    // Delete 250 keys via StrBuf -> exercises internal node borrows & merges!
+    for i in 0..250 {
+      let id = (i * 211 + 17) % n
+      kbuf.clear()
+      kbuf.push_str("k_")
+      if id < 1000 { kbuf.push_byte(b'0') }
+      if id < 100 { kbuf.push_byte(b'0') }
+      if id < 10 { kbuf.push_byte(b'0') }
+      kbuf.push_u64(id as u64)
+      check sm.remove_strbuf(kbuf).is_some()
+      check !sm.contains_strbuf(kbuf)
+    }
+    check sm.len() == 150
+
+    // Verify all 150 remaining keys come out strictly sorted
+    let mut rem_keys = sm.keys_sorted()
+    check rem_keys.len == 150
+    let mut prev_s = StrBuf::new()
+    let mut has_prev = false
+    while let Some(cur_s) = rem_keys.pop() {
+      if has_prev {
+        check cmp_ord(cur_s.as_slice(), prev_s.as_slice()) < 0
+      }
+      prev_s.clear()
+      prev_s.push_str(cur_s.as_slice())
+      has_prev = true
+    }
+    rem_keys.free()
+    prev_s.free()
+    kbuf.free()
+    sm.free()
+
+    // StrBTreeSet quick check
+    let mut ss = StrBTreeSet::new()
+    check ss.insert("pear")
+    check ss.insert("apple")
+    check ss.insert("banana")
+    check !ss.insert("apple")
+    check ss.len() == 3
+    check ss.contains("banana")
+    check ss.remove("banana")
+    check !ss.contains("banana")
+    check ss.len() == 2
+    ss.free()
+  }
+}
+
+// ============================================================================
+// 3. `BPlusTree<K, V>` Tests (5,000+ keys, leaf-chain integrity, range scans)
+// ============================================================================
+
+test "BPlusTree<u64, u64>: edge cases, sequential asc/desc, and leaf chain" {
+  provide { Alloc } {
+    let mut t = BPlusTree::<u64, u64>::new()
+    check t.is_empty() && t.len() == 0 && t.leaf_count() == 0
+    check t.verify_leaf_chain()
+    check t.get(1).is_none()
+    check t.remove(1).is_none()
+
+    // Single insert/overwrite/delete
+    check t.put(100, 1000).is_none()
+    check t.len() == 1 && t.leaf_count() == 1 && t.verify_leaf_chain()
+    if let Some(old) = t.put(100, 2000) { check old == 1000 } else { check false }
+    if let Some(rem) = t.remove(100) { check rem == 2000 } else { check false }
+    check t.is_empty() && t.leaf_count() == 0 && t.verify_leaf_chain()
+
+    // Sequential ascending 2,000 keys
+    for i in 0..2000 {
+      check t.put(i as u64, (i * 2) as u64).is_none()
+    }
+    check t.len() == 2000 && t.leaf_count() > 100 && t.verify_leaf_chain()
+    let all_asc = t.all_keys_sorted()
+    check all_asc.len == 2000
+    for i in 0..all_asc.len {
+      check all_asc[i] == (i as u64)
+    }
+    all_asc.free()
+
+    // Clear and sequential descending 2,000 keys
+    t.clear()
+    check t.is_empty() && t.leaf_count() == 0 && t.verify_leaf_chain()
+    for i in 0..2000 {
+      let k = (1999 - i) as u64
+      check t.put(k, k * 10).is_none()
+    }
+    check t.len() == 2000 && t.leaf_count() > 100 && t.verify_leaf_chain()
+    let all_desc = t.all_keys_sorted()
+    check all_desc.len == 2000
+    for i in 0..all_desc.len {
+      check all_desc[i] == (i as u64)
+    }
+    all_desc.free()
+    t.free()
+  }
+}
+
+test "BPlusTree<u64, u64>: 5,000 random inserts, overwrites, deletions & range-scan oracle" {
+  provide { Alloc } {
+    let mut t = BPlusTree::<u64, u64>::new()
+    let n: usize = 5000
+
+    // 1. Insert 5,000 keys in pseudo-random bijective order: gcd(1999, 5000) == 1
+    let mut oracle_val = Buf<u64>::zeros(n)
+    let mut oracle_present = Buf<u8>::zeros(n)
+    for i in 0..n {
+      let ki = (i * 1999 + 777) % n
+      let k = ki as u64
+      let v = k * 11 + 3
+      check t.put(k, v).is_none()
+      if ki < oracle_val.len { oracle_val[ki] = v }
+      if ki < oracle_present.len { oracle_present[ki] = 1 }
+    }
+    check t.len() == n
+    check t.leaf_count() >= 313
+    check t.verify_leaf_chain()
+
+    // 2. Overwrite 1,500 keys and verify exact old values
+    for i in 0..1500 {
+      let ki = (i * 2503 + 91) % n
+      let k = ki as u64
+      let new_v = k * 17 + 101
+      if let Some(old) = t.put(k, new_v) {
+        if ki < oracle_val.len {
+          check old == oracle_val[ki]
+        }
+      } else {
+        check false
+      }
+      if ki < oracle_val.len {
+        oracle_val[ki] = new_v
+      }
+    }
+    check t.len() == n && t.verify_leaf_chain()
+
+    // 3. Verify all_keys_sorted
+    let all_k = t.all_keys_sorted()
+    check all_k.len == n
+    for i in 0..all_k.len {
+      check all_k[i] == (i as u64)
+    }
+    all_k.free()
+
+    // 4. Verify O(log n + k) range_keys & range_vals against oracle across diverse ranges
+    let r_empty = t.range_keys(1000, 999)
+    check r_empty.len == 0
+    r_empty.free()
+
+    let mut r_lo_arr: [6]u64 = [0 as u64; 6]
+    let mut r_hi_arr: [6]u64 = [0 as u64; 6]
+    r_lo_arr[0] = 0
+    r_lo_arr[1] = 17
+    r_lo_arr[2] = 500
+    r_lo_arr[3] = 1234
+    r_lo_arr[4] = 4990
+    r_lo_arr[5] = 4999
+    r_hi_arr[0] = 0
+    r_hi_arr[1] = 17
+    r_hi_arr[2] = 1321
+    r_hi_arr[3] = 3789
+    r_hi_arr[4] = 4999
+    r_hi_arr[5] = 4999
+    for ri in 0..6 {
+      let lo = r_lo_arr[ri]
+      let hi = r_hi_arr[ri]
+      let rk = t.range_keys(lo, hi)
+      let rv = t.range_vals(lo, hi)
+      let expect_len = (hi - lo + 1) as usize
+      check rk.len == expect_len && rv.len == expect_len
+      for j in 0..rk.len {
+        let ek = lo + (j as u64)
+        let eki = ek as usize
+        check rk[j] == ek
+        if j < rv.len && eki < oracle_val.len {
+          check rv[j] == oracle_val[eki]
+        }
+      }
+      rk.free()
+      rv.free()
+    }
+
+    // 5. Delete 3,500 keys in pseudo-random bijective order: gcd(3001, 5000) == 1
+    for i in 0..3500 {
+      let ki = (i * 3001 + 123) % n
+      let k = ki as u64
+      if let Some(old) = t.remove(k) {
+        if ki < oracle_val.len {
+          check old == oracle_val[ki]
+        }
+      } else {
+        check false
+      }
+      check t.remove(k).is_none()
+      if ki < oracle_present.len {
+        oracle_present[ki] = 0
+      }
+      if (i % 500) == 0 {
+        check t.verify_leaf_chain()
+      }
+    }
+    check t.len() == 1500
+    check t.verify_leaf_chain()
+
+    // 6. Verify all 5,000 keys (live + deleted) and all_keys_sorted against oracle
+    let rem_all = t.all_keys_sorted()
+    check rem_all.len == 1500
+    let mut ai: usize = 0
+    for k in 0..oracle_present.len {
+      if oracle_present[k] == 1 {
+        check t.contains(k as u64)
+        if let Some(v) = t.get(k as u64) {
+          if k < oracle_val.len {
+            check v == oracle_val[k]
+          }
+        } else {
+          check false
+        }
+        check ai < rem_all.len
+        if ai < rem_all.len {
+          check rem_all[ai] == (k as u64)
+        }
+        ai = ai + 1
+      } else {
+        check !t.contains(k as u64)
+        check t.get(k as u64).is_none()
+      }
+    }
+    check ai == 1500
+    rem_all.free()
+
+    // 7. Verify sparse range_keys & range_vals against brute-force oracle across 5 ranges
+    let mut sp_lo: [5]u64 = [0 as u64; 5]
+    let mut sp_hi: [5]u64 = [0 as u64; 5]
+    sp_lo[0] = 0
+    sp_lo[1] = 250
+    sp_lo[2] = 1500
+    sp_lo[3] = 3100
+    sp_lo[4] = 4500
+    sp_hi[0] = 400
+    sp_hi[1] = 1800
+    sp_hi[2] = 2900
+    sp_hi[3] = 4999
+    sp_hi[4] = 4999
+    for ri in 0..5 {
+      let lo = sp_lo[ri]
+      let hi = sp_hi[ri]
+      let rk = t.range_keys(lo, hi)
+      let rv = t.range_vals(lo, hi)
+      check rk.len == rv.len
+      let mut idx: usize = 0
+      let mut k = lo as usize
+      while k <= (hi as usize) {
+        if k < oracle_present.len && oracle_present[k] == 1 {
+          check idx < rk.len && idx < rv.len
+          if idx < rk.len && idx < rv.len && k < oracle_val.len {
+            check rk[idx] == (k as u64) && rv[idx] == oracle_val[k]
+          }
+          idx = idx + 1
+        }
+        k = k + 1
+      }
+      check idx == rk.len
+      rk.free()
+      rv.free()
+    }
+
+    // 8. Re-insert 1,000 deleted keys (exercises leaf & internal arena recycling!)
+    for i in 0..1000 {
+      let ki = (i * 3001 + 123) % n
+      let k = ki as u64
+      let new_v = k * 23 + 5
+      check t.put(k, new_v).is_none()
+      if ki < oracle_val.len { oracle_val[ki] = new_v }
+      if ki < oracle_present.len { oracle_present[ki] = 1 }
+    }
+    check t.len() == 2500
+    check t.verify_leaf_chain()
+
+    // 9. Delete every single remaining key down to empty
+    for k in 0..oracle_present.len {
+      if oracle_present[k] == 1 {
+        if let Some(v) = t.remove(k as u64) {
+          if k < oracle_val.len {
+            check v == oracle_val[k]
+          }
+        } else {
+          check false
+        }
+        oracle_present[k] = 0
+      }
+    }
+    check t.is_empty() && t.len() == 0 && t.leaf_count() == 0
+    check t.verify_leaf_chain()
+
+    oracle_val.free()
+    oracle_present.free()
+    t.free()
+  }
+}
+
+test "BPlusTree<i64, i64>: negative/positive signed range scans" {
+  provide { Alloc } {
+    let mut t = BPlusTree::<i64, i64>::new()
+    for i in 0..600 {
+      let k = (((i * 257 + 13) % 600) as i64) - 300
+      check t.put(k, k * 2).is_none()
+    }
+    check t.len() == 600 && t.verify_leaf_chain()
+    if let Some(mn) = t.min_key() { check mn == -300 } else { check false }
+    if let Some(mx) = t.max_key() { check mx == 299 } else { check false }
+    let rk = t.range_keys(-75, 75)
+    let rv = t.range_vals(-75, 75)
+    check rk.len == 151 && rv.len == 151
+    for i in 0..rk.len {
+      let ek = (i as i64) - 75
+      check rk[i] == ek
+      if i < rv.len {
+        check rv[i] == ek * 2
+      }
+    }
+    rk.free()
+    rv.free()
+    // Let `t` auto-drop via `drop(move self)`!
+  }
+}

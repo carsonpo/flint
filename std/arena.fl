@@ -1,0 +1,133 @@
+// std/arena.fl — Contiguous typed-struct arena & string-keyed symbol table (`0` Unsafe).
+// Demonstrates Flint's first-class `Buf<UserStruct>` storage (contiguous cache-friendly slots,
+// Tier-1 bitmask bounds proofs, zero parallel arrays, linear heap ownership).
+
+use "std/hash.fl"
+use "std/bytes.fl"
+
+struct SymSlot {
+  hash: u64,
+  off: usize,
+  len: usize,
+  sym_id: u32,
+  occupied: bool,
+}
+
+struct SymMeta {
+  off: usize,
+  len: usize,
+  hash: u64,
+}
+
+linear struct SymArena {
+  pool: Buf<u8>,
+  metas: Buf<SymMeta>,
+  slots: Buf<SymSlot>,
+  len: usize,
+  cap: usize,
+}
+
+fn sym_arena_new(cap_pow2: usize) -> SymArena with { Alloc } {
+  let mut c: usize = 16
+  while c < cap_pow2 {
+    c = c * 2
+  }
+  let pool = BufU8::with_cap(c * 12)
+  let metas = Buf<SymMeta>::with_cap(c)
+  let slots = Buf<SymSlot>::zeros(c)
+  SymArena { pool: pool, metas: metas, slots: slots, len: 0, cap: c }
+}
+
+fn sym_arena_rehash(inout a: SymArena) with { Alloc } {
+  let new_cap = a.cap * 2
+  let mut new_slots = Buf<SymSlot>::zeros(new_cap)
+  if new_slots.len == 0 {
+    new_slots.free()
+    return
+  }
+  let mask = new_slots.len - 1
+  for i in 0..a.slots.len {
+    let e = a.slots[i]
+    if e.occupied {
+      let mut idx: usize = e.hash & mask
+      while new_slots[idx].occupied {
+        idx = (idx + 1) & mask
+      }
+      new_slots[idx] = e
+    }
+  }
+  a.slots.free()
+  a.slots = new_slots
+  a.cap = new_cap
+}
+
+fn sym_arena_intern(inout a: SymArena, s: Slice<u8>) -> u32 with { Alloc } {
+  if (a.len + 1) * 10 >= a.cap * 7 {
+    sym_arena_rehash(inout a)
+  }
+  if a.slots.len == 0 {
+    return 0
+  }
+  let h = fnv1a_64(s)
+  let mask = a.slots.len - 1
+  let mut idx: usize = h & mask
+  while true {
+    let cur = a.slots[idx]
+    if !cur.occupied {
+      let off = a.pool.len
+      a.pool.extend_slice(s)
+      let id = a.metas.len as u32
+      a.metas.push(SymMeta { off: off, len: s.len, hash: h })
+      a.slots[idx] = SymSlot { hash: h, off: off, len: s.len, sym_id: id, occupied: true }
+      a.len = a.len + 1
+      return id
+    }
+    if cur.hash == h && cur.len == s.len {
+      let existing = a.pool.slice(cur.off, cur.off + cur.len)
+      if slice_eq(existing, s) {
+        return cur.sym_id
+      }
+    }
+    idx = (idx + 1) & mask
+  }
+  0
+}
+
+fn sym_arena_lookup(a: SymArena, s: Slice<u8>) -> u64 {
+  if a.slots.len == 0 {
+    return 0xFFFF_FFFF_FFFF_FFFF
+  }
+  let h = fnv1a_64(s)
+  let mask = a.slots.len - 1
+  let mut idx: usize = h & mask
+  while true {
+    let cur = a.slots[idx]
+    if !cur.occupied {
+      return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    if cur.hash == h && cur.len == s.len {
+      let existing = a.pool.slice(cur.off, cur.off + cur.len)
+      if slice_eq(existing, s) {
+        return cur.sym_id as u64
+      }
+    }
+    idx = (idx + 1) & mask
+  }
+  0xFFFF_FFFF_FFFF_FFFF
+}
+
+fn sym_arena_get(a: SymArena, id: u32) -> Slice<u8> {
+  let idx = id as usize
+  if idx < a.metas.len {
+    let m = a.metas[idx]
+    return a.pool.slice(m.off, m.off + m.len)
+  }
+  ""
+}
+
+fn sym_arena_free(move a: SymArena) with { Alloc } {
+  a.pool.free()
+  a.metas.free()
+  a.slots.free()
+  consume(move a)
+}

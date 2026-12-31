@@ -1,0 +1,1 @@
+theorem t(x: u128) ensures x <= 18446744073709551615 { omega }

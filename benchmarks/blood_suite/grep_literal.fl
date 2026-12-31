@@ -1,0 +1,214 @@
+// grep_literal.fl — 100% memory-safe parallel NEON literal line-search benchmark
+// Inspired by benches/grep/cases.json (`subs_01_sherlock`: single-file literal search).
+// Searches an mmap'd text corpus for literal `"Sherlock Holmes"` using 64B NEON `u8x64` / `u8x16`
+// pre-filter + exact 15-byte verification + structured `scope { spawn }` multi-threading.
+// Counts exact matching lines and returns line-boundary-safe exact match count + kernel_ns.
+
+@noinline
+fn match_sherlock_at(xs: Slice<u8>, pos: usize) -> bool {
+  // Exact 15-byte check for "Sherlock Holmes" (S already matched at pos)
+  if pos <= xs.len && pos + 15 <= xs.len {
+    if xs[pos + 1] == b'h' && xs[pos + 2] == b'e' && xs[pos + 3] == b'r' {
+      if xs[pos + 4] == b'l' && xs[pos + 5] == b'o' && xs[pos + 6] == b'c' && xs[pos + 7] == b'k' {
+        if xs[pos + 8] == b' ' && xs[pos + 9] == b'H' && xs[pos + 10] == b'o' && xs[pos + 11] == b'l' {
+          if xs[pos + 12] == b'm' && xs[pos + 13] == b'e' && xs[pos + 14] == b's' {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+@inline
+fn chunk_hit(v: u8xN, needle: u8xN) -> u64 {
+  if Target.is_x86_64() {
+    return v.eq_mask(needle)
+  }
+  v.count_eq(needle)
+}
+
+fn search_chunk_lines(xs: Slice<u8>, first_b: u8) -> u64 {
+  let lanes = u8xN::lanes()
+  let stride = 4 * lanes
+  let guard = stride + 16
+  let v_first = u8xN::splat(first_b)
+  let v_last = u8xN::splat(b's')
+  let mut i: usize = 0
+  let mut matches: u64 = 0
+
+  // 4x native-width SIMD scan: 64B/iter (NEON/SSE2), 128B/iter (AVX2), 256B/iter (AVX-512)
+  while i + guard <= xs.len {
+    let a0 = chunk_hit(u8xN::load(xs, i), v_first)
+    let a1 = chunk_hit(u8xN::load(xs, i + lanes), v_first)
+    let a2 = chunk_hit(u8xN::load(xs, i + 2 * lanes), v_first)
+    let a3 = chunk_hit(u8xN::load(xs, i + 3 * lanes), v_first)
+    if (a0 | a1 | a2 | a3) == 0 {
+      i = i + stride
+      continue
+    }
+    let mut jumped = false
+    let block_end = i + stride
+    let mut blk = i
+    if a0 == 0 {
+      if a1 != 0 {
+        blk = i + lanes
+      } else if a2 != 0 {
+        blk = i + 2 * lanes
+      } else {
+        blk = i + 3 * lanes
+      }
+    }
+    let sub_guard = lanes + 14
+    while blk < block_end && blk + sub_guard <= xs.len {
+      let m0 = chunk_hit(u8xN::load(xs, blk), v_first)
+      if m0 != 0 {
+        let m1 = chunk_hit(u8xN::load(xs, blk + 14), v_last)
+        if m1 != 0 {
+          let mut k = blk
+          let kend = blk + lanes
+          while k < kend && k < xs.len {
+            if xs[k] == b'S' {
+              if match_sherlock_at(xs, k) {
+                matches = matches + 1
+                k = k + 15
+                while k < xs.len {
+                  if xs[k] == b'\n' {
+                    k = k + 1
+                    break
+                  }
+                  k = k + 1
+                }
+                i = k
+                jumped = true
+                break
+              }
+            }
+            k = k + 1
+          }
+          if jumped {
+            break
+          }
+        }
+      }
+      blk = blk + lanes
+    }
+    if !jumped {
+      i = block_end
+    }
+  }
+
+  // 16-byte SIMD tail
+  let v16_first = u8x16::splat(first_b)
+  let v16_last = u8x16::splat(b's')
+  while i + 30 <= xs.len {
+    let m0 = u8x16::load(xs, i).eq(v16_first).count()
+    if m0 == 0 {
+      i = i + 16
+      continue
+    }
+    let m1 = u8x16::load(xs, i + 14).eq(v16_last).count()
+    if m1 == 0 {
+      i = i + 16
+      continue
+    }
+    let block_end = i + 16
+    let mut k = i
+    let mut jumped = false
+    while k < block_end && k < xs.len {
+      if xs[k] == b'S' {
+        if match_sherlock_at(xs, k) {
+          matches = matches + 1
+          k = k + 15
+          while k < xs.len {
+            if xs[k] == b'\n' {
+              k = k + 1
+              break
+            }
+            k = k + 1
+          }
+          i = k
+          jumped = true
+          break
+        }
+      }
+      k = k + 1
+    }
+    if !jumped {
+      i = block_end
+    }
+  }
+
+  // Scalar tail for final <30 bytes
+  while i + 15 <= xs.len {
+    if xs[i] == b'S' {
+      if match_sherlock_at(xs, i) {
+        matches = matches + 1
+        i = i + 15
+        while i < xs.len {
+          if xs[i] == b'\n' {
+            i = i + 1
+            break
+          }
+          i = i + 1
+        }
+        continue
+      }
+    }
+    i = i + 1
+  }
+  matches
+}
+
+fn search_parallel(data: Slice<u8>, threads: usize in 1..=64) -> u64 with { Tasks } {
+  if threads == 1 || data.len < 65536 {
+    return search_chunk_lines(data, b'S')
+  }
+  let stride = (data.len + threads - 1) / threads
+  let mut starts: [65]usize = [0; 65]
+  starts[0] = 0
+  for t in 1..threads {
+    let mut p = min(t * stride, data.len)
+    // Align chunk boundary to next '\n' so no line is ever split across threads!
+    while p < data.len {
+      if data[p] == b'\n' {
+        p = p + 1
+        break
+      }
+      p = p + 1
+    }
+    starts[t] = p
+  }
+  starts[threads] = data.len
+
+  let mut partials: [64]u64 = [0; 64]
+  scope {
+    for t in 0..threads {
+      let hi = min(starts[t + 1], data.len)
+      let lo = min(starts[t], hi)
+      spawn {
+        partials[t] = search_chunk_lines(data[lo..hi], b'S')
+      }
+    }
+  }
+
+  let mut total: u64 = 0
+  for t in 0..threads {
+    total = total + partials[t]
+  }
+  total
+}
+
+fn main() with { Clock, Fs, Tasks, Env } {
+  let path = Args.file_path()
+  let threads = Args.threads()
+  let data = Fs.mmap(path)
+
+  let t0 = Clock.now_ns()
+  let count = search_parallel(data, threads)
+  let t1 = Clock.now_ns()
+
+  Fs.print_u64(count)
+  Fs.print_u64(t1 - t0)
+}

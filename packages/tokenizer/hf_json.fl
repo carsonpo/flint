@@ -1,0 +1,227 @@
+// packages/tokenizer/hf_json.fl — GPT-2 ByteLevel codec and JSON helpers for the HuggingFace
+// `tokenizer.json` format.
+
+use "std/bytes.fl"
+use "std/json.fl"
+use "std/utf8.fl"
+use "regex.fl"
+
+// ============================================================================
+// 1. GPT-2 / HuggingFace ByteLevel Unicode <-> Raw Byte Codec
+// ============================================================================
+
+// Inverse of OpenAI GPT-2 `bytes_to_unicode()`:
+//   33..=126  ('!'..='~')   -> self
+//   161..=172 (0xA1..=0xAC) -> self
+//   174..=255 (0xAE..=0xFF) -> self
+//   256..=288 (U+0100..U+0120: 'Ā'..'Ġ') -> 0..=32   (0x00..=0x20)
+//   289..=322 (U+0121..U+0142: 'ġ'..'ł') -> 127..=160 (0x7F..=0xA0)
+//   323       (U+0143: 'Ń')              -> 173      (0xAD)
+// Returns -1 if `cp` is outside the GPT-2 ByteLevel alphabet.
+fn gpt2_unicode_to_byte(cp: u32) -> i64 {
+  if (cp >= 33 && cp <= 126) || (cp >= 161 && cp <= 172) || (cp >= 174 && cp <= 255) {
+    let v: i64 = cp
+    return v
+  }
+  if cp >= 256 && cp <= 288 {
+    let v: i64 = cp - 256
+    return v
+  }
+  if cp >= 289 && cp <= 322 {
+    let v: i64 = cp - 289 + 127
+    return v
+  }
+  if cp == 323 {
+    return 173
+  }
+  0 - 1
+}
+
+// Decode a UTF-8 GPT-2 ByteLevel token string (e.g. "Ġthink", "Ã©", "æĹ¥æľ¬")
+// into raw byte sequence, appending to `out`.
+fn gpt2_decode_bytelevel(utf8_sl: Slice<u8>, inout out: Bytes) with { Alloc } {
+  let mut pos: usize = 0
+  while pos < utf8_sl.len {
+    let ch = utf8_decode_at(utf8_sl, pos)
+    if ch.width == 0 {
+      break
+    }
+    let bv = gpt2_unicode_to_byte(ch.cp)
+    if bv != (0 - 1) {
+      let b: u8 = bv
+      bytes_push(inout out, b)
+    } else {
+      // Fallback: preserve original UTF-8 bytes if outside ByteLevel table
+      let mut k: usize = 0
+      while k < ch.width && pos + k < utf8_sl.len {
+        bytes_push(inout out, tok_slice_byte(utf8_sl, pos + k))
+        k = k + 1
+      }
+    }
+    pos = pos + ch.width
+  }
+}
+
+// ============================================================================
+// 2. Structural JSON String Unescaping & Value Navigation Helpers
+// ============================================================================
+
+fn hf_hex_digit(b: u8) -> i64 {
+  if b >= b'0' && b <= b'9' {
+    let v: i64 = b - b'0'
+    return v
+  }
+  if b >= b'a' && b <= b'f' {
+    let v: i64 = b - b'a' + 10
+    return v
+  }
+  if b >= b'A' && b <= b'F' {
+    let v: i64 = b - b'A' + 10
+    return v
+  }
+  0 - 1
+}
+
+fn hf_parse_hex4(xs: Slice<u8>, pos: usize) -> i64 {
+  if pos + 4 > xs.len {
+    return 0 - 1
+  }
+  let d0 = hf_hex_digit(tok_slice_byte(xs, pos))
+  let d1 = hf_hex_digit(tok_slice_byte(xs, pos + 1))
+  let d2 = hf_hex_digit(tok_slice_byte(xs, pos + 2))
+  let d3 = hf_hex_digit(tok_slice_byte(xs, pos + 3))
+  if d0 == (0 - 1) || d1 == (0 - 1) || d2 == (0 - 1) || d3 == (0 - 1) {
+    return 0 - 1
+  }
+  (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+fn hf_push_utf8_cp(inout out: Bytes, cp: u32) with { Alloc } {
+  if cp < 0x80 {
+    let b0: u8 = cp
+    bytes_push(inout out, b0)
+  } else if cp < 0x800 {
+    let b0: u8 = 0xC0 | (cp >> 6)
+    let b1: u8 = 0x80 | (cp & 0x3F)
+    bytes_push(inout out, b0)
+    bytes_push(inout out, b1)
+  } else if cp < 0x10000 {
+    let b0: u8 = 0xE0 | (cp >> 12)
+    let b1: u8 = 0x80 | ((cp >> 6) & 0x3F)
+    let b2: u8 = 0x80 | (cp & 0x3F)
+    bytes_push(inout out, b0)
+    bytes_push(inout out, b1)
+    bytes_push(inout out, b2)
+  } else if cp <= 0x10FFFF {
+    let b0: u8 = 0xF0 | (cp >> 18)
+    let b1: u8 = 0x80 | ((cp >> 12) & 0x3F)
+    let b2: u8 = 0x80 | ((cp >> 6) & 0x3F)
+    let b3: u8 = 0x80 | (cp & 0x3F)
+    bytes_push(inout out, b0)
+    bytes_push(inout out, b1)
+    bytes_push(inout out, b2)
+    bytes_push(inout out, b3)
+  }
+}
+
+// Unescape JSON string content in `(open_q + 1 .. close_q)` and append UTF-8 bytes to `out`.
+fn hf_unescape_json_string(xs: Slice<u8>, open_q: usize, close_q: usize, inout out: Bytes) -> bool with { Alloc } {
+  if open_q >= close_q || close_q > xs.len {
+    return open_q + 1 == close_q
+  }
+  let mut i = open_q + 1
+  while i < close_q {
+    let b = tok_slice_byte(xs, i)
+    if b != b'\\' {
+      bytes_push(inout out, b)
+      i = i + 1
+      continue
+    }
+    if i + 1 >= close_q {
+      return false
+    }
+    let esc = tok_slice_byte(xs, i + 1)
+    i = i + 2
+    if esc == b'"' { bytes_push(inout out, b'"') }
+    else if esc == b'\\' { bytes_push(inout out, b'\\') }
+    else if esc == b'/' { bytes_push(inout out, b'/') }
+    else if esc == b'b' { bytes_push(inout out, 8) }
+    else if esc == b'f' { bytes_push(inout out, 12) }
+    else if esc == b'n' { bytes_push(inout out, b'\n') }
+    else if esc == b'r' { bytes_push(inout out, b'\r') }
+    else if esc == b't' { bytes_push(inout out, b'\t') }
+    else if esc == b'u' {
+      let u1 = hf_parse_hex4(xs, i)
+      if u1 == (0 - 1) {
+        return false
+      }
+      i = i + 4
+      let mut cp: u32 = u1
+      // Handle UTF-16 surrogate pair
+      if cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= close_q {
+        if tok_slice_byte(xs, i) == b'\\' && tok_slice_byte(xs, i + 1) == b'u' {
+          let u2 = hf_parse_hex4(xs, i + 2)
+          if u2 != (0 - 1) && u2 >= 0xDC00 && u2 <= 0xDFFF {
+            let lo: u32 = u2
+            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00))
+            i = i + 6
+          }
+        }
+      }
+      hf_push_utf8_cp(inout out, cp)
+    } else {
+      bytes_push(inout out, esc)
+    }
+  }
+  true
+}
+
+// Structurally skip any JSON value starting at `pos` (skips leading ws).
+// Returns the byte index immediately after the value.
+fn hf_skip_value(xs: Slice<u8>, pos: usize) -> usize {
+  let mut i = json_skip_ws(xs, pos)
+  if i >= xs.len {
+    return xs.len
+  }
+  let b = tok_slice_byte(xs, i)
+  if b == b'"' {
+    let q_end = json_scan_string_end(xs, i)
+    if q_end >= xs.len {
+      return xs.len
+    }
+    return q_end + 1
+  }
+  if b == b'{' || b == b'[' {
+    let mut depth: usize = 0
+    while i < xs.len {
+      let c = tok_slice_byte(xs, i)
+      if c == b'"' {
+        let qe = json_scan_string_end(xs, i)
+        if qe >= xs.len {
+          return xs.len
+        }
+        i = qe + 1
+        continue
+      }
+      if c == b'{' || c == b'[' {
+        depth = depth + 1
+      } else if c == b'}' || c == b']' {
+        if depth <= 1 {
+          return i + 1
+        }
+        depth = depth - 1
+      }
+      i = i + 1
+    }
+    return xs.len
+  }
+  // Primitive (number, true, false, null)
+  while i < xs.len {
+    let c = tok_slice_byte(xs, i)
+    if c == b',' || c == b'}' || c == b']' || json_is_ws(c) {
+      break
+    }
+    i = i + 1
+  }
+  i
+}

@@ -1,0 +1,1 @@
+theorem t(x: f64) requires x > 0 && x < 1 ensures 1 == 2 { omega }

@@ -1,0 +1,9 @@
+fn g(inout x: u64)
+  ensures x == 9
+{ x = 9 } proof { omega }
+fn f() -> u64
+  ensures result == 1
+{ let mut y: u64 = 1
+  g(inout y)
+  y } proof { omega }
+fn main() with { Fs } { Fs.print_u64(f()) }

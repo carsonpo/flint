@@ -1,0 +1,538 @@
+// std/compress/zip.fl — Zero-`Unsafe` ZIP archive reader & writer over `std/compress/deflate.fl`.
+// Supports Stored (method 0) and DEFLATE (method 8), UTF-8 filenames (flag bit 11),
+// EOCD + Central Directory + Local File Header validation, and IEEE CRC-32 verification.
+// Cross-compatible with macOS `unzip -t`, Info-ZIP, and Python `zipfile`.
+
+use "std/bytes.fl"
+use "std/compress/deflate.fl"
+
+fn ZIP_OK() -> u32 { 0 }
+fn ZIP_ERR_DAMAGED() -> u32 { 1 }
+fn ZIP_ERR_SHORT() -> u32 { 2 }
+fn ZIP_ERR_NOT_ZIP() -> u32 { 4 }
+fn ZIP_ERR_UNSUPPORTED() -> u32 { 5 }
+fn ZIP_ERR_CHECKSUM() -> u32 { 6 }
+fn ZIP_ERR_TOO_LARGE() -> u32 { 7 }
+
+struct ZipEntry {
+  valid: bool,
+  name_off: usize,
+  name_len: usize,
+  data_off: usize,
+  comp_size: usize,
+  uncomp_size: usize,
+  crc32: u32,
+  method: u16,
+  flags: u16,
+  dos_time: u32,
+}
+
+fn zip_entry_empty() -> ZipEntry {
+  ZipEntry {
+    valid: false,
+    name_off: 0,
+    name_len: 0,
+    data_off: 0,
+    comp_size: 0,
+    uncomp_size: 0,
+    crc32: 0,
+    method: 0,
+    flags: 0,
+    dos_time: 0,
+  }
+}
+
+linear struct ZipArchive {
+  ok: bool,
+  err: u32,
+  entries: Buf<ZipEntry>,
+}
+
+fn zip_archive_free(move z: ZipArchive) with { Alloc } {
+  z.entries.free()
+  consume(move z)
+}
+
+@inline
+fn zip_u16_le(d: Slice<u8>, at: usize) -> u32 {
+  if at <= d.len && at + 2 <= d.len {
+    let lo: u32 = d[at]
+    let hi: u32 = d[at + 1]
+    return lo | (hi << 8)
+  }
+  0
+}
+
+@inline
+fn zip_u32_le(d: Slice<u8>, at: usize) -> u32 {
+  if at <= d.len && at + 4 <= d.len {
+    return d.load_u32_le(at)
+  }
+  0
+}
+
+@inline
+fn zip_push_u16(inout b: Buf<u8>, v: u32) with { Alloc } {
+  b.push(v & 255)
+  b.push((v >> 8) & 255)
+}
+
+@inline
+fn zip_push_u32(inout b: Buf<u8>, v: u32) with { Alloc } {
+  b.push(v & 255)
+  b.push((v >> 8) & 255)
+  b.push((v >> 16) & 255)
+  b.push((v >> 24) & 255)
+}
+
+// ---- ZIP Reader ----
+
+fn zip_open(data: Slice<u8>) -> ZipArchive with { Alloc } {
+  let mut entries = Buf<ZipEntry>::new()
+  if data.len < 22 {
+    return ZipArchive { ok: false, err: ZIP_ERR_NOT_ZIP(), entries: entries }
+  }
+
+  // Locate EOCD signature `PK\x05\x06` (0x06054b50) scanning backwards (max 65535B comment)
+  let max_back: usize = 22 + 65535
+  let floor: usize = select(data.len > max_back, data.len - max_back, 0)
+  let mut pos: usize = data.len - 22
+  let mut found = false
+  let mut eocd: usize = 0
+  while true {
+    if zip_u32_le(data, pos) == 0x06054b50 {
+      let cmt_len: usize = zip_u16_le(data, pos + 20)
+      if pos + 22 + cmt_len == data.len {
+        eocd = pos
+        found = true
+        break
+      }
+    }
+    if pos == floor {
+      break
+    }
+    pos = pos - 1
+  }
+  if !found {
+    return ZipArchive { ok: false, err: ZIP_ERR_NOT_ZIP(), entries: entries }
+  }
+
+  let disk_no = zip_u16_le(data, eocd + 4)
+  let cd_disk = zip_u16_le(data, eocd + 6)
+  let count: usize = zip_u16_le(data, eocd + 10)
+  let cd_size: usize = zip_u32_le(data, eocd + 12)
+  let cd_off: usize = zip_u32_le(data, eocd + 16)
+
+  if disk_no != 0 || cd_disk != 0 || count == 0xffff || cd_off == 0xffffffff || cd_size == 0xffffffff {
+    return ZipArchive { ok: false, err: ZIP_ERR_UNSUPPORTED(), entries: entries }
+  }
+  if cd_off > data.len || cd_size > data.len - cd_off {
+    return ZipArchive { ok: false, err: ZIP_ERR_SHORT(), entries: entries }
+  }
+
+  let mut at = cd_off
+  let mut idx: usize = 0
+  while idx < count {
+    if at > data.len || 46 > data.len - at {
+      entries.clear()
+      return ZipArchive { ok: false, err: ZIP_ERR_SHORT(), entries: entries }
+    }
+    if zip_u32_le(data, at) != 0x02014b50 {
+      entries.clear()
+      return ZipArchive { ok: false, err: ZIP_ERR_DAMAGED(), entries: entries }
+    }
+    let flags: u16 = zip_u16_le(data, at + 8)
+    let method: u16 = zip_u16_le(data, at + 10)
+    let dos_time: u32 = zip_u32_le(data, at + 12)
+    let crc: u32 = zip_u32_le(data, at + 16)
+    let packed: usize = zip_u32_le(data, at + 20)
+    let size: usize = zip_u32_le(data, at + 24)
+    let nl: usize = zip_u16_le(data, at + 28)
+    let xl: usize = zip_u16_le(data, at + 30)
+    let cl: usize = zip_u16_le(data, at + 32)
+    let local: usize = zip_u32_le(data, at + 42)
+
+    let name_off = at + 46
+    if name_off > data.len || nl > data.len - name_off {
+      entries.clear()
+      return ZipArchive { ok: false, err: ZIP_ERR_SHORT(), entries: entries }
+    }
+    let step = 46 + nl + xl + cl
+    if step > data.len - at {
+      entries.clear()
+      return ZipArchive { ok: false, err: ZIP_ERR_SHORT(), entries: entries }
+    }
+    at = at + step
+
+    if (flags & 1) != 0 || packed == 0xffffffff || size == 0xffffffff || local == 0xffffffff {
+      entries.clear()
+      return ZipArchive { ok: false, err: ZIP_ERR_UNSUPPORTED(), entries: entries }
+    }
+    if method != 0 && method != 8 {
+      entries.clear()
+      return ZipArchive { ok: false, err: ZIP_ERR_UNSUPPORTED(), entries: entries }
+    }
+
+    // Validate Local File Header `PK\x03\x04` (0x04034b50)
+    if local > data.len || 30 > data.len - local {
+      entries.clear()
+      return ZipArchive { ok: false, err: ZIP_ERR_SHORT(), entries: entries }
+    }
+    if zip_u32_le(data, local) != 0x04034b50 {
+      entries.clear()
+      return ZipArchive { ok: false, err: ZIP_ERR_DAMAGED(), entries: entries }
+    }
+    let lnl: usize = zip_u16_le(data, local + 26)
+    let lxl: usize = zip_u16_le(data, local + 28)
+    let data_off = local + 30 + lnl + lxl
+    if data_off > data.len || packed > data.len - data_off {
+      entries.clear()
+      return ZipArchive { ok: false, err: ZIP_ERR_SHORT(), entries: entries }
+    }
+
+    entries.push(ZipEntry {
+      valid: true,
+      name_off: name_off,
+      name_len: nl,
+      data_off: data_off,
+      comp_size: packed,
+      uncomp_size: size,
+      crc32: crc,
+      method: method,
+      flags: flags,
+      dos_time: dos_time,
+    })
+    idx = idx + 1
+  }
+
+  ZipArchive { ok: true, err: ZIP_OK(), entries: entries }
+}
+
+fn zip_count(z: ZipArchive) -> usize {
+  z.entries.len
+}
+
+fn zip_entry_at(z: ZipArchive, idx: usize) -> ZipEntry {
+  if idx < z.entries.len {
+    return z.entries[idx]
+  }
+  zip_entry_empty()
+}
+
+fn zip_entry_name(data: Slice<u8>, e: ZipEntry) -> Slice<u8> {
+  if !e.valid {
+    return ""
+  }
+  let lo = e.name_off
+  let hi = lo + e.name_len
+  if lo <= hi && hi <= data.len {
+    return data[lo..hi]
+  }
+  ""
+}
+
+fn zip_find(z: ZipArchive, data: Slice<u8>, name: Slice<u8>) -> i64 {
+  for i in 0..z.entries.len {
+    let e = z.entries[i]
+    let ename = zip_entry_name(data, e)
+    if slice_eq(ename, name) {
+      let res: i64 = i
+      return res
+    }
+  }
+  -1
+}
+
+fn zip_extract(data: Slice<u8>, e: ZipEntry) -> DeflateBuf with { Alloc } {
+  if !e.valid {
+    let empty = BufU8::new()
+    return DeflateBuf { ok: false, err: ZIP_ERR_DAMAGED(), buf: empty }
+  }
+  let lo = e.data_off
+  let hi = lo + e.comp_size
+  if lo <= hi && hi <= data.len {
+    let body = data[lo..hi]
+
+    if e.method == 0 {
+      if e.comp_size != e.uncomp_size {
+        let empty = BufU8::new()
+        return DeflateBuf { ok: false, err: ZIP_ERR_DAMAGED(), buf: empty }
+      }
+      let mut out = BufU8::with_cap(e.uncomp_size)
+      out.extend_slice(body)
+      let got_crc = crc32(out.as_slice())
+      if got_crc != e.crc32 {
+        out.clear()
+        return DeflateBuf { ok: false, err: ZIP_ERR_CHECKSUM(), buf: out }
+      }
+      return DeflateBuf { ok: true, err: ZIP_OK(), buf: out }
+    }
+
+    if e.method == 8 {
+      let mut sc = inflate_scratch_new()
+      defer { inflate_scratch_free(move sc) }
+      let mut cap = e.uncomp_size + 512
+      if cap < 4096 { cap = 4096 }
+      let mut out = BufU8::zeros(cap)
+      let st = deflate_decompress_into(body, inout out, inout sc, true)
+      let mut got_crc: u32 = 0
+      if st.ok && st.written == e.uncomp_size {
+        let sl = out.as_slice()
+        let wlen = st.written
+        if wlen <= sl.len {
+          got_crc = crc32_update_table(0, sl[0..wlen], sc.crc_tab.as_slice())
+        }
+      }
+      if !st.ok {
+        out.clear()
+        return DeflateBuf { ok: false, err: ZIP_ERR_DAMAGED(), buf: out }
+      }
+      if st.written != e.uncomp_size || got_crc != e.crc32 {
+        out.clear()
+        return DeflateBuf { ok: false, err: ZIP_ERR_CHECKSUM(), buf: out }
+      }
+      out.resize(st.written, 0)
+      return DeflateBuf { ok: true, err: ZIP_OK(), buf: out }
+    }
+
+    let empty = BufU8::new()
+    return DeflateBuf { ok: false, err: ZIP_ERR_UNSUPPORTED(), buf: empty }
+  }
+  let empty = BufU8::new()
+  DeflateBuf { ok: false, err: ZIP_ERR_SHORT(), buf: empty }
+}
+
+// ---- ZIP Writer ----
+
+linear struct ZipWriter {
+  out: Buf<u8>,
+  dir: Buf<u8>,
+  crc_tab: Buf<u32>,
+  count: u32,
+  level: u32,
+  dos_time: u32,
+  err: u32,
+}
+
+fn zip_writer_new(level: u32) -> ZipWriter with { Alloc } {
+  let out = BufU8::with_cap(4096)
+  let dir = BufU8::with_cap(1024)
+  let mut crc_tab = BufU32::zeros(2048)
+  crc32_fill_table(inout crc_tab)
+  ZipWriter {
+    out: out,
+    dir: dir,
+    crc_tab: crc_tab,
+    count: 0,
+    level: level,
+    // MS-DOS date/time: 1980-01-01 00:00:00 (date=0x0021 in high 16 bits, time=0x0000 in low 16 bits)
+    dos_time: 0x00210000,
+    err: ZIP_OK(),
+  }
+}
+
+fn zip_writer_write_entry(
+  inout zw: ZipWriter,
+  name: Slice<u8>,
+  raw_len: usize,
+  crc: u32,
+  method: u32,
+  body: Slice<u8>,
+) -> bool with { Alloc } {
+  let local_off = zw.out.len
+  if zw.count >= 0xffff || name.len > 0xffff || raw_len > 0xfffffffe || body.len > 0xfffffffe || local_off > 0xfffffffe {
+    zw.err = ZIP_ERR_TOO_LARGE()
+    return false
+  }
+  let name_len32: u32 = name.len
+  let comp_len32: u32 = body.len
+  let raw_len32: u32 = raw_len
+  let local_off32: u32 = local_off
+  let dos_time: u32 = zw.dos_time
+
+  // Local File Header (`PK\x03\x04`)
+  zip_push_u32(inout zw.out, 0x04034b50)
+  zip_push_u16(inout zw.out, 20)  // version needed: 2.0
+  zip_push_u16(inout zw.out, 0x0800)  // general purpose flag: bit 11 = UTF-8 name
+  zip_push_u16(inout zw.out, method)
+  zip_push_u32(inout zw.out, dos_time)
+  zip_push_u32(inout zw.out, crc)
+  zip_push_u32(inout zw.out, comp_len32)
+  zip_push_u32(inout zw.out, raw_len32)
+  zip_push_u16(inout zw.out, name_len32)
+  zip_push_u16(inout zw.out, 0)  // extra len = 0
+  zw.out.extend_slice(name)
+  zw.out.extend_slice(body)
+
+  // Central Directory Header (`PK\x01\x02`)
+  zip_push_u32(inout zw.dir, 0x02014b50)
+  zip_push_u16(inout zw.dir, 20)  // version made by: 2.0
+  zip_push_u16(inout zw.dir, 20)  // version needed: 2.0
+  zip_push_u16(inout zw.dir, 0x0800)  // UTF-8 name
+  zip_push_u16(inout zw.dir, method)
+  zip_push_u32(inout zw.dir, dos_time)
+  zip_push_u32(inout zw.dir, crc)
+  zip_push_u32(inout zw.dir, comp_len32)
+  zip_push_u32(inout zw.dir, raw_len32)
+  zip_push_u16(inout zw.dir, name_len32)
+  zip_push_u16(inout zw.dir, 0)  // extra len
+  zip_push_u16(inout zw.dir, 0)  // comment len
+  zip_push_u16(inout zw.dir, 0)  // disk number start
+  zip_push_u16(inout zw.dir, 0)  // internal file attrs
+  zip_push_u32(inout zw.dir, 0)  // external file attrs
+  zip_push_u32(inout zw.dir, local_off32)
+  zw.dir.extend_slice(name)
+
+  zw.count = zw.count + 1
+  true
+}
+
+fn zip_writer_add_stored(inout zw: ZipWriter, name: Slice<u8>, content: Slice<u8>) -> bool with { Alloc } {
+  let crc = crc32_update_table(0, content, zw.crc_tab.as_slice())
+  zip_writer_write_entry(inout zw, name, content.len, crc, 0, content)
+}
+
+fn zip_writer_add_with_scratch(
+  inout zw: ZipWriter,
+  name: Slice<u8>,
+  content: Slice<u8>,
+  inout sc: CompressScratch,
+) -> bool with { Alloc } {
+  let crc = crc32_update_table(0, content, zw.crc_tab.as_slice())
+  let lvl = zw.level
+  if lvl == 0 || content.len == 0 {
+    return zip_writer_write_entry(inout zw, name, content.len, crc, 0, content)
+  }
+  let mut cap = content.len + 128
+  if cap < 4096 { cap = 4096 }
+  let mut packed = BufU8::zeros(cap)
+  defer { packed.free() }
+  let st = deflate_compress_into(content, lvl, inout packed, inout sc)
+  if st.ok && st.written < content.len {
+    let psl = packed.as_slice()
+    let wlen = st.written
+    if wlen <= psl.len {
+      return zip_writer_write_entry(inout zw, name, content.len, crc, 8, psl[0..wlen])
+    }
+  }
+  zip_writer_write_entry(inout zw, name, content.len, crc, 0, content)
+}
+
+fn zip_writer_add(inout zw: ZipWriter, name: Slice<u8>, content: Slice<u8>) -> bool with { Alloc } {
+  let mut sc = compress_scratch_new()
+  defer { compress_scratch_free(move sc) }
+  zip_writer_add_with_scratch(inout zw, name, content, inout sc)
+}
+
+fn zip_writer_finish(inout zw: ZipWriter) -> bool with { Alloc } {
+  let cd_off = zw.out.len
+  let cd_size = zw.dir.len
+  if cd_off > 0xfffffffe || cd_size > 0xfffffffe || cd_off + cd_size > 0xfffffffe {
+    zw.err = ZIP_ERR_TOO_LARGE()
+    return false
+  }
+  if zw.err != ZIP_OK() {
+    return false
+  }
+  let count = zw.count
+  zw.out.extend_slice(zw.dir.as_slice())
+  // End of Central Directory Record (`PK\x05\x06`)
+  zip_push_u32(inout zw.out, 0x06054b50)
+  zip_push_u16(inout zw.out, 0)  // disk number
+  zip_push_u16(inout zw.out, 0)  // cd start disk
+  zip_push_u16(inout zw.out, count)  // entries on this disk
+  zip_push_u16(inout zw.out, count)  // total entries
+  let cd_size32: u32 = cd_size
+  let cd_off32: u32 = cd_off
+  zip_push_u32(inout zw.out, cd_size32)
+  zip_push_u32(inout zw.out, cd_off32)
+  zip_push_u16(inout zw.out, 0)  // comment length
+  true
+}
+
+fn zip_writer_as_slice(zw: ZipWriter) -> Slice<u8> {
+  zw.out.as_slice()
+}
+
+fn zip_writer_free(move zw: ZipWriter) with { Alloc } {
+  zw.out.free()
+  zw.dir.free()
+  zw.crc_tab.free()
+  consume(move zw)
+}
+
+// ============================================================================
+// Ergonomic `Result` & `Option` Wrappers
+// ============================================================================
+
+pub fn zip_open_result(data: Slice<u8>) -> Result<ZipArchive, u32> with { Alloc } {
+  let za = zip_open(data)
+  if !za.ok {
+    let err = za.err
+    zip_archive_free(move za)
+    return Err(err)
+  }
+  Ok(za)
+}
+
+pub fn zip_find_option(z: ZipArchive, data: Slice<u8>, name: Slice<u8>) -> Option<usize> {
+  let idx = zip_find(z, data, name)
+  if idx < 0 {
+    return None
+  }
+  Some(idx as usize)
+}
+
+pub fn zip_extract_result(data: Slice<u8>, e: ZipEntry) -> Result<Buf<u8>, u32> with { Alloc } {
+  if !e.valid {
+    return Err(ZIP_ERR_DAMAGED())
+  }
+  let lo = e.data_off
+  let hi = lo + e.comp_size
+  if lo <= hi && hi <= data.len {
+    let body = data[lo..hi]
+
+    if e.method == 0 {
+      if e.comp_size != e.uncomp_size {
+        return Err(ZIP_ERR_DAMAGED())
+      }
+      let mut out = BufU8::with_cap(e.uncomp_size)
+      out.extend_slice(body)
+      if crc32(out.as_slice()) != e.crc32 {
+        out.free()
+        return Err(ZIP_ERR_CHECKSUM())
+      }
+      return Ok(out)
+    }
+
+    if e.method == 8 {
+      let mut sc = inflate_scratch_new()
+      defer { inflate_scratch_free(move sc) }
+      let mut cap = e.uncomp_size + 512
+      if cap < 4096 { cap = 4096 }
+      let mut out = BufU8::zeros(cap)
+      let st = deflate_decompress_into(body, inout out, inout sc, true)
+      let mut got_crc: u32 = 0
+      if st.ok && st.written == e.uncomp_size {
+        let sl = out.as_slice()
+        let wlen = st.written
+        if wlen <= sl.len {
+          got_crc = crc32_update_table(0, sl[0..wlen], sc.crc_tab.as_slice())
+        }
+      }
+      if !st.ok {
+        out.free()
+        return Err(ZIP_ERR_DAMAGED())
+      }
+      if st.written != e.uncomp_size || got_crc != e.crc32 {
+        out.free()
+        return Err(ZIP_ERR_CHECKSUM())
+      }
+      out.resize(st.written, 0)
+      return Ok(out)
+    }
+
+    return Err(ZIP_ERR_UNSUPPORTED())
+  }
+  Err(ZIP_ERR_SHORT())
+}

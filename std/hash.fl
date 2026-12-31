@@ -1,0 +1,294 @@
+// std/hash.fl — Pure hashing primitives: SplitMix64, FNV-1a 64, seeded SipHash-2-4,
+// and FIPS 180-4 SHA-256 (`0` Unsafe, `0` @trusted).
+
+use "std/string.fl"
+
+fn rotl64(x: u64, k: u64) -> u64 {
+  (x << k) | (x >> (64 - k))
+}
+
+fn mix64(x: u64) -> u64 {
+  let mut z = x + 0x9e3779b97f4a7c15
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+  z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+  z ^ (z >> 31)
+}
+
+fn fnv1a_64(xs: Slice<u8>) -> u64 {
+  let mut h: u64 = 0xcbf29ce484222325
+  for i in 0..xs.len {
+    h = h ^ xs[i]
+    h = h * 0x100000001b3
+  }
+  h
+}
+
+struct SipState {
+  v0: u64,
+  v1: u64,
+  v2: u64,
+  v3: u64,
+}
+
+fn sip_round(inout s: SipState) {
+  s.v0 = s.v0 + s.v1
+  s.v1 = rotl64(s.v1, 13)
+  s.v1 = s.v1 ^ s.v0
+  s.v0 = rotl64(s.v0, 32)
+  s.v2 = s.v2 + s.v3
+  s.v3 = rotl64(s.v3, 16)
+  s.v3 = s.v3 ^ s.v2
+  s.v0 = s.v0 + s.v3
+  s.v3 = rotl64(s.v3, 21)
+  s.v3 = s.v3 ^ s.v0
+  s.v2 = s.v2 + s.v1
+  s.v1 = rotl64(s.v1, 17)
+  s.v1 = s.v1 ^ s.v2
+  s.v2 = rotl64(s.v2, 32)
+}
+
+// Seeded SipHash-2-4 of a single 64-bit word (DoS-resistant map hashing)
+fn siphash24_u64(k0: u64, k1: u64, m: u64) -> u64 {
+  let mut s = SipState {
+    v0: k0 ^ 0x736f6d6570736575,
+    v1: k1 ^ 0x646f72616e646f6d,
+    v2: k0 ^ 0x6c7967656e657261,
+    v3: k1 ^ 0x7465646279746573,
+  }
+  // Absorb 8-byte word `m`
+  s.v3 = s.v3 ^ m
+  sip_round(inout s)
+  sip_round(inout s)
+  s.v0 = s.v0 ^ m
+  // Final length block (len = 8 => 8 << 56)
+  let last: u64 = 8 << 56
+  s.v3 = s.v3 ^ last
+  sip_round(inout s)
+  sip_round(inout s)
+  s.v0 = s.v0 ^ last
+  // Finalize (4 rounds)
+  s.v2 = s.v2 ^ 0xff
+  sip_round(inout s)
+  sip_round(inout s)
+  sip_round(inout s)
+  sip_round(inout s)
+  s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}
+
+// ---- FIPS 180-4 SHA-256 (`0` Unsafe, `0` @trusted, pure rodata K + stack state) ----
+
+const SHA256_K: [64]u32 = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+pub struct Sha256 {
+  state: [8]u32,
+  block: [64]u8,
+  total_len: u64,
+  buf_len: usize,
+}
+
+fn sha256_rotr32(x: u32, n: u32) -> u32 {
+  (x >> n) | (x << (32 - n))
+}
+
+fn sha256_compress_w(inout s: Sha256, inout w: [64]u32) {
+  let mut i: usize = 16
+  while i < 64 {
+    let w15: u32 = w[(i - 15) & 63]
+    let w2: u32 = w[(i - 2) & 63]
+    let w16: u32 = w[(i - 16) & 63]
+    let w7: u32 = w[(i - 7) & 63]
+    let s0: u32 = sha256_rotr32(w15, 7) ^ sha256_rotr32(w15, 18) ^ (w15 >> 3)
+    let s1: u32 = sha256_rotr32(w2, 17) ^ sha256_rotr32(w2, 19) ^ (w2 >> 10)
+    w[i & 63] = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1)
+    i = i + 1
+  }
+
+  let mut a: u32 = s.state[0]
+  let mut b: u32 = s.state[1]
+  let mut c: u32 = s.state[2]
+  let mut d: u32 = s.state[3]
+  let mut e: u32 = s.state[4]
+  let mut f: u32 = s.state[5]
+  let mut g: u32 = s.state[6]
+  let mut h: u32 = s.state[7]
+
+  for r in 0..64 {
+    let s1: u32 = sha256_rotr32(e, 6) ^ sha256_rotr32(e, 11) ^ sha256_rotr32(e, 25)
+    let ch: u32 = g ^ (e & (f ^ g))
+    let temp1: u32 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[r]).wrapping_add(w[r])
+    let s0: u32 = sha256_rotr32(a, 2) ^ sha256_rotr32(a, 13) ^ sha256_rotr32(a, 22)
+    let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+    let temp2: u32 = s0.wrapping_add(maj)
+
+    h = g
+    g = f
+    f = e
+    e = d.wrapping_add(temp1)
+    d = c
+    c = b
+    b = a
+    a = temp1.wrapping_add(temp2)
+  }
+
+  s.state[0] = s.state[0].wrapping_add(a)
+  s.state[1] = s.state[1].wrapping_add(b)
+  s.state[2] = s.state[2].wrapping_add(c)
+  s.state[3] = s.state[3].wrapping_add(d)
+  s.state[4] = s.state[4].wrapping_add(e)
+  s.state[5] = s.state[5].wrapping_add(f)
+  s.state[6] = s.state[6].wrapping_add(g)
+  s.state[7] = s.state[7].wrapping_add(h)
+}
+
+fn sha256_compress_buf(inout s: Sha256, inout w: [64]u32) {
+  for j in 0..16 {
+    let off: usize = j * 4
+    let b0: u32 = s.block[off] as u32
+    let b1: u32 = s.block[off + 1] as u32
+    let b2: u32 = s.block[off + 2] as u32
+    let b3: u32 = s.block[off + 3] as u32
+    w[j] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+  }
+  sha256_compress_w(inout s, inout w)
+}
+
+fn sha256_write_be32(inout out: [32]u8, off: usize, word: u32) {
+  out[off & 31] = ((word >> 24) & 0xFF) as u8
+  out[(off + 1) & 31] = ((word >> 16) & 0xFF) as u8
+  out[(off + 2) & 31] = ((word >> 8) & 0xFF) as u8
+  out[(off + 3) & 31] = (word & 0xFF) as u8
+}
+
+fn sha256_hex_nibble(n: u8) -> u8 {
+  let d: u8 = n & 15
+  if d < 10 {
+    b'0' + d
+  } else {
+    b'a' + (d - 10)
+  }
+}
+
+impl Sha256 {
+  pub fn new() -> Sha256 {
+    Sha256 {
+      state: [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+      ],
+      block: [0; 64],
+      total_len: 0,
+      buf_len: 0,
+    }
+  }
+
+  pub fn update(inout self, data: Slice<u8>) {
+    if data.len == 0 {
+      return
+    }
+    self.total_len = self.total_len + (data.len as u64)
+    let mut w: [64]u32 = [0; 64]
+    let mut pos: usize = 0
+
+    // 1. Fill any existing partial block first
+    if self.buf_len > 0 {
+      while pos < data.len && self.buf_len < 64 {
+        let blen: usize = self.buf_len
+        self.block[blen & 63] = data[pos]
+        self.buf_len = blen + 1
+        pos = pos + 1
+      }
+      if self.buf_len == 64 {
+        sha256_compress_buf(inout self, inout w)
+        self.block = [0; 64]
+        self.buf_len = 0
+      }
+    }
+
+    // 2. Fast path: compress full 64-byte blocks directly from `data`
+    while pos + 64 <= data.len {
+      for j in 0..16 {
+        let off: usize = pos + j * 4
+        if off + 3 < data.len {
+          let b0: u32 = data[off] as u32
+          let b1: u32 = data[off + 1] as u32
+          let b2: u32 = data[off + 2] as u32
+          let b3: u32 = data[off + 3] as u32
+          w[j] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        }
+      }
+      sha256_compress_w(inout self, inout w)
+      pos = pos + 64
+    }
+
+    // 3. Buffer any remaining tail bytes (< 64)
+    while pos < data.len {
+      let blen: usize = self.buf_len
+      self.block[blen & 63] = data[pos]
+      self.buf_len = blen + 1
+      pos = pos + 1
+    }
+  }
+
+  pub fn finalize(inout self) -> [32]u8 {
+    let total_bits: u64 = self.total_len << 3
+    let mut w: [64]u32 = [0; 64]
+
+    let blen: usize = self.buf_len
+    self.block[blen & 63] = 0x80
+    self.buf_len = blen + 1
+
+    if self.buf_len > 56 {
+      sha256_compress_buf(inout self, inout w)
+      self.block = [0; 64]
+      self.buf_len = 0
+    }
+
+    self.block[56] = ((total_bits >> 56) & 0xFF) as u8
+    self.block[57] = ((total_bits >> 48) & 0xFF) as u8
+    self.block[58] = ((total_bits >> 40) & 0xFF) as u8
+    self.block[59] = ((total_bits >> 32) & 0xFF) as u8
+    self.block[60] = ((total_bits >> 24) & 0xFF) as u8
+    self.block[61] = ((total_bits >> 16) & 0xFF) as u8
+    self.block[62] = ((total_bits >> 8) & 0xFF) as u8
+    self.block[63] = (total_bits & 0xFF) as u8
+    sha256_compress_buf(inout self, inout w)
+
+    let mut out: [32]u8 = [0; 32]
+    for i in 0..8 {
+      sha256_write_be32(inout out, i * 4, self.state[i])
+    }
+    out
+  }
+
+  pub fn finalize_hex(inout self) -> StrBuf with { Alloc } {
+    let digest: [32]u8 = self.finalize()
+    let mut hex = StrBuf::with_cap(64)
+    for i in 0..32 {
+      let b: u8 = digest[i]
+      hex.push_byte(sha256_hex_nibble(b >> 4))
+      hex.push_byte(sha256_hex_nibble(b & 15))
+    }
+    hex
+  }
+}
+
+pub fn sha256(data: Slice<u8>) -> [32]u8 {
+  let mut h = Sha256::new()
+  h.update(data)
+  h.finalize()
+}
+
+pub fn sha256_hex(data: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut h = Sha256::new()
+  h.update(data)
+  h.finalize_hex()
+}

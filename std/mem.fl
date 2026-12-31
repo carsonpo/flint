@@ -1,0 +1,58 @@
+// std/mem.fl — Low-level memory allocation & raw load/store primitives.
+// Every raw pointer operation is explicitly gated by `with { Unsafe }`.
+
+fn mem_alloc(bytes: usize) -> usize with { Alloc } {
+  __mem_alloc(bytes)
+}
+
+fn mem_free(ptr: usize) with { Alloc } {
+  __mem_free(ptr)
+}
+
+fn mem_load_u8(ptr: usize, idx: usize) -> u8 with { Unsafe } {
+  __mem_load_u8(ptr, idx)
+}
+
+fn mem_store_u8(ptr: usize, idx: usize, val: u8) with { Unsafe } {
+  __mem_store_u8(ptr, idx, val)
+}
+
+fn mem_load_u32(ptr: usize, idx: usize) -> u32 with { Unsafe } {
+  __mem_load_u32(ptr, idx)
+}
+
+fn mem_store_u32(ptr: usize, idx: usize, val: u32) with { Unsafe } {
+  __mem_store_u32(ptr, idx, val)
+}
+
+fn mem_load_u64(ptr: usize, idx: usize) -> u64 with { Unsafe } {
+  __mem_load_u64(ptr, idx)
+}
+
+fn mem_store_u64(ptr: usize, idx: usize, val: u64) with { Unsafe } {
+  __mem_store_u64(ptr, idx, val)
+}
+
+fn mem_copy(dst: usize, src: usize, len: usize) with { Unsafe } {
+  let words = len >> 3
+  for w in 0..words {
+    let v = __mem_load_u64(src, w)
+    __mem_store_u64(dst, w, v)
+  }
+  let tail = words << 3
+  for i in tail..len {
+    let b = __mem_load_u8(src, i)
+    __mem_store_u8(dst, i, b)
+  }
+}
+
+fn mem_zero(dst: usize, len: usize) with { Unsafe } {
+  let words = len >> 3
+  for w in 0..words {
+    __mem_store_u64(dst, w, 0)
+  }
+  let tail = words << 3
+  for i in tail..len {
+    __mem_store_u8(dst, i, 0)
+  }
+}

@@ -1,0 +1,3650 @@
+// packages/grammar/fsm.fl — Byte-level constrained-decoding FSM, NFA->DFA regex compiler,
+// structured JSON Schema compiler, explicit pushdown-stack recursive JSON grammar,
+// and trie-accelerated token bitmask computation (`llguidance` + `toktrie` style).
+
+use "std/vec.fl"
+use "std/bytes.fl"
+use "std/json.fl"
+use "./toktrie.fl"
+
+// ---- Constants & Sentinels ----
+
+fn fsm_dead() -> u32 {
+  0xFFFFFFFF
+}
+
+fn fsm_op_step() -> u32 {
+  0
+}
+
+fn fsm_op_push() -> u32 {
+  1
+}
+
+fn fsm_op_pop() -> u32 {
+  2
+}
+
+fn slice_at(xs: Slice<u8>, idx: usize) -> u8 {
+  if idx < xs.len {
+    return xs[idx]
+  }
+  0
+}
+
+fn slice_sub(xs: Slice<u8>, start: usize, end: usize) -> Slice<u8> {
+  if start >= xs.len || end <= start {
+    return ""
+  }
+  let mut e = end
+  if e > xs.len {
+    e = xs.len
+  }
+  if start <= xs.len && e <= xs.len && start <= e {
+    return xs[start..e]
+  }
+  ""
+}
+
+// ---- Packed u64 Token Bitmask Helpers ----
+
+fn mask_new(tr: TokTrie) -> VecU64 with { Alloc } {
+  let words = trie_mask_words(tr)
+  let mut m = vec64_with_cap(words)
+  for i in 0..words {
+    vec64_push(inout m, 0)
+  }
+  m
+}
+
+fn mask_clear(inout mask: VecU64) {
+  mask.buf.fill(0)
+}
+
+fn mask_ensure_words(inout mask: VecU64, words: usize) with { Alloc } {
+  while mask.len < words {
+    vec64_push(inout mask, 0)
+  }
+}
+
+fn mask_set(inout mask: VecU64, tok_id: u32) {
+  let word_idx: usize = tok_id >> 6
+  if word_idx < mask.len {
+    let shift: u64 = tok_id & 63
+    let one: u64 = 1
+    let cur = vec64_get(mask, word_idx)
+    vec64_set(inout mask, word_idx, cur | (one << shift))
+  }
+}
+
+fn mask_get(mask: VecU64, tok_id: u32) -> bool {
+  let word_idx: usize = tok_id >> 6
+  if word_idx >= mask.len {
+    return false
+  }
+  let shift: u64 = tok_id & 63
+  let one: u64 = 1
+  let cur = vec64_get(mask, word_idx)
+  (cur & (one << shift)) != 0
+}
+
+fn mask_popcount(mask: VecU64) -> u64 {
+  let mut total: u64 = 0
+  for i in 0..mask.len {
+    let mut w = vec64_get(mask, i)
+    while w != 0 {
+      w = w & (w - 1)
+      total = total + 1
+    }
+  }
+  total
+}
+
+fn mask_free(move mask: VecU64) with { Alloc } {
+  vec64_free(move mask)
+}
+
+// ---- Layer 1: Runtime Byte-Level DFA + Explicit Pushdown Stack (`GrammarFsm`) ----
+
+linear struct GrammarFsm {
+  start_state: u32,
+  cur_state: u32,
+  has_pda: u32,  // 0 = pure DFA fast path; 1 = VPA/PDA with push/pop transitions
+  // State table
+  st_accept: Buf<u8>,  // 1 if accepting, 0 otherwise
+  st_head: Buf<u32>,  // head transition index, or 0xFFFFFFFF
+  st_len: usize,
+  // Transition table (per-state linked list of byte-range transitions)
+  // tr_info: (to_state << 24) | (op << 16) | (hi << 8) | lo
+  tr_info: Buf<u64>,
+  tr_aux: Buf<u32>,  // ret_state for PUSH, expected ret_state (or 0xFFFFFFFF) for POP
+  tr_next: Buf<u32>,
+  tr_len: usize,
+  // Pure-DFA O(1) flat transition table: dfa_table[(st << 8) | ch] = next_st or dead
+  // Maintained automatically for pure-DFA FSMs with <= 2048 states.
+  dfa_table: Buf<u32>,
+  // Packed per-state info:
+  //   bits 0..9:   dfa_out_deg (0..256)
+  //   bit  9:      is_accept (0 or 1)
+  //   bits 16..64: if out_deg == 1 -> (to_state << 8) | only_byte; else -> st_head
+  dfa_state_info: Buf<u64>,
+  dfa_ready: u32,  // 1 if dfa_table covers all states [0..st_len)
+  dfa_disjoint: u32,  // 1 if no byte had overlapping transitions in any state
+  // Explicit pushdown stack for nested/recursive grammars
+  pda: Buf<u32>,
+  pda_len: usize,
+}
+
+fn fsm_dfa_max_states() -> usize {
+  2048
+}
+
+fn fsm_new() -> GrammarFsm with { Alloc } {
+  let mut st_accept = BufU8::with_cap(32)
+  let mut st_head = BufU32::with_cap(32)
+  let tr_info = BufU64::with_cap(64)
+  let tr_aux = BufU32::with_cap(64)
+  let tr_next = BufU32::with_cap(64)
+  let mut dfa_table = BufU32::zeros(256)
+  let mut dfa_state_info = BufU64::with_cap(32)
+  let pda = BufU32::with_cap(16)
+
+  let dead = fsm_dead()
+  let dead64: u64 = dead
+  st_accept.push(0)
+  st_head.push(dead)
+  dfa_table.fill(dead)
+  dfa_state_info.push(dead64 << 16)
+
+  GrammarFsm {
+    start_state: 0,
+    cur_state: 0,
+    has_pda: 0,
+    st_accept: st_accept,
+    st_head: st_head,
+    st_len: 1,
+    tr_info: tr_info,
+    tr_aux: tr_aux,
+    tr_next: tr_next,
+    tr_len: 0,
+    dfa_table: dfa_table,
+    dfa_state_info: dfa_state_info,
+    dfa_ready: 1,
+    dfa_disjoint: 1,
+    pda: pda,
+    pda_len: 0,
+  }
+}
+
+fn fsm_pda_push(inout f: GrammarFsm, val: u32) with { Alloc } {
+  f.pda.push(val)
+  f.pda_len = f.pda.len
+}
+
+fn fsm_pda_pop(inout f: GrammarFsm) -> u32 {
+  if f.pda.len == 0 {
+    return fsm_dead()
+  }
+  let v = f.pda.pop()
+  f.pda_len = f.pda.len
+  v
+}
+
+fn fsm_pda_peek(f: GrammarFsm) -> u32 {
+  if f.pda.len == 0 {
+    return fsm_dead()
+  }
+  let idx = f.pda.len - 1
+  if idx < f.pda.len {
+    return f.pda[idx]
+  }
+  fsm_dead()
+}
+
+fn fsm_add_state(inout f: GrammarFsm, accepting: bool) -> u32 with { Alloc } {
+  let id: u32 = f.st_accept.len
+  let mut acc: u8 = 0
+  let mut acc_bit: u64 = 0
+  if accepting {
+    acc = 1
+    acc_bit = 0x200
+  }
+  let dead = fsm_dead()
+  let dead64: u64 = dead
+  f.st_accept.push(acc)
+  f.st_head.push(dead)
+  f.st_len = f.st_accept.len
+  if f.has_pda == 0 && f.dfa_ready != 0 {
+    if f.st_len <= fsm_dfa_max_states() {
+      let new_tbl_len = f.st_len << 8
+      f.dfa_table.resize(new_tbl_len, dead)
+      f.dfa_state_info.push((dead64 << 16) | acc_bit)
+    } else {
+      f.dfa_ready = 0
+    }
+  }
+  id
+}
+
+fn fsm_set_accept(inout f: GrammarFsm, st: u32, accepting: bool) {
+  let st_idx: usize = st
+  if st_idx < f.st_accept.len {
+    let mut acc: u8 = 0
+    if accepting {
+      acc = 1
+    }
+    f.st_accept[st_idx] = acc
+  }
+  if st_idx < f.dfa_state_info.len {
+    let cur = f.dfa_state_info[st_idx]
+    if accepting {
+      f.dfa_state_info[st_idx] = cur | 0x200
+    } else {
+      let mask_clear_acc: u64 = 0xFFFFFFFFFFFFFDFF
+      f.dfa_state_info[st_idx] = cur & mask_clear_acc
+    }
+  }
+}
+
+fn fsm_state_is_accept(f: GrammarFsm, st: u32) -> bool {
+  let st_idx: usize = st
+  if st_idx >= f.st_accept.len {
+    return false
+  }
+  f.st_accept[st_idx] != 0
+}
+
+fn fsm_add_trans_raw(inout f: GrammarFsm, from_st: u32, lo: u8, hi: u8, op: u32, to_st: u32, aux: u32) with { Alloc } {
+  let from_idx: usize = from_st
+  if from_idx >= f.st_head.len {
+    return
+  }
+  let idx: u32 = f.tr_info.len
+  let to64: u64 = to_st
+  let op64: u64 = op
+  let hi64: u64 = hi
+  let lo64: u64 = lo
+  let info: u64 = (to64 << 24) | (op64 << 16) | (hi64 << 8) | lo64
+  let prev = f.st_head[from_idx]
+  f.tr_info.push(info)
+  f.tr_aux.push(aux)
+  f.tr_next.push(prev)
+  f.st_head[from_idx] = idx
+  f.tr_len = f.tr_info.len
+}
+
+fn fsm_add_range(inout f: GrammarFsm, from_st: u32, lo: u8, hi: u8, to_st: u32) with { Alloc } {
+  fsm_add_trans_raw(inout f, from_st, lo, hi, fsm_op_step(), to_st, fsm_dead())
+  if f.has_pda == 0 && f.dfa_ready != 0 {
+    let from_idx: usize = from_st
+    let base = from_idx << 8
+    let lo_u: usize = lo
+    let hi_u: usize = hi
+    if base + hi_u < f.dfa_table.len && from_idx < f.dfa_state_info.len && from_idx < f.st_head.len {
+      let dead = fsm_dead()
+      let old_info = f.dfa_state_info[from_idx]
+      let acc_bit = old_info & 0x200
+      let mut deg: u64 = old_info & 0x1FF
+      let mut c = lo_u
+      while c <= hi_u {
+        let pos = base + c
+        if pos < f.dfa_table.len {
+          if f.dfa_table[pos] == dead {
+            deg = deg + 1
+          } else {
+            f.dfa_disjoint = 0
+          }
+          f.dfa_table[pos] = to_st
+        }
+        c = c + 1
+      }
+      if deg == 1 {
+        let to64: u64 = to_st
+        let lo64: u64 = lo
+        f.dfa_state_info[from_idx] = (to64 << 24) | (lo64 << 16) | acc_bit | deg
+      } else {
+        let head64: u64 = f.st_head[from_idx]
+        f.dfa_state_info[from_idx] = (head64 << 16) | acc_bit | deg
+      }
+    }
+  }
+}
+
+fn fsm_add_byte(inout f: GrammarFsm, from_st: u32, ch: u8, to_st: u32) with { Alloc } {
+  fsm_add_range(inout f, from_st, ch, ch, to_st)
+}
+
+fn fsm_add_push_range(inout f: GrammarFsm, from_st: u32, lo: u8, hi: u8, to_st: u32, ret_st: u32) with { Alloc } {
+  f.has_pda = 1
+  f.dfa_ready = 0
+  fsm_add_trans_raw(inout f, from_st, lo, hi, fsm_op_push(), to_st, ret_st)
+}
+
+fn fsm_add_pop_range(inout f: GrammarFsm, from_st: u32, lo: u8, hi: u8, expect_ret: u32) with { Alloc } {
+  f.has_pda = 1
+  f.dfa_ready = 0
+  fsm_add_trans_raw(inout f, from_st, lo, hi, fsm_op_pop(), 0, expect_ret)
+}
+
+fn fsm_reset(inout f: GrammarFsm) {
+  f.cur_state = f.start_state
+  f.pda.clear()
+  f.pda_len = 0
+}
+
+fn fsm_is_accepting(f: GrammarFsm) -> bool {
+  if f.cur_state == fsm_dead() {
+    return false
+  }
+  if f.pda.len != 0 {
+    return false
+  }
+  fsm_state_is_accept(f, f.cur_state)
+}
+
+fn fsm_dfa_next(f: GrammarFsm, st: u32, ch: u8) -> u32 {
+  let dead = fsm_dead()
+  if f.dfa_ready != 0 {
+    let st_u: usize = st
+    let ch_u: usize = ch
+    let idx = (st_u << 8) | ch_u
+    if idx < f.dfa_table.len {
+      return f.dfa_table[idx]
+    }
+    return dead
+  }
+  let st_idx: usize = st
+  if st_idx >= f.st_head.len {
+    return dead
+  }
+  let c64: u64 = ch
+  let mut t = f.st_head[st_idx]
+  while t != dead {
+    let ti: usize = t
+    if ti >= f.tr_info.len || ti >= f.tr_next.len {
+      return dead
+    }
+    let info = f.tr_info[ti]
+    let lo = info & 0xFF
+    let hi = (info >> 8) & 0xFF
+    if c64 >= lo && c64 <= hi {
+      return info >> 24
+    }
+    t = f.tr_next[ti]
+  }
+  dead
+}
+
+fn fsm_find_trans(f: GrammarFsm, st: u32, ch: u8) -> u32 {
+  let dead = fsm_dead()
+  let st_idx: usize = st
+  if st_idx >= f.st_head.len {
+    return dead
+  }
+  let c64: u64 = ch
+  let mut t = f.st_head[st_idx]
+  while t != dead {
+    let ti: usize = t
+    if ti >= f.tr_info.len || ti >= f.tr_next.len {
+      return dead
+    }
+    let info = f.tr_info[ti]
+    let lo = info & 0xFF
+    let hi = (info >> 8) & 0xFF
+    if c64 >= lo && c64 <= hi {
+      return t
+    }
+    t = f.tr_next[ti]
+  }
+  dead
+}
+
+// Atomically advance FSM by `bs`; if any byte is illegal, state & PDA stack remain unchanged.
+fn fsm_advance_bytes(inout f: GrammarFsm, bs: Slice<u8>) -> bool with { Alloc } {
+  let dead = fsm_dead()
+  if f.cur_state == dead {
+    return false
+  }
+  if f.has_pda == 0 {
+    let mut st = f.cur_state
+    let mut i: usize = 0
+    if f.dfa_ready != 0 {
+      while i < bs.len {
+        let st_u: usize = st
+        let ch_u: usize = bs[i]
+        let idx = (st_u << 8) | ch_u
+        if idx >= f.dfa_table.len {
+          return false
+        }
+        st = f.dfa_table[idx]
+        if st == dead {
+          return false
+        }
+        i = i + 1
+      }
+      f.cur_state = st
+      return true
+    }
+    while i < bs.len {
+      st = fsm_dfa_next(f, st, bs[i])
+      if st == dead {
+        return false
+      }
+      i = i + 1
+    }
+    f.cur_state = st
+    return true
+  }
+
+  // PDA path: validate on a working copy of the stack, commit only if all bytes succeed
+  let mut st = f.cur_state
+  let mut stk = vec64_with_cap(f.pda.len + 8)
+  for k in 0..f.pda.len {
+    let v: u64 = f.pda[k]
+    vec64_push(inout stk, v)
+  }
+  let mut ok = true
+  let mut i: usize = 0
+  while i < bs.len {
+    let ti = fsm_find_trans(f, st, bs[i])
+    if ti == dead {
+      ok = false
+      break
+    }
+    let ti_u: usize = ti
+    let mut info: u64 = 0
+    let mut aux: u32 = dead
+    if ti_u < f.tr_info.len {
+      info = f.tr_info[ti_u]
+    }
+    if ti_u < f.tr_aux.len {
+      aux = f.tr_aux[ti_u]
+    }
+    let op: u32 = (info >> 16) & 0xFF
+    let to_st: u32 = info >> 24
+    if op == 0 {
+      st = to_st
+    } else if op == 1 {
+      vec64_push(inout stk, aux)
+      st = to_st
+    } else {
+      if stk.len == 0 {
+        ok = false
+        break
+      }
+      let top: u32 = vec64_get(stk, stk.len - 1)
+      if aux != dead && top != aux {
+        ok = false
+        break
+      }
+      let popped: u32 = vec64_pop(inout stk)
+      st = popped
+    }
+    i = i + 1
+  }
+
+  if ok {
+    f.cur_state = st
+    f.pda.clear()
+    f.pda_len = 0
+    for k in 0..stk.len {
+      let v: u32 = vec64_get(stk, k)
+      fsm_pda_push(inout f, v)
+    }
+  }
+  vec64_free(move stk)
+  ok
+}
+
+fn fsm_advance_token(inout f: GrammarFsm, tr: TokTrie, tok_id: u32) -> bool with { Alloc } {
+  if tok_id == tr.eos_id {
+    return fsm_is_accepting(f)
+  }
+  if f.has_pda == 0 && f.dfa_ready != 0 {
+    let dead = fsm_dead()
+    if f.cur_state == dead {
+      return false
+    }
+    let tid_idx: usize = tok_id
+    if tid_idx >= tr.tok_off.len || tid_idx >= tr.tok_len.len {
+      return false
+    }
+    let off = tr.tok_off[tid_idx]
+    let len = tr.tok_len[tid_idx]
+    if off == trie_none() || len == 0 {
+      return false
+    }
+    let off_u: usize = off
+    let end_u: usize = off_u + len
+    if end_u > tr.tok_buf.len {
+      return false
+    }
+    let mut st = f.cur_state
+    let mut p = off_u
+    while p < end_u {
+      if p >= tr.tok_buf.len {
+        return false
+      }
+      let st_u: usize = st
+      let ch_u: usize = tr.tok_buf[p]
+      let idx = (st_u << 8) | ch_u
+      if idx >= f.dfa_table.len {
+        return false
+      }
+      st = f.dfa_table[idx]
+      if st == dead {
+        return false
+      }
+      p = p + 1
+    }
+    f.cur_state = st
+    return true
+  }
+  let bs = trie_token_bytes(tr, tok_id)
+  if bs.len == 0 {
+    return false
+  }
+  fsm_advance_bytes(inout f, bs)
+}
+
+fn fsm_free(move f: GrammarFsm) with { Alloc } {
+  f.st_accept.free()
+  f.st_head.free()
+  f.tr_info.free()
+  f.tr_aux.free()
+  f.tr_next.free()
+  f.dfa_table.free()
+  f.dfa_state_info.free()
+  f.pda.free()
+  consume(move f)
+}
+
+// ---- Layer 2: Trie-Accelerated Token Bitmask Computation (`fsm_compute_mask`) ----
+
+struct MaskStats {
+  allowed: u64,
+  visited_nodes: u64,
+  pruned_edges: u64,
+}
+
+fn fsm_compute_mask_dfa(f: GrammarFsm, tr: TokTrie, inout mask: VecU64, init_allowed: u64) -> MaskStats with { Alloc } {
+  let dead = fsm_dead()
+  let none = trie_none()
+  let mut allowed = init_allowed
+  let mut visited: u64 = 0
+  let mut pruned: u64 = 0
+  let one64: u64 = 1
+  let use_tbl = f.dfa_ready != 0
+  let can_dfa_drive = use_tbl && f.dfa_disjoint != 0
+
+  let mut work = BufU64::with_cap(64)
+  let st64: u64 = f.cur_state
+  work.push(st64)
+
+  while work.len > 0 {
+    let item = work.pop()
+    let node: usize = item >> 32
+    let st: usize = item & 0xFFFFFFFF
+    visited = visited + 1
+
+    if node >= tr.node_head.len {
+      continue
+    }
+
+    // Bidirectional min-degree intersection: if this trie node has a 256-entry dense child table
+    // and the DFA state has strictly fewer valid outgoing bytes than the trie node has children,
+    // iterate the DFA state's valid byte ranges and probe the trie in O(1)!
+    let mut use_dfa_drive = false
+    let mut dense_slot: u64 = trie_dense_none()
+    let mut n_deg: u64 = 0
+    if can_dfa_drive && node < tr.node_meta.len && st < f.dfa_state_info.len && st < f.st_head.len {
+      let meta = tr.node_meta[node]
+      dense_slot = meta >> 48
+      n_deg = (meta >> 32) & 0xFFFF
+      let dfa_deg = f.dfa_state_info[st] & 0x1FF
+      if dense_slot != trie_dense_none() && dfa_deg < n_deg {
+        use_dfa_drive = true
+      }
+    }
+
+    if use_dfa_drive && st < f.st_head.len {
+      let ds_u: usize = dense_slot
+      let dense_base = ds_u << 8
+      let mut matched: u64 = 0
+      let mut t = f.st_head[st]
+      while t != dead {
+        let ti: usize = t
+        if ti >= f.tr_info.len || ti >= f.tr_next.len {
+          break
+        }
+        let info = f.tr_info[ti]
+        let lo: usize = info & 0xFF
+        let hi: usize = (info >> 8) & 0xFF
+        let next_st: u32 = info >> 24
+        let mut c = lo
+        while c <= hi {
+          let didx = dense_base + c
+          if didx < tr.dense_child.len {
+            let child_u32 = tr.dense_child[didx]
+            if child_u32 != none {
+              matched = matched + 1
+              let child: usize = child_u32
+              if child < tr.node_tok.len {
+                let tok = tr.node_tok[child]
+                if tok != none {
+                  let w_idx: usize = tok >> 6
+                  if w_idx < mask.buf.len {
+                    let bit = one64 << (tok & 63)
+                    let cur_w = mask.buf[w_idx]
+                    if (cur_w & bit) == 0 {
+                      mask.buf[w_idx] = cur_w | bit
+                      allowed = allowed + 1
+                    }
+                  }
+                }
+              }
+              if child < tr.node_head.len && tr.node_head[child] != none {
+                let ch64: u64 = child
+                let ns64: u64 = next_st
+                work.push((ch64 << 32) | ns64)
+              }
+            }
+          }
+          c = c + 1
+        }
+        t = f.tr_next[ti]
+      }
+      if n_deg >= matched {
+        pruned = pruned + (n_deg - matched)
+      }
+      continue
+    }
+
+    let mut e = tr.node_head[node]
+    if use_tbl {
+      let row_base = st << 8
+      if row_base + 255 >= f.dfa_table.len {
+        continue
+      }
+      while e != none {
+        let ei: usize = e
+        if ei >= tr.edge_bc.len || ei >= tr.edge_next.len {
+          break
+        }
+        let bc = tr.edge_bc[ei]
+        let ch: usize = bc & 0xFF
+        let idx = row_base + ch
+        let mut next_st = dead
+        if idx < f.dfa_table.len {
+          next_st = f.dfa_table[idx]
+        }
+        if next_st == dead {
+          pruned = pruned + 1
+        } else {
+          let child: usize = bc >> 8
+          if child < tr.node_tok.len {
+            let tok = tr.node_tok[child]
+            if tok != none {
+              let w_idx: usize = tok >> 6
+              if w_idx < mask.buf.len {
+                let bit = one64 << (tok & 63)
+                let cur_w = mask.buf[w_idx]
+                if (cur_w & bit) == 0 {
+                  mask.buf[w_idx] = cur_w | bit
+                  allowed = allowed + 1
+                }
+              }
+            }
+          }
+          if child < tr.node_head.len && tr.node_head[child] != none {
+            let ch64: u64 = child
+            let ns64: u64 = next_st
+            work.push((ch64 << 32) | ns64)
+          }
+        }
+        e = tr.edge_next[ei]
+      }
+    } else {
+      if st >= f.st_head.len {
+        continue
+      }
+      let st_t0 = f.st_head[st]
+      while e != none {
+        let ei: usize = e
+        if ei >= tr.edge_bc.len || ei >= tr.edge_next.len {
+          break
+        }
+        let bc = tr.edge_bc[ei]
+        let ch: u64 = bc & 0xFF
+        let child: usize = bc >> 8
+
+        let mut next_st = dead
+        let mut t = st_t0
+        while t != dead {
+          let ti: usize = t
+          if ti >= f.tr_info.len || ti >= f.tr_next.len {
+            break
+          }
+          let info = f.tr_info[ti]
+          let lo = info & 0xFF
+          let hi = (info >> 8) & 0xFF
+          if ch >= lo && ch <= hi {
+            next_st = info >> 24
+            break
+          }
+          t = f.tr_next[ti]
+        }
+
+        if next_st == dead {
+          pruned = pruned + 1
+        } else {
+          if child < tr.node_tok.len {
+            let tok = tr.node_tok[child]
+            if tok != none {
+              let w_idx: usize = tok >> 6
+              if w_idx < mask.buf.len {
+                let bit = one64 << (tok & 63)
+                let cur_w = mask.buf[w_idx]
+                if (cur_w & bit) == 0 {
+                  mask.buf[w_idx] = cur_w | bit
+                  allowed = allowed + 1
+                }
+              }
+            }
+          }
+          if child < tr.node_head.len && tr.node_head[child] != none {
+            let ch64: u64 = child
+            let ns64: u64 = next_st
+            work.push((ch64 << 32) | ns64)
+          }
+        }
+        e = tr.edge_next[ei]
+      }
+    }
+  }
+
+  work.free()
+  MaskStats { allowed: allowed, visited_nodes: visited, pruned_edges: pruned }
+}
+
+fn fsm_compute_mask_pda(f: GrammarFsm, tr: TokTrie, inout mask: VecU64, init_allowed: u64) -> MaskStats with { Alloc } {
+  let dead = fsm_dead()
+  let none = trie_none()
+  let mut allowed = init_allowed
+  let mut visited: u64 = 0
+  let mut pruned: u64 = 0
+
+  // Pushdown PDA path: iterative DFS with O(1) push/pop undo trail on working PDA stack
+  let mut pda_stk = vec64_with_cap(f.pda.len + 16)
+  for k in 0..f.pda.len {
+    let v: u64 = f.pda[k]
+    vec64_push(inout pda_stk, v)
+  }
+  let mut dfs_ns = vec64_with_cap(64)
+  let mut dfs_edge = vec64_with_cap(64)
+  let mut dfs_undo = vec64_with_cap(64)
+
+  let root_st64: u64 = f.cur_state
+  vec64_push(inout dfs_ns, root_st64)
+  vec64_push(inout dfs_edge, trie_node_head(tr, 0))
+  vec64_push(inout dfs_undo, 0)
+  visited = visited + 1
+
+  while dfs_ns.len > 0 {
+    let top = dfs_ns.len - 1
+    let e: u32 = vec64_get(dfs_edge, top)
+    if e == none {
+      let _ns = vec64_pop(inout dfs_ns)
+      let _ed = vec64_pop(inout dfs_edge)
+      let undo = vec64_pop(inout dfs_undo)
+      let uop: u32 = undo >> 32
+      let uval: u64 = undo & 0xFFFFFFFF
+      if uop == 1 {
+        let _p = vec64_pop(inout pda_stk)
+      } else if uop == 2 {
+        vec64_push(inout pda_stk, uval)
+      }
+    } else {
+      let next_e: u64 = trie_edge_next(tr, e)
+      vec64_set(inout dfs_edge, top, next_e)
+
+      let ns = vec64_get(dfs_ns, top)
+      let st: u32 = ns & 0xFFFFFFFF
+      let bc = trie_edge_bc(tr, e)
+      let ch: u8 = bc & 0xFF
+      let child: u32 = bc >> 8
+
+      let ti = fsm_find_trans(f, st, ch)
+      if ti == dead {
+        pruned = pruned + 1
+      } else {
+        let ti_u: usize = ti
+        let mut info: u64 = 0
+        let mut aux: u32 = dead
+        if ti_u < f.tr_info.len {
+          info = f.tr_info[ti_u]
+        }
+        if ti_u < f.tr_aux.len {
+          aux = f.tr_aux[ti_u]
+        }
+        let op: u32 = (info >> 16) & 0xFF
+        let to_st: u32 = info >> 24
+        let mut ok = false
+        let mut next_st: u32 = dead
+        let mut undo_entry: u64 = 0
+
+        if op == 0 {
+          ok = true
+          next_st = to_st
+          undo_entry = 0
+        } else if op == 1 {
+          ok = true
+          vec64_push(inout pda_stk, aux)
+          next_st = to_st
+          let one64: u64 = 1
+          undo_entry = one64 << 32
+        } else {
+          if pda_stk.len > 0 {
+            let ptop: u32 = vec64_get(pda_stk, pda_stk.len - 1)
+            if aux == dead || ptop == aux {
+              let popped = vec64_pop(inout pda_stk)
+              ok = true
+              next_st = popped
+              let two64: u64 = 2
+              undo_entry = (two64 << 32) | popped
+            }
+          }
+        }
+
+        if !ok {
+          pruned = pruned + 1
+        } else {
+          visited = visited + 1
+          let tok = trie_node_token(tr, child)
+          if tok != none {
+            if !mask_get(mask, tok) {
+              mask_set(inout mask, tok)
+              allowed = allowed + 1
+            }
+          }
+          let ch64: u64 = child
+          let ns64: u64 = next_st
+          vec64_push(inout dfs_ns, (ch64 << 32) | ns64)
+          vec64_push(inout dfs_edge, trie_node_head(tr, child))
+          vec64_push(inout dfs_undo, undo_entry)
+        }
+      }
+    }
+  }
+
+  vec64_free(move pda_stk)
+  vec64_free(move dfs_ns)
+  vec64_free(move dfs_edge)
+  vec64_free(move dfs_undo)
+
+  MaskStats { allowed: allowed, visited_nodes: visited, pruned_edges: pruned }
+}
+
+fn fsm_compute_mask_stats(f: GrammarFsm, tr: TokTrie, inout mask: VecU64) -> MaskStats with { Alloc } {
+  let words = trie_mask_words(tr)
+  if mask.len < words {
+    mask_ensure_words(inout mask, words)
+  }
+  mask.buf.fill(0)
+
+  let dead = fsm_dead()
+  if f.cur_state == dead {
+    return MaskStats { allowed: 0, visited_nodes: 0, pruned_edges: 0 }
+  }
+
+  let mut allowed: u64 = 0
+  // Set EOS bit if and only if current FSM state is accepting (and PDA stack empty)
+  if fsm_is_accepting(f) {
+    mask_set(inout mask, tr.eos_id)
+    allowed = 1
+  }
+
+  if f.has_pda == 0 {
+    return fsm_compute_mask_dfa(f, tr, inout mask, allowed)
+  }
+  fsm_compute_mask_pda(f, tr, inout mask, allowed)
+}
+
+// Zero-allocation recursive pure-DFA mask DFS for bounded-depth tries (`tr.max_depth <= 256`).
+// Uses single-load packed metadata (`tr.node_meta`, `tr.edge_packed`, `f.dfa_state_info`) and
+// tail-loops without recursion along single-byte DFA states (`dfa_deg == 1`) and single-child trie
+// chains (`node_deg == 1`); at true branching points (`dfa_deg >= 2 && node_deg >= 2`), uses
+// bidirectional min-degree intersection.
+fn fsm_dfa_dfs_fast(f: GrammarFsm, tr: TokTrie, inout mask: VecU64, init_node: usize, init_st: usize) -> u64 {
+  let dead = fsm_dead()
+  let none = trie_none()
+  let dnone = trie_dense_none()
+  let one64: u64 = 1
+  let mut allowed: u64 = 0
+  let mut node = init_node
+  let mut st = init_st
+
+  while true {
+    if node >= tr.node_meta.len || st >= f.dfa_state_info.len {
+      return allowed
+    }
+    let sinfo = f.dfa_state_info[st]
+    let dfa_deg = sinfo & 0x1FF
+    if dfa_deg == 0 {
+      return allowed
+    }
+    let meta = tr.node_meta[node]
+    let n_deg = (meta >> 32) & 0xFFFF
+    if n_deg == 0 {
+      return allowed
+    }
+
+    // Tail-loop 1: deterministic single-byte DFA state -> 0 recursion!
+    if dfa_deg == 1 {
+      let ch: usize = (sinfo >> 16) & 0xFF
+      let next_st: usize = sinfo >> 24
+      let dense_slot = meta >> 48
+      let mut child_u32 = none
+      if dense_slot != dnone {
+        let ds_u: usize = dense_slot
+        let didx = (ds_u << 8) | ch
+        if didx < tr.dense_child.len {
+          child_u32 = tr.dense_child[didx]
+        }
+      } else {
+        let ch64: u64 = ch
+        let mut e: u64 = meta & 0xFFFFFFFF
+        while e != 0 {
+          let ei: usize = e
+          if ei >= tr.edge_packed.len {
+            break
+          }
+          let ep = tr.edge_packed[ei]
+          if (ep & 0xFF) == ch64 {
+            child_u32 = (ep >> 8) & 0xFFFFFFF
+            break
+          }
+          e = ep >> 36
+        }
+      }
+      if child_u32 == none {
+        return allowed
+      }
+      let child: usize = child_u32
+      if child < tr.node_tok.len {
+        let tok = tr.node_tok[child]
+        if tok != none {
+          let w_idx: usize = tok >> 6
+          if w_idx < mask.buf.len {
+            let bit = one64 << (tok & 63)
+            let cur_w = mask.buf[w_idx]
+            if (cur_w & bit) == 0 {
+              mask.buf[w_idx] = cur_w | bit
+              allowed = allowed + 1
+            }
+          }
+        }
+      }
+      node = child
+      st = next_st
+      continue
+    }
+
+    // Tail-loop 2: single-child trie chain -> 0 recursion!
+    if n_deg == 1 {
+      let ei: usize = meta & 0xFFFFFFFF
+      if ei == 0 || ei >= tr.edge_packed.len {
+        return allowed
+      }
+      let ep = tr.edge_packed[ei]
+      let ch: usize = ep & 0xFF
+      let idx = (st << 8) | ch
+      if idx >= f.dfa_table.len {
+        return allowed
+      }
+      let next_u32 = f.dfa_table[idx]
+      if next_u32 == dead {
+        return allowed
+      }
+      let child: usize = (ep >> 8) & 0xFFFFFFF
+      if child < tr.node_tok.len {
+        let tok = tr.node_tok[child]
+        if tok != none {
+          let w_idx: usize = tok >> 6
+          if w_idx < mask.buf.len {
+            let bit = one64 << (tok & 63)
+            let cur_w = mask.buf[w_idx]
+            if (cur_w & bit) == 0 {
+              mask.buf[w_idx] = cur_w | bit
+              allowed = allowed + 1
+            }
+          }
+        }
+      }
+      node = child
+      st = next_u32
+      continue
+    }
+
+    // True branching node: dfa_deg >= 2 and n_deg >= 2
+    let dense_slot = meta >> 48
+    if dense_slot != dnone && dfa_deg < n_deg {
+      let ds_u: usize = dense_slot
+      let dense_base = ds_u << 8
+      let mut t: u32 = (sinfo >> 16) & 0xFFFFFFFF
+      while t != dead {
+        let ti: usize = t
+        if ti >= f.tr_info.len || ti >= f.tr_next.len {
+          break
+        }
+        let info = f.tr_info[ti]
+        let lo: usize = info & 0xFF
+        let hi: usize = (info >> 8) & 0xFF
+        let next_st: usize = info >> 24
+        let mut c = lo
+        while c <= hi {
+          let didx = dense_base + c
+          if didx < tr.dense_child.len {
+            let child_u32 = tr.dense_child[didx]
+            if child_u32 != none {
+              let child: usize = child_u32
+              if child < tr.node_tok.len {
+                let tok = tr.node_tok[child]
+                if tok != none {
+                  let w_idx: usize = tok >> 6
+                  if w_idx < mask.buf.len {
+                    let bit = one64 << (tok & 63)
+                    let cur_w = mask.buf[w_idx]
+                    if (cur_w & bit) == 0 {
+                      mask.buf[w_idx] = cur_w | bit
+                      allowed = allowed + 1
+                    }
+                  }
+                }
+              }
+              if child < tr.node_meta.len && ((tr.node_meta[child] >> 32) & 0xFFFF) != 0 {
+                if next_st < f.dfa_state_info.len && (f.dfa_state_info[next_st] & 0x1FF) != 0 {
+                  allowed = allowed + fsm_dfa_dfs_fast(f, tr, inout mask, child, next_st)
+                }
+              }
+            }
+          }
+          c = c + 1
+        }
+        t = f.tr_next[ti]
+      }
+      return allowed
+    }
+
+    let row_base = st << 8
+    let mut e: u64 = meta & 0xFFFFFFFF
+    while e != 0 {
+      let ei: usize = e
+      if ei >= tr.edge_packed.len {
+        break
+      }
+      let ep = tr.edge_packed[ei]
+      let ch: usize = ep & 0xFF
+      let idx = row_base + ch
+      if idx < f.dfa_table.len {
+        let next_u32 = f.dfa_table[idx]
+        if next_u32 != dead {
+          let child: usize = (ep >> 8) & 0xFFFFFFF
+          let next_st: usize = next_u32
+          if child < tr.node_tok.len {
+            let tok = tr.node_tok[child]
+            if tok != none {
+              let w_idx: usize = tok >> 6
+              if w_idx < mask.buf.len {
+                let bit = one64 << (tok & 63)
+                let cur_w = mask.buf[w_idx]
+                if (cur_w & bit) == 0 {
+                  mask.buf[w_idx] = cur_w | bit
+                  allowed = allowed + 1
+                }
+              }
+            }
+          }
+          if child < tr.node_meta.len && ((tr.node_meta[child] >> 32) & 0xFFFF) != 0 {
+            if next_st < f.dfa_state_info.len && (f.dfa_state_info[next_st] & 0x1FF) != 0 {
+              allowed = allowed + fsm_dfa_dfs_fast(f, tr, inout mask, child, next_st)
+            }
+          }
+        }
+      }
+      e = ep >> 36
+    }
+    return allowed
+  }
+  allowed
+}
+
+fn fsm_compute_mask(f: GrammarFsm, tr: TokTrie, inout mask: VecU64) -> u64 with { Alloc } {
+  if f.has_pda == 0 && f.dfa_ready != 0 && f.dfa_disjoint != 0 && tr.packed_ok != 0 && tr.max_depth <= 256 {
+    let words = trie_mask_words(tr)
+    if mask.len < words {
+      mask_ensure_words(inout mask, words)
+    }
+    mask.buf.fill(0)
+    let dead = fsm_dead()
+    if f.cur_state == dead {
+      return 0
+    }
+    let cur_u: usize = f.cur_state
+    if cur_u >= f.dfa_state_info.len {
+      return 0
+    }
+    let sinfo = f.dfa_state_info[cur_u]
+    let mut allowed: u64 = 0
+    if (sinfo & 0x200) != 0 {
+      let eos = tr.eos_id
+      let w_idx: usize = eos >> 6
+      if w_idx < mask.buf.len {
+        let one64: u64 = 1
+        mask.buf[w_idx] = mask.buf[w_idx] | (one64 << (eos & 63))
+      }
+      allowed = 1
+    }
+    if (sinfo & 0x1FF) != 0 {
+      allowed = allowed + fsm_dfa_dfs_fast(f, tr, inout mask, 0, cur_u)
+    }
+    return allowed
+  }
+  let stats = fsm_compute_mask_stats(f, tr, inout mask)
+  stats.allowed
+}
+
+// ---- Layer 3: Thompson NFA Builder + Regex Parser + Subset Construction -> DFA ----
+
+struct NfaFrag {
+  start: u32,
+  end: u32,
+}
+
+linear struct RegexNfa {
+  st_len: usize,
+  eps_head: Buf<u32>,
+  tr_head: Buf<u32>,
+  // Epsilon transitions
+  eps_to: Buf<u32>,
+  eps_next: Buf<u32>,
+  // Byte-range transitions: (to_state << 16) | (hi << 8) | lo
+  tr_info: Buf<u64>,
+  tr_next: Buf<u32>,
+}
+
+fn nfa_new() -> RegexNfa with { Alloc } {
+  RegexNfa {
+    st_len: 0,
+    eps_head: BufU32::with_cap(64),
+    tr_head: BufU32::with_cap(64),
+    eps_to: BufU32::with_cap(128),
+    eps_next: BufU32::with_cap(128),
+    tr_info: BufU64::with_cap(128),
+    tr_next: BufU32::with_cap(128),
+  }
+}
+
+fn nfa_free(move nfa: RegexNfa) with { Alloc } {
+  nfa.eps_head.free()
+  nfa.tr_head.free()
+  nfa.eps_to.free()
+  nfa.eps_next.free()
+  nfa.tr_info.free()
+  nfa.tr_next.free()
+  consume(move nfa)
+}
+
+fn nfa_add_state(inout nfa: RegexNfa) -> u32 with { Alloc } {
+  let id: u32 = nfa.eps_head.len
+  let dead = fsm_dead()
+  nfa.eps_head.push(dead)
+  nfa.tr_head.push(dead)
+  nfa.st_len = nfa.eps_head.len
+  id
+}
+
+fn nfa_add_eps(inout nfa: RegexNfa, from_st: u32, to_st: u32) with { Alloc } {
+  let from_idx: usize = from_st
+  if from_idx >= nfa.eps_head.len {
+    return
+  }
+  let idx: u32 = nfa.eps_to.len
+  let prev = nfa.eps_head[from_idx]
+  nfa.eps_to.push(to_st)
+  nfa.eps_next.push(prev)
+  nfa.eps_head[from_idx] = idx
+}
+
+fn nfa_add_range_edge(inout nfa: RegexNfa, from_st: u32, lo: u8, hi: u8, to_st: u32) with { Alloc } {
+  let from_idx: usize = from_st
+  if from_idx >= nfa.tr_head.len {
+    return
+  }
+  let idx: u32 = nfa.tr_info.len
+  let to64: u64 = to_st
+  let hi64: u64 = hi
+  let lo64: u64 = lo
+  let info: u64 = (to64 << 16) | (hi64 << 8) | lo64
+  let prev = nfa.tr_head[from_idx]
+  nfa.tr_info.push(info)
+  nfa.tr_next.push(prev)
+  nfa.tr_head[from_idx] = idx
+}
+
+fn nfa_empty(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  let s = nfa_add_state(inout nfa)
+  NfaFrag { start: s, end: s }
+}
+
+fn nfa_range(inout nfa: RegexNfa, lo: u8, hi: u8) -> NfaFrag with { Alloc } {
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  nfa_add_range_edge(inout nfa, s, lo, hi, e)
+  NfaFrag { start: s, end: e }
+}
+
+fn nfa_byte(inout nfa: RegexNfa, ch: u8) -> NfaFrag with { Alloc } {
+  nfa_range(inout nfa, ch, ch)
+}
+
+fn nfa_lit(inout nfa: RegexNfa, s: Slice<u8>) -> NfaFrag with { Alloc } {
+  if s.len == 0 {
+    return nfa_empty(inout nfa)
+  }
+  let start = nfa_add_state(inout nfa)
+  let mut cur = start
+  let mut i: usize = 0
+  while i < s.len {
+    let nxt = nfa_add_state(inout nfa)
+    nfa_add_range_edge(inout nfa, cur, s[i], s[i], nxt)
+    cur = nxt
+    i = i + 1
+  }
+  NfaFrag { start: start, end: cur }
+}
+
+fn nfa_seq(inout nfa: RegexNfa, a: NfaFrag, b: NfaFrag) -> NfaFrag with { Alloc } {
+  nfa_add_eps(inout nfa, a.end, b.start)
+  NfaFrag { start: a.start, end: b.end }
+}
+
+fn nfa_alt(inout nfa: RegexNfa, a: NfaFrag, b: NfaFrag) -> NfaFrag with { Alloc } {
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  nfa_add_eps(inout nfa, s, a.start)
+  nfa_add_eps(inout nfa, s, b.start)
+  nfa_add_eps(inout nfa, a.end, e)
+  nfa_add_eps(inout nfa, b.end, e)
+  NfaFrag { start: s, end: e }
+}
+
+fn nfa_opt(inout nfa: RegexNfa, a: NfaFrag) -> NfaFrag with { Alloc } {
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  nfa_add_eps(inout nfa, s, a.start)
+  nfa_add_eps(inout nfa, s, e)
+  nfa_add_eps(inout nfa, a.end, e)
+  NfaFrag { start: s, end: e }
+}
+
+fn nfa_star(inout nfa: RegexNfa, a: NfaFrag) -> NfaFrag with { Alloc } {
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  nfa_add_eps(inout nfa, s, a.start)
+  nfa_add_eps(inout nfa, s, e)
+  nfa_add_eps(inout nfa, a.end, a.start)
+  nfa_add_eps(inout nfa, a.end, e)
+  NfaFrag { start: s, end: e }
+}
+
+fn nfa_plus(inout nfa: RegexNfa, a: NfaFrag) -> NfaFrag with { Alloc } {
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  nfa_add_eps(inout nfa, s, a.start)
+  nfa_add_eps(inout nfa, a.end, a.start)
+  nfa_add_eps(inout nfa, a.end, e)
+  NfaFrag { start: s, end: e }
+}
+
+// ---- Built-in JSON Primitives on RegexNfa ----
+
+fn nfa_json_bool(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  let t = nfa_lit(inout nfa, "true")
+  let f = nfa_lit(inout nfa, "false")
+  nfa_alt(inout nfa, t, f)
+}
+
+fn nfa_json_null(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  nfa_lit(inout nfa, "null")
+}
+
+fn nfa_json_int(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  let minus = nfa_byte(inout nfa, b'-')
+  let neg = nfa_opt(inout nfa, minus)
+  let zero = nfa_byte(inout nfa, b'0')
+  let nz_lead = nfa_range(inout nfa, b'1', b'9')
+  let d09 = nfa_range(inout nfa, b'0', b'9')
+  let rest_dig = nfa_star(inout nfa, d09)
+  let nonzero = nfa_seq(inout nfa, nz_lead, rest_dig)
+  let mag = nfa_alt(inout nfa, zero, nonzero)
+  nfa_seq(inout nfa, neg, mag)
+}
+
+fn nfa_json_number(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  let int_part = nfa_json_int(inout nfa)
+  let dot = nfa_byte(inout nfa, b'.')
+  let d09_a = nfa_range(inout nfa, b'0', b'9')
+  let frac_digs = nfa_plus(inout nfa, d09_a)
+  let dot_frac = nfa_seq(inout nfa, dot, frac_digs)
+  let frac = nfa_opt(inout nfa, dot_frac)
+  let e_lo = nfa_byte(inout nfa, b'e')
+  let e_hi = nfa_byte(inout nfa, b'E')
+  let e_ch = nfa_alt(inout nfa, e_lo, e_hi)
+  let plus_b = nfa_byte(inout nfa, b'+')
+  let minus_b = nfa_byte(inout nfa, b'-')
+  let pm = nfa_alt(inout nfa, plus_b, minus_b)
+  let sign = nfa_opt(inout nfa, pm)
+  let d09_b = nfa_range(inout nfa, b'0', b'9')
+  let exp_digs = nfa_plus(inout nfa, d09_b)
+  let sign_exp = nfa_seq(inout nfa, sign, exp_digs)
+  let e_full = nfa_seq(inout nfa, e_ch, sign_exp)
+  let exp = nfa_opt(inout nfa, e_full)
+  let frac_exp = nfa_seq(inout nfa, frac, exp)
+  nfa_seq(inout nfa, int_part, frac_exp)
+}
+
+fn nfa_hex_digit(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  nfa_add_range_edge(inout nfa, s, b'0', b'9', e)
+  nfa_add_range_edge(inout nfa, s, b'a', b'f', e)
+  nfa_add_range_edge(inout nfa, s, b'A', b'F', e)
+  NfaFrag { start: s, end: e }
+}
+
+// RFC 8259 JSON string: `"([^"\\\x00-\x1F]|\\(["\\/bfnrt]|u[0-9a-fA-F]{4}))*"`
+fn nfa_json_string(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  let char_s = nfa_add_state(inout nfa)
+  let char_e = nfa_add_state(inout nfa)
+  // Unescaped bytes: 0x20..0x21, 0x23..0x5B, 0x5D..0xFF (excludes 0x00..0x1F, '"'=0x22, '\'=0x5C)
+  nfa_add_range_edge(inout nfa, char_s, 0x20, 0x21, char_e)
+  nfa_add_range_edge(inout nfa, char_s, 0x23, 0x5B, char_e)
+  nfa_add_range_edge(inout nfa, char_s, 0x5D, 0xFF, char_e)
+
+  // Backslash escape: `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`
+  let esc_mid = nfa_add_state(inout nfa)
+  nfa_add_range_edge(inout nfa, char_s, b'\\', b'\\', esc_mid)
+  nfa_add_range_edge(inout nfa, esc_mid, b'"', b'"', char_e)
+  nfa_add_range_edge(inout nfa, esc_mid, b'\\', b'\\', char_e)
+  nfa_add_range_edge(inout nfa, esc_mid, b'/', b'/', char_e)
+  nfa_add_range_edge(inout nfa, esc_mid, b'b', b'b', char_e)
+  nfa_add_range_edge(inout nfa, esc_mid, b'f', b'f', char_e)
+  nfa_add_range_edge(inout nfa, esc_mid, b'n', b'n', char_e)
+  nfa_add_range_edge(inout nfa, esc_mid, b'r', b'r', char_e)
+  nfa_add_range_edge(inout nfa, esc_mid, b't', b't', char_e)
+
+  let u_st = nfa_add_state(inout nfa)
+  nfa_add_range_edge(inout nfa, esc_mid, b'u', b'u', u_st)
+  let h1 = nfa_hex_digit(inout nfa)
+  let h2 = nfa_hex_digit(inout nfa)
+  let h3 = nfa_hex_digit(inout nfa)
+  let h4 = nfa_hex_digit(inout nfa)
+  let h12 = nfa_seq(inout nfa, h1, h2)
+  let h34 = nfa_seq(inout nfa, h3, h4)
+  let hex4 = nfa_seq(inout nfa, h12, h34)
+  nfa_add_eps(inout nfa, u_st, hex4.start)
+  nfa_add_eps(inout nfa, hex4.end, char_e)
+
+  let char_frag = NfaFrag { start: char_s, end: char_e }
+  let body = nfa_star(inout nfa, char_frag)
+  let q_open = nfa_byte(inout nfa, b'"')
+  let q_close = nfa_byte(inout nfa, b'"')
+  let tail = nfa_seq(inout nfa, body, q_close)
+  nfa_seq(inout nfa, q_open, tail)
+}
+
+fn nfa_json_string_lit(inout nfa: RegexNfa, val: Slice<u8>) -> NfaFrag with { Alloc } {
+  let q1 = nfa_byte(inout nfa, b'"')
+  let mid = nfa_lit(inout nfa, val)
+  let q2 = nfa_byte(inout nfa, b'"')
+  let tail = nfa_seq(inout nfa, mid, q2)
+  nfa_seq(inout nfa, q1, tail)
+}
+
+fn nfa_json_regex_string(inout nfa: RegexNfa, inner: NfaFrag) -> NfaFrag with { Alloc } {
+  let q1 = nfa_byte(inout nfa, b'"')
+  let q2 = nfa_byte(inout nfa, b'"')
+  let tail = nfa_seq(inout nfa, inner, q2)
+  nfa_seq(inout nfa, q1, tail)
+}
+
+fn nfa_json_array(inout nfa: RegexNfa, elem: NfaFrag, item_sep: Slice<u8>) -> NfaFrag with { Alloc } {
+  let lb = nfa_byte(inout nfa, b'[')
+  let rb = nfa_byte(inout nfa, b']')
+  // `[` + `(elem (item_sep elem)*)?` + `]`
+  // Note: reuse `elem` via a loop: `elem.end -> item_sep -> elem.start`!
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  let sep = nfa_lit(inout nfa, item_sep)
+  nfa_add_eps(inout nfa, s, e)
+  nfa_add_eps(inout nfa, s, elem.start)
+  nfa_add_eps(inout nfa, elem.end, e)
+  nfa_add_eps(inout nfa, elem.end, sep.start)
+  nfa_add_eps(inout nfa, sep.end, elem.start)
+  let mid = NfaFrag { start: s, end: e }
+  let tail = nfa_seq(inout nfa, mid, rb)
+  nfa_seq(inout nfa, lb, tail)
+}
+
+fn nfa_json_array_nonempty(inout nfa: RegexNfa, elem: NfaFrag, item_sep: Slice<u8>) -> NfaFrag with { Alloc } {
+  let lb = nfa_byte(inout nfa, b'[')
+  let rb = nfa_byte(inout nfa, b']')
+  let e = nfa_add_state(inout nfa)
+  let sep = nfa_lit(inout nfa, item_sep)
+  nfa_add_eps(inout nfa, elem.end, e)
+  nfa_add_eps(inout nfa, elem.end, sep.start)
+  nfa_add_eps(inout nfa, sep.end, elem.start)
+  let mid = NfaFrag { start: elem.start, end: e }
+  let tail = nfa_seq(inout nfa, mid, rb)
+  nfa_seq(inout nfa, lb, tail)
+}
+
+fn nfa_json_obj_begin(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  nfa_byte(inout nfa, b'{')
+}
+
+fn nfa_json_obj_field(
+  inout nfa: RegexNfa,
+  obj: NfaFrag,
+  is_first: bool,
+  item_sep: Slice<u8>,
+  key: Slice<u8>,
+  key_sep: Slice<u8>,
+  val: NfaFrag
+) -> NfaFrag with { Alloc } {
+  let mut cur = NfaFrag { start: obj.start, end: obj.end }
+  if !is_first {
+    let sep = nfa_lit(inout nfa, item_sep)
+    let c1 = nfa_seq(inout nfa, cur, sep)
+    cur.start = c1.start
+    cur.end = c1.end
+  }
+  let k = nfa_json_string_lit(inout nfa, key)
+  let ks = nfa_lit(inout nfa, key_sep)
+  let c2 = nfa_seq(inout nfa, cur, k)
+  let c3 = nfa_seq(inout nfa, c2, ks)
+  nfa_seq(inout nfa, c3, val)
+}
+
+fn nfa_json_obj_end(inout nfa: RegexNfa, obj: NfaFrag) -> NfaFrag with { Alloc } {
+  let rb = nfa_byte(inout nfa, b'}')
+  nfa_seq(inout nfa, obj, rb)
+}
+
+// ---- Compact Regex Pattern Parser (`a|b`, `(ab)+`, `[a-z0-9_-]`, `[^x]`, `\d`, `\w`, `\s`, `.`, `*`, `+`, `?`) ----
+
+struct RegexRes {
+  start: u32,
+  end: u32,
+  next_pos: usize,
+}
+
+fn regex_escape_byte(ch: u8) -> u8 {
+  if ch == b'n' { return b'\n' }
+  if ch == b'r' { return b'\r' }
+  if ch == b't' { return b'\t' }
+  ch
+}
+
+fn regex_parse_class(inout nfa: RegexNfa, pat: Slice<u8>, pos: usize) -> RegexRes with { Alloc } {
+  // pos points just past '['
+  let mut i = pos
+  let mut negated = false
+  if i < pat.len {
+    if pat[i] == b'^' {
+      negated = true
+      i = i + 1
+    }
+  }
+  // 256-byte membership table
+  let mut tbl = BufU8::zeros(256)
+  while i < pat.len {
+    let ch = pat[i]
+    if ch == b']' {
+      i = i + 1
+      break
+    }
+    let mut b0: u8 = ch
+    if ch == b'\\' {
+      let esc_idx = i + 1
+      if esc_idx < pat.len {
+        i = esc_idx
+        b0 = regex_escape_byte(pat[esc_idx])
+      }
+    }
+    let j1 = i + 1
+    let j2 = i + 2
+    let mut is_range = false
+    if j1 < pat.len && j2 < pat.len {
+      if pat[j1] == b'-' && pat[j2] != b']' {
+        is_range = true
+        let mut b1 = pat[j2]
+        i = j2 + 1
+        if b1 == b'\\' {
+          if i < pat.len {
+            b1 = regex_escape_byte(pat[i])
+            i = i + 1
+          }
+        }
+        if b0 <= b1 {
+          let mut c: usize = b0
+          let hi: usize = b1
+          while c <= hi && c < tbl.len {
+            tbl[c] = 1
+            c = c + 1
+          }
+        }
+      }
+    }
+    if !is_range {
+      let b0_u: usize = b0
+      if b0_u < tbl.len {
+        tbl[b0_u] = 1
+      }
+      i = i + 1
+    }
+  }
+
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  let mut b: usize = 0
+  while b < tbl.len {
+    let mut incl = tbl[b] != 0
+    if negated {
+      incl = !incl
+    }
+    if incl {
+      let lo: u8 = b
+      let mut hi_u: usize = b
+      while hi_u + 1 < tbl.len {
+        let nxt_idx = hi_u + 1
+        let mut nxt_incl = false
+        if nxt_idx < tbl.len {
+          nxt_incl = tbl[nxt_idx] != 0
+        }
+        if negated {
+          nxt_incl = !nxt_incl
+        }
+        if !nxt_incl {
+          break
+        }
+        hi_u = hi_u + 1
+      }
+      let hi: u8 = hi_u
+      nfa_add_range_edge(inout nfa, s, lo, hi, e)
+      b = hi_u + 1
+    } else {
+      b = b + 1
+    }
+  }
+  tbl.free()
+  RegexRes { start: s, end: e, next_pos: i }
+}
+
+fn regex_parse_atom(inout nfa: RegexNfa, pat: Slice<u8>, pos: usize) -> RegexRes with { Alloc } {
+  if pos >= pat.len {
+    let emp = nfa_empty(inout nfa)
+    return RegexRes { start: emp.start, end: emp.end, next_pos: pos }
+  }
+  let ch = pat[pos]
+  if ch == b'(' {
+    let inner = regex_parse_alt(inout nfa, pat, pos + 1)
+    let mut nxt = inner.next_pos
+    if nxt < pat.len {
+      if pat[nxt] == b')' {
+        nxt = nxt + 1
+      }
+    }
+    return RegexRes { start: inner.start, end: inner.end, next_pos: nxt }
+  }
+  if ch == b'[' {
+    return regex_parse_class(inout nfa, pat, pos + 1)
+  }
+  if ch == b'.' {
+    // Printable ASCII / non-newline bytes (safe inside JSON strings if needed, or any non-LF)
+    let s = nfa_add_state(inout nfa)
+    let e = nfa_add_state(inout nfa)
+    nfa_add_range_edge(inout nfa, s, 0x00, 0x09, e)
+    nfa_add_range_edge(inout nfa, s, 0x0B, 0xFF, e)
+    return RegexRes { start: s, end: e, next_pos: pos + 1 }
+  }
+  if ch == b'\\' {
+    let j = pos + 1
+    if j < pat.len {
+      let esc = pat[j]
+      if esc == b'd' {
+        let f = nfa_range(inout nfa, b'0', b'9')
+        return RegexRes { start: f.start, end: f.end, next_pos: j + 1 }
+      }
+      if esc == b'w' {
+        let s = nfa_add_state(inout nfa)
+        let e = nfa_add_state(inout nfa)
+        nfa_add_range_edge(inout nfa, s, b'0', b'9', e)
+        nfa_add_range_edge(inout nfa, s, b'A', b'Z', e)
+        nfa_add_range_edge(inout nfa, s, b'_', b'_', e)
+        nfa_add_range_edge(inout nfa, s, b'a', b'z', e)
+        return RegexRes { start: s, end: e, next_pos: j + 1 }
+      }
+      if esc == b's' {
+        let s = nfa_add_state(inout nfa)
+        let e = nfa_add_state(inout nfa)
+        nfa_add_range_edge(inout nfa, s, b' ', b' ', e)
+        nfa_add_range_edge(inout nfa, s, b'\t', b'\t', e)
+        nfa_add_range_edge(inout nfa, s, b'\n', b'\n', e)
+        nfa_add_range_edge(inout nfa, s, b'\r', b'\r', e)
+        return RegexRes { start: s, end: e, next_pos: j + 1 }
+      }
+      let f = nfa_byte(inout nfa, regex_escape_byte(esc))
+      return RegexRes { start: f.start, end: f.end, next_pos: j + 1 }
+    }
+  }
+  let f = nfa_byte(inout nfa, ch)
+  RegexRes { start: f.start, end: f.end, next_pos: pos + 1 }
+}
+
+fn regex_parse_quant(inout nfa: RegexNfa, pat: Slice<u8>, pos: usize) -> RegexRes with { Alloc } {
+  let base = regex_parse_atom(inout nfa, pat, pos)
+  let mut frag = NfaFrag { start: base.start, end: base.end }
+  let mut i = base.next_pos
+  while i < pat.len {
+    let q = pat[i]
+    if q == b'*' {
+      let nf = nfa_star(inout nfa, frag)
+      frag.start = nf.start
+      frag.end = nf.end
+      i = i + 1
+    } else if q == b'+' {
+      let nf = nfa_plus(inout nfa, frag)
+      frag.start = nf.start
+      frag.end = nf.end
+      i = i + 1
+    } else if q == b'?' {
+      let nf = nfa_opt(inout nfa, frag)
+      frag.start = nf.start
+      frag.end = nf.end
+      i = i + 1
+    } else if q == b'{' {
+      // Parse `{m}`, `{m,}`, or `{m,n}`
+      let mut j = i + 1
+      let p_min = json_parse_u64(pat, j)
+      if !p_min.ok {
+        break
+      }
+      let min_r = p_min.val
+      j = p_min.next_pos
+      let mut has_comma = false
+      let mut has_max = false
+      let mut max_r = min_r
+      if j < pat.len && slice_at(pat, j) == b',' {
+        has_comma = true
+        j = j + 1
+        if j < pat.len && slice_at(pat, j) != b'}' {
+          let p_max = json_parse_u64(pat, j)
+          if !p_max.ok {
+            break
+          }
+          has_max = true
+          max_r = p_max.val
+          j = p_max.next_pos
+        }
+      }
+      if j >= pat.len || slice_at(pat, j) != b'}' {
+        break
+      }
+      i = j + 1
+      // Re-build exact repetition from `pos` (the atom start)
+      if min_r == 0 && has_max && max_r == 0 {
+        let emp = nfa_empty(inout nfa)
+        frag.start = emp.start
+        frag.end = emp.end
+      } else {
+        let mut acc = nfa_empty(inout nfa)
+        let mut k: u64 = 0
+        if min_r > 0 {
+          // Reuse already-built `frag` as the first required copy
+          acc.start = frag.start
+          acc.end = frag.end
+          k = 1
+          while k < min_r {
+            let cp = regex_parse_atom(inout nfa, pat, pos)
+            let cf = NfaFrag { start: cp.start, end: cp.end }
+            let nxt = nfa_seq(inout nfa, acc, cf)
+            acc.start = nxt.start
+            acc.end = nxt.end
+            k = k + 1
+          }
+        }
+        if has_comma && !has_max {
+          // Unbounded upper limit `{m,}`: append `atom*`
+          let mut tail_atom = NfaFrag { start: frag.start, end: frag.end }
+          if min_r > 0 {
+            let cp = regex_parse_atom(inout nfa, pat, pos)
+            tail_atom.start = cp.start
+            tail_atom.end = cp.end
+          }
+          let st_frag = nfa_star(inout nfa, tail_atom)
+          let nxt = nfa_seq(inout nfa, acc, st_frag)
+          acc.start = nxt.start
+          acc.end = nxt.end
+        } else if has_max && max_r > min_r {
+          let extra = max_r - min_r
+          let mut e_idx: u64 = 0
+          while e_idx < extra {
+            let mut opt_atom = NfaFrag { start: frag.start, end: frag.end }
+            if min_r > 0 || e_idx > 0 {
+              let cp = regex_parse_atom(inout nfa, pat, pos)
+              opt_atom.start = cp.start
+              opt_atom.end = cp.end
+            }
+            let opt_f = nfa_opt(inout nfa, opt_atom)
+            let nxt = nfa_seq(inout nfa, acc, opt_f)
+            acc.start = nxt.start
+            acc.end = nxt.end
+            e_idx = e_idx + 1
+          }
+        }
+        frag.start = acc.start
+        frag.end = acc.end
+      }
+    } else {
+      break
+    }
+  }
+  RegexRes { start: frag.start, end: frag.end, next_pos: i }
+}
+
+fn regex_parse_seq(inout nfa: RegexNfa, pat: Slice<u8>, pos: usize) -> RegexRes with { Alloc } {
+  let mut i = pos
+  let mut has_any = false
+  let mut acc = NfaFrag { start: 0, end: 0 }
+  while i < pat.len {
+    let ch = pat[i]
+    if ch == b'|' || ch == b')' {
+      break
+    }
+    let piece = regex_parse_quant(inout nfa, pat, i)
+    let pf = NfaFrag { start: piece.start, end: piece.end }
+    if !has_any {
+      acc.start = piece.start
+      acc.end = piece.end
+      has_any = true
+    } else {
+      let next_acc = nfa_seq(inout nfa, acc, pf)
+      acc.start = next_acc.start
+      acc.end = next_acc.end
+    }
+    i = piece.next_pos
+  }
+  if !has_any {
+    let emp = nfa_empty(inout nfa)
+    acc.start = emp.start
+    acc.end = emp.end
+  }
+  RegexRes { start: acc.start, end: acc.end, next_pos: i }
+}
+
+fn regex_parse_alt(inout nfa: RegexNfa, pat: Slice<u8>, pos: usize) -> RegexRes with { Alloc } {
+  let first = regex_parse_seq(inout nfa, pat, pos)
+  let mut acc = NfaFrag { start: first.start, end: first.end }
+  let mut i = first.next_pos
+  while i < pat.len {
+    if pat[i] != b'|' {
+      break
+    }
+    let rhs = regex_parse_seq(inout nfa, pat, i + 1)
+    let rf = NfaFrag { start: rhs.start, end: rhs.end }
+    let next_acc = nfa_alt(inout nfa, acc, rf)
+    acc.start = next_acc.start
+    acc.end = next_acc.end
+    i = rhs.next_pos
+  }
+  RegexRes { start: acc.start, end: acc.end, next_pos: i }
+}
+
+fn nfa_regex(inout nfa: RegexNfa, pat: Slice<u8>) -> NfaFrag with { Alloc } {
+  let mut start: usize = 0
+  let mut end: usize = pat.len
+  // Strip optional leading '^' / trailing '$' anchors
+  if start < pat.len {
+    if pat[start] == b'^' {
+      start = start + 1
+    }
+  }
+  if end > start {
+    let last = end - 1
+    if last < pat.len {
+      if pat[last] == b'$' {
+        end = last
+      }
+    }
+  }
+  let sub = slice_sub(pat, start, end)
+  let res = regex_parse_alt(inout nfa, sub, 0)
+  NfaFrag { start: res.start, end: res.end }
+}
+
+// ---- NFA -> DFA Subset Construction (Powerset + Byte-Range Equivalence Partitioning) ----
+
+linear struct SubsetTable {
+  words: usize,
+  sets: Buf<u64>,  // flat u64[sets_len * words]: bitset per DFA state
+  sets_len: usize,
+  ht: Buf<u32>,  // open-addressing hash table -> DFA state id or 0xFFFFFFFF (pow2 len)
+}
+
+fn subset_hash(xs: Slice<u64>, off_words: usize, words: usize) -> u64 {
+  let mut h: u64 = 0xcbf29ce484222325
+  for i in 0..words {
+    let idx = off_words + i
+    let mut w: u64 = 0
+    if idx < xs.len {
+      w = xs[idx]
+    }
+    h = (h ^ w) * 0x100000001b3
+  }
+  h
+}
+
+fn subset_eq(a: Slice<u64>, off_a: usize, b: Slice<u64>, off_b: usize, words: usize) -> bool {
+  for i in 0..words {
+    let ia = off_a + i
+    let ib = off_b + i
+    let mut wa: u64 = 0
+    let mut wb: u64 = 0
+    if ia < a.len {
+      wa = a[ia]
+    }
+    if ib < b.len {
+      wb = b[ib]
+    }
+    if wa != wb {
+      return false
+    }
+  }
+  true
+}
+
+fn subset_new(words: usize) -> SubsetTable with { Alloc } {
+  let sets_cap: usize = 64 * words
+  let ht_cap: usize = 128
+  let sets = BufU64::with_cap(sets_cap)
+  let mut ht = BufU32::zeros(ht_cap)
+  ht.fill(fsm_dead())
+  SubsetTable {
+    words: words,
+    sets: sets,
+    sets_len: 0,
+    ht: ht,
+  }
+}
+
+fn subset_rehash(inout st: SubsetTable) with { Alloc } {
+  let new_cap = st.ht.len * 2
+  let mut new_ht = BufU32::zeros(new_cap)
+  let dead = fsm_dead()
+  new_ht.fill(dead)
+  if new_ht.len == 0 {
+    new_ht.free()
+    return
+  }
+  let mask = new_ht.len - 1
+  let sets_sl = st.sets.as_slice()
+  for id in 0..st.sets_len {
+    let h = subset_hash(sets_sl, id * st.words, st.words)
+    let mut slot: usize = h & mask
+    while new_ht[slot] != dead {
+      slot = (slot + 1) & mask
+    }
+    new_ht[slot] = id
+  }
+  st.ht.free()
+  st.ht = new_ht
+}
+
+// Intern a bitset (in `cand[0..words]`). Returns DFA state ID; sets `*is_new` via packed u64:
+// `(is_new << 32) | dfa_state_id`.
+fn subset_intern(inout st: SubsetTable, cand: Slice<u64>) -> u64 with { Alloc } {
+  if (st.sets_len + 1) * 2 >= st.ht.len {
+    subset_rehash(inout st)
+  }
+  if st.ht.len == 0 {
+    return 0
+  }
+  let dead = fsm_dead()
+  let mask = st.ht.len - 1
+  let h = subset_hash(cand, 0, st.words)
+  let mut slot: usize = h & mask
+  let sets_sl = st.sets.as_slice()
+  while true {
+    let cur = st.ht[slot]
+    if cur == dead {
+      break
+    }
+    let cur_u: usize = cur
+    if subset_eq(sets_sl, cur_u * st.words, cand, 0, st.words) {
+      let id64: u64 = cur
+      return id64
+    }
+    slot = (slot + 1) & mask
+  }
+
+  // Insert new DFA state
+  let new_id = st.sets_len
+  for i in 0..st.words {
+    let mut w: u64 = 0
+    if i < cand.len {
+      w = cand[i]
+    }
+    st.sets.push(w)
+  }
+  st.ht[slot] = new_id
+  st.sets_len = st.sets_len + 1
+  let one64: u64 = 1
+  let id64: u64 = new_id
+  (one64 << 32) | id64
+}
+
+fn subset_free(move st: SubsetTable) with { Alloc } {
+  st.sets.free()
+  st.ht.free()
+  consume(move st)
+}
+
+fn bitset_set(inout bs: Buf<u64>, idx: u32) {
+  let w_idx: usize = idx >> 6
+  let bit: u64 = 1
+  let sh: u64 = idx & 63
+  if w_idx < bs.len {
+    bs[w_idx] = bs[w_idx] | (bit << sh)
+  }
+}
+
+fn bitset_get(bs: Buf<u64>, idx: u32) -> bool {
+  let w_idx: usize = idx >> 6
+  let bit: u64 = 1
+  let sh: u64 = idx & 63
+  if w_idx < bs.len {
+    return (bs[w_idx] & (bit << sh)) != 0
+  }
+  false
+}
+
+fn nfa_eps_closure(nfa: RegexNfa, inout bs: Buf<u64>, words: usize, inout stk: VecU64) with { Alloc } {
+  // Seed stack with every currently set bit
+  for wi in 0..words {
+    let mut w: u64 = 0
+    if wi < bs.len {
+      w = bs[wi]
+    }
+    let mut bit_idx: u64 = 0
+    while w != 0 {
+      if (w & 1) != 0 {
+        let st_id: u64 = (wi << 6) + bit_idx
+        vec64_push(inout stk, st_id)
+      }
+      w = w >> 1
+      bit_idx = bit_idx + 1
+    }
+  }
+  let dead = fsm_dead()
+  while stk.len > 0 {
+    let u: u32 = vec64_pop(inout stk)
+    let u_idx: usize = u
+    if u_idx < nfa.eps_head.len {
+      let mut e = nfa.eps_head[u_idx]
+      while e != dead {
+        let ei: usize = e
+        if ei >= nfa.eps_to.len || ei >= nfa.eps_next.len {
+          break
+        }
+        let v = nfa.eps_to[ei]
+        if !bitset_get(bs, v) {
+          bitset_set(inout bs, v)
+          vec64_push(inout stk, v)
+        }
+        e = nfa.eps_next[ei]
+      }
+    }
+  }
+}
+
+fn nfa_compile(nfa: RegexNfa, frag: NfaFrag) -> GrammarFsm with { Alloc } {
+  let mut words: usize = (nfa.st_len + 63) / 64
+  if words == 0 {
+    words = 1
+  }
+  let mut stab = subset_new(words)
+  let mut fsm = fsm_new()
+  let mut stk = vec64_with_cap(64)
+  let mut active_edges = vec64_with_cap(64)
+  let mut cand = BufU64::zeros(words)
+  let mut split = BufU8::zeros(257)
+
+  // Initial DFA state 0 = eps_closure({frag.start})
+  cand.fill(0)
+  bitset_set(inout cand, frag.start)
+  nfa_eps_closure(nfa, inout cand, words, inout stk)
+  let _init = subset_intern(inout stab, cand.as_slice())
+  if bitset_get(cand, frag.end) {
+    fsm_set_accept(inout fsm, 0, true)
+  }
+
+  let dead = fsm_dead()
+  let s0: usize = 0
+  let s256: usize = 256
+  let mut d: usize = 0
+  while d < stab.sets_len {
+    // Collect all byte-range transitions from NFA states in DFA state `d`
+    vec64_clear(inout active_edges)
+    split.fill(0)
+    if s0 < split.len {
+      split[s0] = 1
+    }
+    if s256 < split.len {
+      split[s256] = 1
+    }
+    let base_off = d * words
+    for wi in 0..words {
+      let s_idx = base_off + wi
+      let mut w: u64 = 0
+      if s_idx < stab.sets.len {
+        w = stab.sets[s_idx]
+      }
+      let mut bit_idx: u64 = 0
+      while w != 0 {
+        if (w & 1) != 0 {
+          let u: u32 = (wi << 6) + bit_idx
+          let u_idx: usize = u
+          if u_idx < nfa.tr_head.len {
+            let mut te = nfa.tr_head[u_idx]
+            while te != dead {
+              let ti: usize = te
+              if ti >= nfa.tr_info.len || ti >= nfa.tr_next.len {
+                break
+              }
+              let info = nfa.tr_info[ti]
+              let lo: usize = info & 0xFF
+              let hi: usize = (info >> 8) & 0xFF
+              let hi1: usize = hi + 1
+              if lo < split.len {
+                split[lo] = 1
+              }
+              if hi1 < split.len {
+                split[hi1] = 1
+              }
+              vec64_push(inout active_edges, info)
+              te = nfa.tr_next[ti]
+            }
+          }
+        }
+        w = w >> 1
+        bit_idx = bit_idx + 1
+      }
+    }
+
+    // Partition [0..255] along split points and coalesce adjacent intervals with identical target DFA state
+    if active_edges.len > 0 {
+      let mut prev_to: u32 = dead
+      let mut prev_lo: u8 = 0
+      let mut prev_hi: u8 = 0
+      let mut seg_lo: usize = 0
+
+      while seg_lo < 256 {
+        let mut seg_end: usize = seg_lo + 1
+        while seg_end < 256 && seg_end < split.len && split[seg_end] == 0 {
+          seg_end = seg_end + 1
+        }
+        let seg_hi: usize = seg_end - 1
+
+        // Compute move(S, seg_lo)
+        cand.fill(0)
+        let mut any_hit = false
+        for ei in 0..active_edges.len {
+          let info = vec64_get(active_edges, ei)
+          let lo: usize = info & 0xFF
+          let hi: usize = (info >> 8) & 0xFF
+          if seg_lo >= lo && seg_lo <= hi {
+            let to_nfa: u32 = info >> 16
+            bitset_set(inout cand, to_nfa)
+            any_hit = true
+          }
+        }
+
+        let mut next_dfa: u32 = dead
+        if any_hit {
+          nfa_eps_closure(nfa, inout cand, words, inout stk)
+          let intern = subset_intern(inout stab, cand.as_slice())
+          let is_new: u32 = intern >> 32
+          next_dfa = intern & 0xFFFFFFFF
+          if is_new != 0 {
+            let is_acc = bitset_get(cand, frag.end)
+            let _added = fsm_add_state(inout fsm, is_acc)
+          }
+        }
+
+        if next_dfa != dead {
+          if prev_to == next_dfa && prev_hi + 1 == seg_lo {
+            prev_hi = seg_hi
+          } else {
+            if prev_to != dead {
+              fsm_add_range(inout fsm, d, prev_lo, prev_hi, prev_to)
+            }
+            prev_lo = seg_lo
+            prev_hi = seg_hi
+            prev_to = next_dfa
+          }
+        } else {
+          if prev_to != dead {
+            fsm_add_range(inout fsm, d, prev_lo, prev_hi, prev_to)
+            prev_to = dead
+          }
+        }
+
+        seg_lo = seg_end
+      }
+
+      if prev_to != dead {
+        fsm_add_range(inout fsm, d, prev_lo, prev_hi, prev_to)
+      }
+    }
+
+    d = d + 1
+  }
+
+  cand.free()
+  split.free()
+  vec64_free(move stk)
+  vec64_free(move active_edges)
+  subset_free(move stab)
+  fsm
+}
+
+fn fsm_from_regex(pat: Slice<u8>) -> GrammarFsm with { Alloc } {
+  let mut nfa = nfa_new()
+  let frag = nfa_regex(inout nfa, pat)
+  let fsm = nfa_compile(nfa, frag)
+  nfa_free(move nfa)
+  fsm
+}
+
+// ---- Layer 4: JSON Schema Validation, PDA Generic JSON Object, and Schema Compiler ----
+
+// Validation error codes
+fn SCHEMA_OK() -> u64 { 0 }
+fn SCHEMA_ERR_NOT_OBJECT() -> u64 { 1 }
+fn SCHEMA_ERR_INVALID_TYPE() -> u64 { 2 }
+fn SCHEMA_ERR_UNSATISFIABLE() -> u64 { 3 }
+fn SCHEMA_ERR_SYNTAX() -> u64 { 4 }
+
+struct SchemaError {
+  ok: bool,
+  code: u64,
+  bad_start: usize,
+  bad_len: usize,
+  is_req_prop: bool,
+}
+
+fn schema_err_ok() -> SchemaError {
+  SchemaError { ok: true, code: SCHEMA_OK(), bad_start: 0, bad_len: 0, is_req_prop: false }
+}
+
+fn schema_err_make(code: u64, bad_start: usize, bad_len: usize, is_req_prop: bool) -> SchemaError {
+  SchemaError { ok: false, code: code, bad_start: bad_start, bad_len: bad_len, is_req_prop: is_req_prop }
+}
+
+// Skip one complete JSON value starting at `pos`, returning byte offset just past it.
+fn schema_skip_value(xs: Slice<u8>, pos: usize) -> usize {
+  let mut i = json_skip_ws(xs, pos)
+  if i >= xs.len {
+    return xs.len
+  }
+  let b = xs[i]
+  if b == b'"' {
+    let end = json_scan_string_end(xs, i)
+    if end < xs.len {
+      return end + 1
+    }
+    return xs.len
+  }
+  if b == b'{' || b == b'[' {
+    let mut depth: usize = 1
+    i = i + 1
+    while i < xs.len && depth > 0 {
+      let c = xs[i]
+      if c == b'"' {
+        let end = json_scan_string_end(xs, i)
+        if end >= xs.len {
+          return xs.len
+        }
+        i = end + 1
+        continue
+      }
+      if c == b'{' || c == b'[' {
+        depth = depth + 1
+      } else if c == b'}' || c == b']' {
+        depth = depth - 1
+      }
+      i = i + 1
+    }
+    return i
+  }
+  // Primitive: number, true, false, null
+  while i < xs.len {
+    let c = xs[i]
+    if c == b',' || c == b'}' || c == b']' || json_is_ws(c) {
+      break
+    }
+    i = i + 1
+  }
+  i
+}
+
+// Find a top-level key inside the JSON object whose `{` is at `obj_pos`.
+// Returns byte offset of its value, or `xs.len` if absent.
+fn schema_obj_find_key(xs: Slice<u8>, obj_pos: usize, key: Slice<u8>) -> usize {
+  let mut i = json_skip_ws(xs, obj_pos)
+  if i >= xs.len {
+    return xs.len
+  }
+  if xs[i] != b'{' {
+    return xs.len
+  }
+  i = json_skip_ws(xs, i + 1)
+  while i < xs.len {
+    if xs[i] == b'}' {
+      return xs.len
+    }
+    if xs[i] != b'"' {
+      return xs.len
+    }
+    let k_end = json_scan_string_end(xs, i)
+    if k_end >= xs.len {
+      return xs.len
+    }
+    let k_slice = slice_sub(xs, i + 1, k_end)
+    let after_k = json_skip_ws(xs, k_end + 1)
+    if after_k >= xs.len {
+      return xs.len
+    }
+    if xs[after_k] != b':' {
+      return xs.len
+    }
+    let val_pos = json_skip_ws(xs, after_k + 1)
+    if slice_eq(k_slice, key) {
+      return val_pos
+    }
+    let val_end = schema_skip_value(xs, val_pos)
+    i = json_skip_ws(xs, val_end)
+    if i < xs.len {
+      if xs[i] == b',' {
+        i = json_skip_ws(xs, i + 1)
+      }
+    }
+  }
+  xs.len
+}
+
+// Extract the raw slice contents of a JSON string starting at `pos` (pointing at `"`).
+fn schema_read_string(xs: Slice<u8>, pos: usize) -> Slice<u8> {
+  let i = json_skip_ws(xs, pos)
+  if i >= xs.len {
+    return ""
+  }
+  if xs[i] != b'"' {
+    return ""
+  }
+  let end = json_scan_string_end(xs, i)
+  if end >= xs.len {
+    return ""
+  }
+  slice_sub(xs, i + 1, end)
+}
+
+fn schema_is_literal(xs: Slice<u8>, pos: usize, lit: Slice<u8>) -> bool {
+  let i = json_skip_ws(xs, pos)
+  if i >= xs.len {
+    return false
+  }
+  let end = schema_skip_value(xs, i)
+  slice_eq(slice_sub(xs, i, end), lit)
+}
+
+fn schema_is_valid_type_name(s: Slice<u8>) -> bool {
+  slice_eq(s, "object") ||
+    slice_eq(s, "array") ||
+    slice_eq(s, "string") ||
+    slice_eq(s, "integer") ||
+    slice_eq(s, "number") ||
+    slice_eq(s, "boolean") ||
+    slice_eq(s, "null")
+}
+
+// Check if `key` appears in a JSON string array starting at `arr_pos` (`["a", "b"]`).
+fn schema_array_contains_str(xs: Slice<u8>, arr_pos: usize, key: Slice<u8>) -> bool {
+  let mut i = json_skip_ws(xs, arr_pos)
+  if i >= xs.len || slice_at(xs, i) != b'[' {
+    return false
+  }
+  i = json_skip_ws(xs, i + 1)
+  while i < xs.len {
+    if slice_at(xs, i) == b']' {
+      return false
+    }
+    if slice_at(xs, i) == b'"' {
+      let end = json_scan_string_end(xs, i)
+      if end >= xs.len {
+        return false
+      }
+      if slice_eq(slice_sub(xs, i + 1, end), key) {
+        return true
+      }
+      i = json_skip_ws(xs, end + 1)
+    } else {
+      i = json_skip_ws(xs, schema_skip_value(xs, i))
+    }
+    if i < xs.len && slice_at(xs, i) == b',' {
+      i = json_skip_ws(xs, i + 1)
+    }
+  }
+  false
+}
+
+struct JsonI64 {
+  val: i64,
+  next_pos: usize,
+  ok: bool,
+}
+
+fn schema_parse_i64(xs: Slice<u8>, pos: usize) -> JsonI64 {
+  let mut i = json_skip_ws(xs, pos)
+  let mut neg = false
+  if i < xs.len && slice_at(xs, i) == b'-' {
+    neg = true
+    i = i + 1
+  }
+  let u = json_parse_u64(xs, i)
+  if !u.ok {
+    return JsonI64 { val: 0, next_pos: pos, ok: false }
+  }
+  let v: i64 = u.val
+  if neg {
+    return JsonI64 { val: 0 - v, next_pos: u.next_pos, ok: true }
+  }
+  JsonI64 { val: v, next_pos: u.next_pos, ok: true }
+}
+
+// Recursively validate a JSON Schema node at `node_pos`.
+fn schema_validate_node(xs: Slice<u8>, node_pos: usize, depth: usize) -> SchemaError {
+  if depth > 64 {
+    return schema_err_ok()
+  }
+  let p = json_skip_ws(xs, node_pos)
+  if p >= xs.len {
+    return schema_err_make(SCHEMA_ERR_SYNTAX(), p, 0, false)
+  }
+  // Boolean subschemas: `true` is always valid, `false` is unsatisfiable
+  if schema_is_literal(xs, p, "true") {
+    return schema_err_ok()
+  }
+  if schema_is_literal(xs, p, "false") {
+    return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), p, 5, false)
+  }
+  if slice_at(xs, p) != b'{' {
+    return schema_err_make(SCHEMA_ERR_NOT_OBJECT(), p, 0, false)
+  }
+
+  // Validate `"type"` if present
+  let type_pos = schema_obj_find_key(xs, p, "type")
+  if type_pos < xs.len {
+    if slice_at(xs, type_pos) == b'"' {
+      let tend = json_scan_string_end(xs, type_pos)
+      if tend >= xs.len {
+        return schema_err_make(SCHEMA_ERR_SYNTAX(), type_pos, 0, false)
+      }
+      let tname = slice_sub(xs, type_pos + 1, tend)
+      if !schema_is_valid_type_name(tname) {
+        return schema_err_make(SCHEMA_ERR_INVALID_TYPE(), type_pos + 1, tend - (type_pos + 1), false)
+      }
+    } else if slice_at(xs, type_pos) == b'[' {
+      let mut i = json_skip_ws(xs, type_pos + 1)
+      let mut count: usize = 0
+      while i < xs.len && slice_at(xs, i) != b']' {
+        if slice_at(xs, i) != b'"' {
+          let ve = schema_skip_value(xs, i)
+          return schema_err_make(SCHEMA_ERR_INVALID_TYPE(), i, ve - i, false)
+        }
+        let tend = json_scan_string_end(xs, i)
+        if tend >= xs.len {
+          return schema_err_make(SCHEMA_ERR_SYNTAX(), i, 0, false)
+        }
+        let tname = slice_sub(xs, i + 1, tend)
+        if !schema_is_valid_type_name(tname) {
+          return schema_err_make(SCHEMA_ERR_INVALID_TYPE(), i + 1, tend - (i + 1), false)
+        }
+        count = count + 1
+        i = json_skip_ws(xs, tend + 1)
+        if i < xs.len && slice_at(xs, i) == b',' {
+          i = json_skip_ws(xs, i + 1)
+        }
+      }
+      if count == 0 {
+        return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), type_pos, 2, false)
+      }
+    } else {
+      let ve = schema_skip_value(xs, type_pos)
+      return schema_err_make(SCHEMA_ERR_INVALID_TYPE(), type_pos, ve - type_pos, false)
+    }
+  }
+
+  // Validate `"enum"` if present (must be non-empty array)
+  let enum_pos = schema_obj_find_key(xs, p, "enum")
+  if enum_pos < xs.len {
+    if slice_at(xs, enum_pos) != b'[' {
+      return schema_err_make(SCHEMA_ERR_SYNTAX(), enum_pos, 0, false)
+    }
+    let inner = json_skip_ws(xs, enum_pos + 1)
+    if inner < xs.len && slice_at(xs, inner) == b']' {
+      return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), enum_pos, 2, false)
+    }
+  }
+
+  // Validate `"minItems"` <= `"maxItems"`
+  let min_items_pos = schema_obj_find_key(xs, p, "minItems")
+  let max_items_pos = schema_obj_find_key(xs, p, "maxItems")
+  let mut min_items_val: u64 = 0
+  if min_items_pos < xs.len {
+    let mp = json_parse_u64(xs, min_items_pos)
+    if mp.ok {
+      min_items_val = mp.val
+    }
+  }
+  if max_items_pos < xs.len {
+    let xp = json_parse_u64(xs, max_items_pos)
+    if xp.ok && min_items_val > xp.val {
+      return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), min_items_pos, 0, false)
+    }
+  }
+
+  // Validate `"minimum"` <= `"maximum"`
+  let min_pos = schema_obj_find_key(xs, p, "minimum")
+  let max_pos = schema_obj_find_key(xs, p, "maximum")
+  if min_pos < xs.len && max_pos < xs.len {
+    let lo = schema_parse_i64(xs, min_pos)
+    let hi = schema_parse_i64(xs, max_pos)
+    if lo.ok && hi.ok && lo.val > hi.val {
+      return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), min_pos, 0, false)
+    }
+  }
+
+  // Validate `"items"` if present
+  let items_pos = schema_obj_find_key(xs, p, "items")
+  if items_pos < xs.len {
+    if schema_is_literal(xs, items_pos, "false") {
+      if min_items_val > 0 {
+        return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), items_pos, 5, false)
+      }
+    } else if !schema_is_literal(xs, items_pos, "true") {
+      let ie = schema_validate_node(xs, items_pos, depth + 1)
+      if !ie.ok {
+        return ie
+      }
+    }
+  }
+
+  // Validate `"anyOf"` / `"oneOf"` if present
+  let anyof_pos = schema_obj_find_key(xs, p, "anyOf")
+  if anyof_pos < xs.len {
+    if slice_at(xs, anyof_pos) != b'[' {
+      return schema_err_make(SCHEMA_ERR_SYNTAX(), anyof_pos, 0, false)
+    }
+    let mut i = json_skip_ws(xs, anyof_pos + 1)
+    let mut sat_count: usize = 0
+    while i < xs.len && slice_at(xs, i) != b']' {
+      let be = schema_validate_node(xs, i, depth + 1)
+      if be.ok {
+        sat_count = sat_count + 1
+      } else if be.code != SCHEMA_ERR_UNSATISFIABLE() {
+        return be
+      }
+      i = json_skip_ws(xs, schema_skip_value(xs, i))
+      if i < xs.len && slice_at(xs, i) == b',' {
+        i = json_skip_ws(xs, i + 1)
+      }
+    }
+    if sat_count == 0 {
+      return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), anyof_pos, 0, false)
+    }
+  }
+
+  let oneof_pos = schema_obj_find_key(xs, p, "oneOf")
+  if oneof_pos < xs.len {
+    if slice_at(xs, oneof_pos) != b'[' {
+      return schema_err_make(SCHEMA_ERR_SYNTAX(), oneof_pos, 0, false)
+    }
+    let mut i = json_skip_ws(xs, oneof_pos + 1)
+    let mut sat_count: usize = 0
+    while i < xs.len && slice_at(xs, i) != b']' {
+      let be = schema_validate_node(xs, i, depth + 1)
+      if be.ok {
+        sat_count = sat_count + 1
+      } else if be.code != SCHEMA_ERR_UNSATISFIABLE() {
+        return be
+      }
+      i = json_skip_ws(xs, schema_skip_value(xs, i))
+      if i < xs.len && slice_at(xs, i) == b',' {
+        i = json_skip_ws(xs, i + 1)
+      }
+    }
+    if sat_count == 0 {
+      return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), oneof_pos, 0, false)
+    }
+  }
+
+  // Validate `"properties"`, `"required"`, and `"additionalProperties"`
+  let props_pos = schema_obj_find_key(xs, p, "properties")
+  let req_pos = schema_obj_find_key(xs, p, "required")
+  let addl_pos = schema_obj_find_key(xs, p, "additionalProperties")
+  let addl_is_false = addl_pos < xs.len && schema_is_literal(xs, addl_pos, "false")
+
+  if addl_pos < xs.len && slice_at(xs, addl_pos) == b'{' {
+    let ae = schema_validate_node(xs, addl_pos, depth + 1)
+    if !ae.ok && ae.code != SCHEMA_ERR_UNSATISFIABLE() {
+      return ae
+    }
+  }
+
+  // Check every entry in `"properties"`
+  if props_pos < xs.len && slice_at(xs, props_pos) == b'{' {
+    let mut i = json_skip_ws(xs, props_pos + 1)
+    while i < xs.len && slice_at(xs, i) != b'}' {
+      if slice_at(xs, i) != b'"' {
+        break
+      }
+      let k_end = json_scan_string_end(xs, i)
+      if k_end >= xs.len {
+        return schema_err_make(SCHEMA_ERR_SYNTAX(), i, 0, false)
+      }
+      let k_start = i + 1
+      let k_slice = slice_sub(xs, k_start, k_end)
+      let after_k = json_skip_ws(xs, k_end + 1)
+      if after_k >= xs.len || slice_at(xs, after_k) != b':' {
+        return schema_err_make(SCHEMA_ERR_SYNTAX(), after_k, 0, false)
+      }
+      let val_pos = json_skip_ws(xs, after_k + 1)
+      let is_req = req_pos < xs.len && schema_array_contains_str(xs, req_pos, k_slice)
+      let pe = schema_validate_node(xs, val_pos, depth + 1)
+      if !pe.ok {
+        if pe.code == SCHEMA_ERR_UNSATISFIABLE() {
+          if is_req {
+            return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), k_start, k_end - k_start, true)
+          }
+          // Optional property with `false` schema simply cannot be emitted -> still satisfiable!
+        } else {
+          return pe
+        }
+      }
+      i = json_skip_ws(xs, schema_skip_value(xs, val_pos))
+      if i < xs.len && slice_at(xs, i) == b',' {
+        i = json_skip_ws(xs, i + 1)
+      }
+    }
+  }
+
+  // Check if any required property is missing from `"properties"` while `"additionalProperties": false`
+  if req_pos < xs.len && slice_at(xs, req_pos) == b'[' && addl_is_false {
+    let mut i = json_skip_ws(xs, req_pos + 1)
+    while i < xs.len && slice_at(xs, i) != b']' {
+      if slice_at(xs, i) == b'"' {
+        let k_end = json_scan_string_end(xs, i)
+        if k_end >= xs.len {
+          return schema_err_make(SCHEMA_ERR_SYNTAX(), i, 0, false)
+        }
+        let k_start = i + 1
+        let k_slice = slice_sub(xs, k_start, k_end)
+        let mut found = false
+        if props_pos < xs.len && slice_at(xs, props_pos) == b'{' {
+          found = schema_obj_find_key(xs, props_pos, k_slice) < xs.len
+        }
+        if !found {
+          return schema_err_make(SCHEMA_ERR_UNSATISFIABLE(), k_start, k_end - k_start, true)
+        }
+        i = json_skip_ws(xs, k_end + 1)
+      } else {
+        i = json_skip_ws(xs, schema_skip_value(xs, i))
+      }
+      if i < xs.len && slice_at(xs, i) == b',' {
+        i = json_skip_ws(xs, i + 1)
+      }
+    }
+  }
+
+  schema_err_ok()
+}
+
+// Validate a top-level JSON Schema (must be a JSON object `{...}`).
+fn schema_validate(schema: Slice<u8>) -> SchemaError {
+  let p = json_skip_ws(schema, 0)
+  if p >= schema.len || slice_at(schema, p) != b'{' {
+    return schema_err_make(SCHEMA_ERR_NOT_OBJECT(), p, 0, false)
+  }
+  schema_validate_node(schema, p, 0)
+}
+
+// ---- Unbounded Deterministic PDA for Generic JSON Object (`{"type": "object"}`) ----
+
+fn fsm_pda_add_lit_chain(inout f: GrammarFsm, from_st: u32, s: Slice<u8>, to_st: u32) with { Alloc } {
+  if s.len == 0 {
+    return
+  }
+  let mut cur = from_st
+  let mut i: usize = 0
+  while i + 1 < s.len {
+    let mid = fsm_add_state(inout f, false)
+    fsm_add_byte(inout f, cur, slice_at(s, i), mid)
+    cur = mid
+    i = i + 1
+  }
+  fsm_add_byte(inout f, cur, slice_at(s, s.len - 1), to_st)
+}
+
+fn fsm_pda_add_hex(inout f: GrammarFsm, from_st: u32, to_st: u32) with { Alloc } {
+  fsm_add_range(inout f, from_st, b'0', b'9', to_st)
+  fsm_add_range(inout f, from_st, b'a', b'f', to_st)
+  fsm_add_range(inout f, from_st, b'A', b'F', to_st)
+}
+
+// Build a JSON string body DFA inside `f`: starting right after opening `"`, transitions to `done_st` on closing `"`.
+fn fsm_pda_add_string_body(inout f: GrammarFsm, done_st: u32) -> u32 with { Alloc } {
+  let body = fsm_add_state(inout f, false)
+  let esc = fsm_add_state(inout f, false)
+  let u1 = fsm_add_state(inout f, false)
+  let u2 = fsm_add_state(inout f, false)
+  let u3 = fsm_add_state(inout f, false)
+  let u4 = fsm_add_state(inout f, false)
+
+  fsm_add_range(inout f, body, 0x20, 0x21, body)
+  fsm_add_range(inout f, body, 0x23, 0x5B, body)
+  fsm_add_range(inout f, body, 0x5D, 0xFF, body)
+  fsm_add_byte(inout f, body, b'"', done_st)
+  fsm_add_byte(inout f, body, b'\\', esc)
+
+  fsm_add_byte(inout f, esc, b'"', body)
+  fsm_add_byte(inout f, esc, b'\\', body)
+  fsm_add_byte(inout f, esc, b'/', body)
+  fsm_add_byte(inout f, esc, b'b', body)
+  fsm_add_byte(inout f, esc, b'f', body)
+  fsm_add_byte(inout f, esc, b'n', body)
+  fsm_add_byte(inout f, esc, b'r', body)
+  fsm_add_byte(inout f, esc, b't', body)
+  fsm_add_byte(inout f, esc, b'u', u1)
+  fsm_pda_add_hex(inout f, u1, u2)
+  fsm_pda_add_hex(inout f, u2, u3)
+  fsm_pda_add_hex(inout f, u3, u4)
+  fsm_pda_add_hex(inout f, u4, body)
+  body
+}
+
+// Add transitions from `val_entry` (and optional `extra_entry` if != dead) for any JSON value
+// inside a container whose closing delimiter is `close_byte` (`}` or `]`), whose post-value state
+// is `after_st`, and whose separator first byte goes to `sep_after_first`.
+fn fsm_pda_wire_value(
+  inout f: GrammarFsm,
+  val_entry: u32,
+  extra_entry: u32,
+  after_st: u32,
+  close_byte: u8,
+  sep_first_byte: u8,
+  sep_after_first: u32,
+  obj_first: u32,
+  arr_first: u32
+) with { Alloc } {
+  let dead = fsm_dead()
+  let any_ret = dead
+
+  // Nested object `{` and array `[`
+  fsm_add_push_range(inout f, val_entry, b'{', b'{', obj_first, after_st)
+  fsm_add_push_range(inout f, val_entry, b'[', b'[', arr_first, after_st)
+  if extra_entry != dead {
+    fsm_add_push_range(inout f, extra_entry, b'{', b'{', obj_first, after_st)
+    fsm_add_push_range(inout f, extra_entry, b'[', b'[', arr_first, after_st)
+  }
+
+  // String
+  let str_body = fsm_pda_add_string_body(inout f, after_st)
+  fsm_add_byte(inout f, val_entry, b'"', str_body)
+  if extra_entry != dead {
+    fsm_add_byte(inout f, extra_entry, b'"', str_body)
+  }
+
+  // true / false / null
+  let t1 = fsm_add_state(inout f, false)
+  fsm_pda_add_lit_chain(inout f, t1, "rue", after_st)
+  fsm_add_byte(inout f, val_entry, b't', t1)
+  if extra_entry != dead {
+    fsm_add_byte(inout f, extra_entry, b't', t1)
+  }
+
+  let f1 = fsm_add_state(inout f, false)
+  fsm_pda_add_lit_chain(inout f, f1, "alse", after_st)
+  fsm_add_byte(inout f, val_entry, b'f', f1)
+  if extra_entry != dead {
+    fsm_add_byte(inout f, extra_entry, b'f', f1)
+  }
+
+  let n1 = fsm_add_state(inout f, false)
+  fsm_pda_add_lit_chain(inout f, n1, "ull", after_st)
+  fsm_add_byte(inout f, val_entry, b'n', n1)
+  if extra_entry != dead {
+    fsm_add_byte(inout f, extra_entry, b'n', n1)
+  }
+
+  // Number (RFC 8259): terminates on `close_byte` (pop) or `sep_first_byte` -> `sep_after_first`
+  let num_neg = fsm_add_state(inout f, false)
+  let num_zero = fsm_add_state(inout f, false)
+  let num_int = fsm_add_state(inout f, false)
+  let num_dot = fsm_add_state(inout f, false)
+  let num_frac = fsm_add_state(inout f, false)
+  let num_e = fsm_add_state(inout f, false)
+  let num_esign = fsm_add_state(inout f, false)
+  let num_exp = fsm_add_state(inout f, false)
+
+  fsm_add_byte(inout f, val_entry, b'-', num_neg)
+  fsm_add_byte(inout f, val_entry, b'0', num_zero)
+  fsm_add_range(inout f, val_entry, b'1', b'9', num_int)
+  if extra_entry != dead {
+    fsm_add_byte(inout f, extra_entry, b'-', num_neg)
+    fsm_add_byte(inout f, extra_entry, b'0', num_zero)
+    fsm_add_range(inout f, extra_entry, b'1', b'9', num_int)
+  }
+
+  fsm_add_byte(inout f, num_neg, b'0', num_zero)
+  fsm_add_range(inout f, num_neg, b'1', b'9', num_int)
+
+  // num_zero: '.', 'e', 'E', close, sep
+  fsm_add_byte(inout f, num_zero, b'.', num_dot)
+  fsm_add_byte(inout f, num_zero, b'e', num_e)
+  fsm_add_byte(inout f, num_zero, b'E', num_e)
+  fsm_add_pop_range(inout f, num_zero, close_byte, close_byte, any_ret)
+  fsm_add_byte(inout f, num_zero, sep_first_byte, sep_after_first)
+
+  // num_int: '0'..'9', '.', 'e', 'E', close, sep
+  fsm_add_range(inout f, num_int, b'0', b'9', num_int)
+  fsm_add_byte(inout f, num_int, b'.', num_dot)
+  fsm_add_byte(inout f, num_int, b'e', num_e)
+  fsm_add_byte(inout f, num_int, b'E', num_e)
+  fsm_add_pop_range(inout f, num_int, close_byte, close_byte, any_ret)
+  fsm_add_byte(inout f, num_int, sep_first_byte, sep_after_first)
+
+  // num_dot -> '0'..'9' -> num_frac
+  fsm_add_range(inout f, num_dot, b'0', b'9', num_frac)
+
+  // num_frac: '0'..'9', 'e', 'E', close, sep
+  fsm_add_range(inout f, num_frac, b'0', b'9', num_frac)
+  fsm_add_byte(inout f, num_frac, b'e', num_e)
+  fsm_add_byte(inout f, num_frac, b'E', num_e)
+  fsm_add_pop_range(inout f, num_frac, close_byte, close_byte, any_ret)
+  fsm_add_byte(inout f, num_frac, sep_first_byte, sep_after_first)
+
+  // num_e -> '+', '-' -> num_esign; '0'..'9' -> num_exp
+  fsm_add_byte(inout f, num_e, b'+', num_esign)
+  fsm_add_byte(inout f, num_e, b'-', num_esign)
+  fsm_add_range(inout f, num_e, b'0', b'9', num_exp)
+  fsm_add_range(inout f, num_esign, b'0', b'9', num_exp)
+
+  // num_exp: '0'..'9', close, sep
+  fsm_add_range(inout f, num_exp, b'0', b'9', num_exp)
+  fsm_add_pop_range(inout f, num_exp, close_byte, close_byte, any_ret)
+  fsm_add_byte(inout f, num_exp, sep_first_byte, sep_after_first)
+}
+
+fn default_sep(s: Slice<u8>, fallback: Slice<u8>) -> Slice<u8> {
+  if s.len == 0 {
+    return fallback
+  }
+  s
+}
+
+// Deterministic PDA for arbitrary valid JSON objects (`response_format: {"type": "json_object"}`),
+// supporting arbitrary nesting depth of objects and arrays with exact separators (`": "`, `", "`).
+fn fsm_json_object_pda(key_sep: Slice<u8>, item_sep: Slice<u8>) -> GrammarFsm with { Alloc } {
+  let ksep = default_sep(key_sep, ": ")
+  let isep = default_sep(item_sep, ", ")
+
+  let mut f = fsm_new()
+  let dead = fsm_dead()
+  let any_ret = dead
+
+  let st_accept = fsm_add_state(inout f, true)
+  let st_obj_first = fsm_add_state(inout f, false)
+  let st_obj_next_key = fsm_add_state(inout f, false)
+  let st_obj_key_done = fsm_add_state(inout f, false)
+  let st_obj_val = fsm_add_state(inout f, false)
+  let st_obj_after = fsm_add_state(inout f, false)
+
+  let st_arr_first = fsm_add_state(inout f, false)
+  let st_arr_next = fsm_add_state(inout f, false)
+  let st_arr_after = fsm_add_state(inout f, false)
+
+  // Root state 0: '{' pushes st_accept and enters st_obj_first
+  fsm_add_push_range(inout f, 0, b'{', b'{', st_obj_first, st_accept)
+
+  // Object separator after first byte
+  let mut obj_sep_after_first = st_obj_next_key
+  if isep.len > 1 {
+    obj_sep_after_first = fsm_add_state(inout f, false)
+    fsm_pda_add_lit_chain(inout f, obj_sep_after_first, slice_sub(isep, 1, isep.len), st_obj_next_key)
+  }
+
+  // Array separator after first byte
+  let mut arr_sep_after_first = st_arr_next
+  if isep.len > 1 {
+    arr_sep_after_first = fsm_add_state(inout f, false)
+    fsm_pda_add_lit_chain(inout f, arr_sep_after_first, slice_sub(isep, 1, isep.len), st_arr_next)
+  }
+
+  // Object key string -> key_sep -> st_obj_val
+  let key_body = fsm_pda_add_string_body(inout f, st_obj_key_done)
+  fsm_add_byte(inout f, st_obj_first, b'"', key_body)
+  fsm_add_pop_range(inout f, st_obj_first, b'}', b'}', any_ret)
+  fsm_add_byte(inout f, st_obj_next_key, b'"', key_body)
+  fsm_pda_add_lit_chain(inout f, st_obj_key_done, ksep, st_obj_val)
+
+  // Object after value: '}' pops, item_sep[0] -> obj_sep_after_first
+  let isep0 = slice_at(isep, 0)
+  fsm_add_pop_range(inout f, st_obj_after, b'}', b'}', any_ret)
+  fsm_add_byte(inout f, st_obj_after, isep0, obj_sep_after_first)
+
+  // Array first & after: ']' pops, item_sep[0] -> arr_sep_after_first
+  fsm_add_pop_range(inout f, st_arr_first, b']', b']', any_ret)
+  fsm_add_pop_range(inout f, st_arr_after, b']', b']', any_ret)
+  fsm_add_byte(inout f, st_arr_after, isep0, arr_sep_after_first)
+
+  // Wire full JSON value transitions for object values and array elements
+  fsm_pda_wire_value(inout f, st_obj_val, dead, st_obj_after, b'}', isep0, obj_sep_after_first, st_obj_first, st_arr_first)
+  fsm_pda_wire_value(inout f, st_arr_next, st_arr_first, st_arr_after, b']', isep0, arr_sep_after_first, st_obj_first, st_arr_first)
+
+  f
+}
+
+// ---- Bounded-depth Generic JSON Value & Object NFA (for nested generic objects/arrays inside schemas) ----
+
+fn nfa_json_ws(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  nfa_add_range_edge(inout nfa, s, b' ', b' ', e)
+  nfa_add_range_edge(inout nfa, s, b'\t', b'\t', e)
+  nfa_add_range_edge(inout nfa, s, b'\n', b'\n', e)
+  nfa_add_range_edge(inout nfa, s, b'\r', b'\r', e)
+  let ws_char = NfaFrag { start: s, end: e }
+  nfa_star(inout nfa, ws_char)
+}
+
+fn nfa_sep_with_ws(inout nfa: RegexNfa, sep: Slice<u8>, ws_flex: bool) -> NfaFrag with { Alloc } {
+  if !ws_flex {
+    return nfa_lit(inout nfa, sep)
+  }
+  // When whitespace_flexible is true, allow optional whitespace around trimmed separator (e.g. `,` or `:`)
+  let mut start: usize = 0
+  let mut end: usize = sep.len
+  while start < end && json_is_ws(slice_at(sep, start)) {
+    start = start + 1
+  }
+  while end > start && json_is_ws(slice_at(sep, end - 1)) {
+    end = end - 1
+  }
+  let w1 = nfa_json_ws(inout nfa)
+  let core = nfa_lit(inout nfa, slice_sub(sep, start, end))
+  let w2 = nfa_json_ws(inout nfa)
+  let c1 = nfa_seq(inout nfa, w1, core)
+  nfa_seq(inout nfa, c1, w2)
+}
+
+fn nfa_json_primitive(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  let s = nfa_json_string(inout nfa)
+  let n = nfa_json_number(inout nfa)
+  let b = nfa_json_bool(inout nfa)
+  let u = nfa_json_null(inout nfa)
+  let a1 = nfa_alt(inout nfa, s, n)
+  let a2 = nfa_alt(inout nfa, b, u)
+  nfa_alt(inout nfa, a1, a2)
+}
+
+fn nfa_json_generic_value(
+  inout nfa: RegexNfa,
+  depth: usize,
+  key_sep: Slice<u8>,
+  item_sep: Slice<u8>,
+  ws_flex: bool
+) -> NfaFrag with { Alloc } {
+  let prim = nfa_json_primitive(inout nfa)
+  if depth == 0 {
+    return prim
+  }
+  // Nested array
+  let elem = nfa_json_generic_value(inout nfa, depth - 1, key_sep, item_sep, ws_flex)
+  let arr = nfa_json_array(inout nfa, elem, item_sep)
+  // Nested object
+  let obj = nfa_json_generic_object(inout nfa, depth - 1, key_sep, item_sep, ws_flex)
+  let a1 = nfa_alt(inout nfa, prim, arr)
+  nfa_alt(inout nfa, a1, obj)
+}
+
+fn nfa_json_generic_object(
+  inout nfa: RegexNfa,
+  depth: usize,
+  key_sep: Slice<u8>,
+  item_sep: Slice<u8>,
+  ws_flex: bool
+) -> NfaFrag with { Alloc } {
+  let lb = nfa_byte(inout nfa, b'{')
+  let rb = nfa_byte(inout nfa, b'}')
+  let k = nfa_json_string(inout nfa)
+  let ks = nfa_sep_with_ws(inout nfa, key_sep, ws_flex)
+  let v = nfa_json_generic_value(inout nfa, depth, key_sep, item_sep, ws_flex)
+  let kv1 = nfa_seq(inout nfa, k, ks)
+  let kv = nfa_seq(inout nfa, kv1, v)
+
+  let s = nfa_add_state(inout nfa)
+  let e = nfa_add_state(inout nfa)
+  let isep = nfa_sep_with_ws(inout nfa, item_sep, ws_flex)
+  nfa_add_eps(inout nfa, s, e)
+  nfa_add_eps(inout nfa, s, kv.start)
+  nfa_add_eps(inout nfa, kv.end, e)
+  nfa_add_eps(inout nfa, kv.end, isep.start)
+  nfa_add_eps(inout nfa, isep.end, kv.start)
+  let mid = NfaFrag { start: s, end: e }
+  let tail = nfa_seq(inout nfa, mid, rb)
+  nfa_seq(inout nfa, lb, tail)
+}
+
+// Compile non-negative integer `0 | [1-9][0-9]*`
+fn nfa_json_uint(inout nfa: RegexNfa) -> NfaFrag with { Alloc } {
+  let zero = nfa_byte(inout nfa, b'0')
+  let nz_lead = nfa_range(inout nfa, b'1', b'9')
+  let d09 = nfa_range(inout nfa, b'0', b'9')
+  let rest_dig = nfa_star(inout nfa, d09)
+  let nonzero = nfa_seq(inout nfa, nz_lead, rest_dig)
+  nfa_alt(inout nfa, zero, nonzero)
+}
+
+// Emit literal integer string for `val` into `nfa`
+fn nfa_int_literal(inout nfa: RegexNfa, val: i64) -> NfaFrag with { Alloc } {
+  let mut buf = bytes_new()
+  let mut v = val
+  if v < 0 {
+    bytes_push(inout buf, b'-')
+    v = 0 - v
+  }
+  if v == 0 {
+    bytes_push(inout buf, b'0')
+  } else {
+    let mut rev = bytes_new()
+    while v > 0 {
+      let rem: u8 = v % 10
+      bytes_push(inout rev, b'0' + rem)
+      v = v / 10
+    }
+    let mut k = rev.len
+    while k > 0 {
+      k = k - 1
+      bytes_push(inout buf, bytes_get(rev, k))
+    }
+    bytes_free(move rev)
+  }
+  let frag = nfa_lit(inout nfa, bytes_as_slice(buf))
+  bytes_free(move buf)
+  frag
+}
+
+// Compile a JSON `"enum": [v1, v2, ...]` array at `arr_pos` into an alternation NfaFrag.
+fn schema_compile_enum(inout nfa: RegexNfa, xs: Slice<u8>, arr_pos: usize) -> NfaFrag with { Alloc } {
+  let mut i = json_skip_ws(xs, arr_pos)
+  if i >= xs.len {
+    return nfa_empty(inout nfa)
+  }
+  if xs[i] != b'[' {
+    return nfa_empty(inout nfa)
+  }
+  i = json_skip_ws(xs, i + 1)
+  let mut has_any = false
+  let mut acc = NfaFrag { start: 0, end: 0 }
+  while i < xs.len {
+    if xs[i] == b']' {
+      break
+    }
+    let val_end = schema_skip_value(xs, i)
+    let raw_val = slice_sub(xs, i, val_end)
+    let choice = nfa_lit(inout nfa, raw_val)
+    if !has_any {
+      acc.start = choice.start
+      acc.end = choice.end
+      has_any = true
+    } else {
+      let next_acc = nfa_alt(inout nfa, acc, choice)
+      acc.start = next_acc.start
+      acc.end = next_acc.end
+    }
+    i = json_skip_ws(xs, val_end)
+    if i < xs.len {
+      if xs[i] == b',' {
+        i = json_skip_ws(xs, i + 1)
+      }
+    }
+  }
+  if !has_any {
+    return nfa_empty(inout nfa)
+  }
+  acc
+}
+
+fn schema_compile_by_type_name(
+  inout nfa: RegexNfa,
+  xs: Slice<u8>,
+  obj_pos: usize,
+  tname: Slice<u8>,
+  key_sep: Slice<u8>,
+  item_sep: Slice<u8>,
+  ws_flex: bool
+) -> NfaFrag with { Alloc } {
+  if slice_eq(tname, "boolean") {
+    return nfa_json_bool(inout nfa)
+  }
+  if slice_eq(tname, "integer") {
+    let min_pos = schema_obj_find_key(xs, obj_pos, "minimum")
+    let max_pos = schema_obj_find_key(xs, obj_pos, "maximum")
+    if min_pos < xs.len && max_pos < xs.len {
+      let lo = schema_parse_i64(xs, min_pos)
+      let hi = schema_parse_i64(xs, max_pos)
+      if lo.ok && hi.ok && hi.val >= lo.val && (hi.val - lo.val) <= 100 {
+        let mut v = lo.val
+        let mut acc = nfa_int_literal(inout nfa, v)
+        v = v + 1
+        while v <= hi.val {
+          let lit = nfa_int_literal(inout nfa, v)
+          let nxt = nfa_alt(inout nfa, acc, lit)
+          acc.start = nxt.start
+          acc.end = nxt.end
+          v = v + 1
+        }
+        return acc
+      }
+    }
+    if min_pos < xs.len {
+      let lo = schema_parse_i64(xs, min_pos)
+      if lo.ok && lo.val >= 0 {
+        return nfa_json_uint(inout nfa)
+      }
+    }
+    return nfa_json_int(inout nfa)
+  }
+  if slice_eq(tname, "number") {
+    return nfa_json_number(inout nfa)
+  }
+  if slice_eq(tname, "null") {
+    return nfa_json_null(inout nfa)
+  }
+  if slice_eq(tname, "string") {
+    let pat_pos = schema_obj_find_key(xs, obj_pos, "pattern")
+    if pat_pos < xs.len {
+      let pat = schema_read_string(xs, pat_pos)
+      let inner = nfa_regex(inout nfa, pat)
+      return nfa_json_regex_string(inout nfa, inner)
+    }
+    return nfa_json_string(inout nfa)
+  }
+  if slice_eq(tname, "array") {
+    let items_pos = schema_obj_find_key(xs, obj_pos, "items")
+    let min_pos = schema_obj_find_key(xs, obj_pos, "minItems")
+    let max_pos = schema_obj_find_key(xs, obj_pos, "maxItems")
+    let mut min_n: u64 = 0
+    if min_pos < xs.len {
+      let mp = json_parse_u64(xs, min_pos)
+      if mp.ok {
+        min_n = mp.val
+      }
+    }
+    let mut has_max = false
+    let mut max_n: u64 = 0
+    if max_pos < xs.len {
+      let xp = json_parse_u64(xs, max_pos)
+      if xp.ok {
+        has_max = true
+        max_n = xp.val
+      }
+    }
+    if has_max && max_n == 0 {
+      return nfa_lit(inout nfa, "[]")
+    }
+    if items_pos < xs.len && schema_is_literal(xs, items_pos, "false") {
+      return nfa_lit(inout nfa, "[]")
+    }
+
+    // Bounded maxItems (<= 16): unroll exact min_n required + (max_n - min_n) optional items
+    if has_max && max_n <= 16 {
+      let lb = nfa_byte(inout nfa, b'[')
+      let rb = nfa_byte(inout nfa, b']')
+      let mut has_empty = true
+      let mut empty_st = lb.end
+      let mut has_nonempty = false
+      let mut nonempty_st: u32 = 0
+
+      let mut idx: u64 = 0
+      while idx < max_n {
+        let mut el = NfaFrag { start: 0, end: 0 }
+        if items_pos < xs.len {
+          let e1 = schema_compile_node_opts(inout nfa, xs, items_pos, key_sep, item_sep, ws_flex)
+          el.start = e1.start
+          el.end = e1.end
+        } else {
+          let e2 = nfa_json_generic_value(inout nfa, 1, key_sep, item_sep, ws_flex)
+          el.start = e2.start
+          el.end = e2.end
+        }
+        let next_ne = nfa_add_state(inout nfa)
+        if has_empty {
+          nfa_add_eps(inout nfa, empty_st, el.start)
+        }
+        if has_nonempty {
+          let sep = nfa_sep_with_ws(inout nfa, item_sep, ws_flex)
+          nfa_add_eps(inout nfa, nonempty_st, sep.start)
+          nfa_add_eps(inout nfa, sep.end, el.start)
+        }
+        nfa_add_eps(inout nfa, el.end, next_ne)
+        if idx < min_n {
+          has_empty = false
+          has_nonempty = true
+          nonempty_st = next_ne
+        } else {
+          if has_nonempty {
+            nfa_add_eps(inout nfa, nonempty_st, next_ne)
+          }
+          has_nonempty = true
+          nonempty_st = next_ne
+        }
+        idx = idx + 1
+      }
+      let before_rb = nfa_add_state(inout nfa)
+      if has_empty {
+        nfa_add_eps(inout nfa, empty_st, before_rb)
+      }
+      if has_nonempty {
+        nfa_add_eps(inout nfa, nonempty_st, before_rb)
+      }
+      nfa_add_eps(inout nfa, before_rb, rb.start)
+      return NfaFrag { start: lb.start, end: rb.end }
+    }
+
+    // Unbounded maxItems with minItems >= 2 (up to 16)
+    if min_n >= 2 && min_n <= 16 {
+      let lb = nfa_byte(inout nfa, b'[')
+      let rb = nfa_byte(inout nfa, b']')
+      let mut cur = NfaFrag { start: lb.start, end: lb.end }
+      let mut k: u64 = 0
+      while k + 1 < min_n {
+        if k > 0 {
+          let sep = nfa_sep_with_ws(inout nfa, item_sep, ws_flex)
+          let c1 = nfa_seq(inout nfa, cur, sep)
+          cur.start = c1.start
+          cur.end = c1.end
+        }
+        let mut el = NfaFrag { start: 0, end: 0 }
+        if items_pos < xs.len {
+          let e1 = schema_compile_node_opts(inout nfa, xs, items_pos, key_sep, item_sep, ws_flex)
+          el.start = e1.start
+          el.end = e1.end
+        } else {
+          let e2 = nfa_json_generic_value(inout nfa, 1, key_sep, item_sep, ws_flex)
+          el.start = e2.start
+          el.end = e2.end
+        }
+        let c2 = nfa_seq(inout nfa, cur, el)
+        cur.start = c2.start
+        cur.end = c2.end
+        k = k + 1
+      }
+      // Final required item + (item_sep item)* loop
+      let sep_req = nfa_sep_with_ws(inout nfa, item_sep, ws_flex)
+      let c3 = nfa_seq(inout nfa, cur, sep_req)
+      let mut last_el = NfaFrag { start: 0, end: 0 }
+      if items_pos < xs.len {
+        let e1 = schema_compile_node_opts(inout nfa, xs, items_pos, key_sep, item_sep, ws_flex)
+        last_el.start = e1.start
+        last_el.end = e1.end
+      } else {
+        let e2 = nfa_json_generic_value(inout nfa, 1, key_sep, item_sep, ws_flex)
+        last_el.start = e2.start
+        last_el.end = e2.end
+      }
+      let c4 = nfa_seq(inout nfa, c3, last_el)
+      let sep_loop = nfa_sep_with_ws(inout nfa, item_sep, ws_flex)
+      nfa_add_eps(inout nfa, last_el.end, sep_loop.start)
+      nfa_add_eps(inout nfa, sep_loop.end, last_el.start)
+      return nfa_seq(inout nfa, c4, rb)
+    }
+
+    // Standard minItems == 0 or 1
+    let mut elem = NfaFrag { start: 0, end: 0 }
+    if items_pos < xs.len {
+      let e1 = schema_compile_node_opts(inout nfa, xs, items_pos, key_sep, item_sep, ws_flex)
+      elem.start = e1.start
+      elem.end = e1.end
+    } else {
+      let e2 = nfa_json_generic_value(inout nfa, 1, key_sep, item_sep, ws_flex)
+      elem.start = e2.start
+      elem.end = e2.end
+    }
+    if min_n > 0 {
+      return nfa_json_array_nonempty(inout nfa, elem, item_sep)
+    }
+    return nfa_json_array(inout nfa, elem, item_sep)
+  }
+  if slice_eq(tname, "object") {
+    let props_pos = schema_obj_find_key(xs, obj_pos, "properties")
+    let req_pos = schema_obj_find_key(xs, obj_pos, "required")
+    let addl_pos = schema_obj_find_key(xs, obj_pos, "additionalProperties")
+    let addl_is_false = addl_pos < xs.len && schema_is_literal(xs, addl_pos, "false")
+    let addl_explicit_allow = addl_pos < xs.len && !addl_is_false
+
+    if props_pos >= xs.len {
+      if addl_is_false {
+        return nfa_lit(inout nfa, "{}")
+      }
+      return nfa_json_generic_object(inout nfa, 1, key_sep, item_sep, ws_flex)
+    }
+
+    let has_req_list = req_pos < xs.len && slice_at(xs, req_pos) == b'['
+    let lb = nfa_json_obj_begin(inout nfa)
+    let mut has_empty = true
+    let mut empty_st = lb.end
+    let mut has_nonempty = false
+    let mut nonempty_st: u32 = 0
+
+    let mut i = json_skip_ws(xs, props_pos)
+    if i < xs.len && slice_at(xs, i) == b'{' {
+      i = json_skip_ws(xs, i + 1)
+      while i < xs.len {
+        if slice_at(xs, i) == b'}' {
+          break
+        }
+        if slice_at(xs, i) != b'"' {
+          break
+        }
+        let k_end = json_scan_string_end(xs, i)
+        if k_end >= xs.len {
+          break
+        }
+        let k_slice = slice_sub(xs, i + 1, k_end)
+        let after_k = json_skip_ws(xs, k_end + 1)
+        if after_k >= xs.len || slice_at(xs, after_k) != b':' {
+          break
+        }
+        let val_pos = json_skip_ws(xs, after_k + 1)
+        let val_end = schema_skip_value(xs, val_pos)
+
+        // Determine if this property is required or optional
+        let mut is_req = true
+        if has_req_list {
+          is_req = schema_array_contains_str(xs, req_pos, k_slice)
+        }
+
+        // Skip optional properties whose schema is `false`
+        if !is_req && schema_is_literal(xs, val_pos, "false") {
+          i = json_skip_ws(xs, val_end)
+          if i < xs.len && slice_at(xs, i) == b',' {
+            i = json_skip_ws(xs, i + 1)
+          }
+          continue
+        }
+
+        let k_frag = nfa_json_string_lit(inout nfa, k_slice)
+        let ks_frag = nfa_sep_with_ws(inout nfa, key_sep, ws_flex)
+        let val_frag = schema_compile_node_opts(inout nfa, xs, val_pos, key_sep, item_sep, ws_flex)
+        let kv1 = nfa_seq(inout nfa, k_frag, ks_frag)
+        let kv = nfa_seq(inout nfa, kv1, val_frag)
+
+        let next_ne = nfa_add_state(inout nfa)
+        if has_empty {
+          nfa_add_eps(inout nfa, empty_st, kv.start)
+        }
+        if has_nonempty {
+          let sep = nfa_sep_with_ws(inout nfa, item_sep, ws_flex)
+          nfa_add_eps(inout nfa, nonempty_st, sep.start)
+          nfa_add_eps(inout nfa, sep.end, kv.start)
+        }
+        nfa_add_eps(inout nfa, kv.end, next_ne)
+
+        if is_req {
+          has_empty = false
+          has_nonempty = true
+          nonempty_st = next_ne
+        } else {
+          if has_nonempty {
+            nfa_add_eps(inout nfa, nonempty_st, next_ne)
+          }
+          has_nonempty = true
+          nonempty_st = next_ne
+        }
+
+        i = json_skip_ws(xs, val_end)
+        if i < xs.len && slice_at(xs, i) == b',' {
+          i = json_skip_ws(xs, i + 1)
+        }
+      }
+    }
+
+    // Optional trailing additionalProperties if explicitly enabled (`true` or subschema)
+    if addl_explicit_allow {
+      let ek = nfa_json_string(inout nfa)
+      let eks = nfa_sep_with_ws(inout nfa, key_sep, ws_flex)
+      let mut ev = NfaFrag { start: 0, end: 0 }
+      if slice_at(xs, addl_pos) == b'{' {
+        let e1 = schema_compile_node_opts(inout nfa, xs, addl_pos, key_sep, item_sep, ws_flex)
+        ev.start = e1.start
+        ev.end = e1.end
+      } else {
+        let e2 = nfa_json_generic_value(inout nfa, 1, key_sep, item_sep, ws_flex)
+        ev.start = e2.start
+        ev.end = e2.end
+      }
+      let ekv1 = nfa_seq(inout nfa, ek, eks)
+      let ekv = nfa_seq(inout nfa, ekv1, ev)
+      let next_ne = nfa_add_state(inout nfa)
+      if has_empty {
+        nfa_add_eps(inout nfa, empty_st, ekv.start)
+      }
+      if has_nonempty {
+        let sep1 = nfa_sep_with_ws(inout nfa, item_sep, ws_flex)
+        nfa_add_eps(inout nfa, nonempty_st, sep1.start)
+        nfa_add_eps(inout nfa, sep1.end, ekv.start)
+        nfa_add_eps(inout nfa, nonempty_st, next_ne)
+      }
+      let sep_loop = nfa_sep_with_ws(inout nfa, item_sep, ws_flex)
+      nfa_add_eps(inout nfa, ekv.end, sep_loop.start)
+      nfa_add_eps(inout nfa, sep_loop.end, ekv.start)
+      nfa_add_eps(inout nfa, ekv.end, next_ne)
+      has_nonempty = true
+      nonempty_st = next_ne
+    }
+
+    let before_rb = nfa_add_state(inout nfa)
+    if has_empty {
+      nfa_add_eps(inout nfa, empty_st, before_rb)
+    }
+    if has_nonempty {
+      nfa_add_eps(inout nfa, nonempty_st, before_rb)
+    }
+    let rb = nfa_byte(inout nfa, b'}')
+    nfa_add_eps(inout nfa, before_rb, rb.start)
+    return NfaFrag { start: lb.start, end: rb.end }
+  }
+
+  nfa_json_generic_value(inout nfa, 1, key_sep, item_sep, ws_flex)
+}
+
+// Recursively compile a JSON Schema object at `node_pos` into an `NfaFrag`.
+fn schema_compile_node_opts(
+  inout nfa: RegexNfa,
+  xs: Slice<u8>,
+  node_pos: usize,
+  key_sep: Slice<u8>,
+  item_sep: Slice<u8>,
+  ws_flex: bool
+) -> NfaFrag with { Alloc } {
+  let obj_pos = json_skip_ws(xs, node_pos)
+  if obj_pos >= xs.len {
+    return nfa_empty(inout nfa)
+  }
+  if schema_is_literal(xs, obj_pos, "true") {
+    return nfa_json_generic_value(inout nfa, 1, key_sep, item_sep, ws_flex)
+  }
+  if schema_is_literal(xs, obj_pos, "false") {
+    let s = nfa_add_state(inout nfa)
+    let e = nfa_add_state(inout nfa)
+    return NfaFrag { start: s, end: e }
+  }
+
+  // Check `"const"`
+  let const_pos = schema_obj_find_key(xs, obj_pos, "const")
+  if const_pos < xs.len {
+    let end = schema_skip_value(xs, const_pos)
+    return nfa_lit(inout nfa, slice_sub(xs, const_pos, end))
+  }
+
+  // Check `"enum"` (works with or without `"type"`)
+  let enum_pos = schema_obj_find_key(xs, obj_pos, "enum")
+  if enum_pos < xs.len {
+    return schema_compile_enum(inout nfa, xs, enum_pos)
+  }
+
+  // Check `"anyOf"` or `"oneOf"`
+  let mut union_pos = schema_obj_find_key(xs, obj_pos, "anyOf")
+  if union_pos >= xs.len {
+    union_pos = schema_obj_find_key(xs, obj_pos, "oneOf")
+  }
+  if union_pos < xs.len && slice_at(xs, union_pos) == b'[' {
+    let mut i = json_skip_ws(xs, union_pos + 1)
+    let mut has_any = false
+    let mut acc = NfaFrag { start: 0, end: 0 }
+    while i < xs.len && slice_at(xs, i) != b']' {
+      let ve = schema_skip_value(xs, i)
+      if !schema_is_literal(xs, i, "false") {
+        let br = schema_compile_node_opts(inout nfa, xs, i, key_sep, item_sep, ws_flex)
+        if !has_any {
+          acc.start = br.start
+          acc.end = br.end
+          has_any = true
+        } else {
+          let nxt = nfa_alt(inout nfa, acc, br)
+          acc.start = nxt.start
+          acc.end = nxt.end
+        }
+      }
+      i = json_skip_ws(xs, ve)
+      if i < xs.len && slice_at(xs, i) == b',' {
+        i = json_skip_ws(xs, i + 1)
+      }
+    }
+    if has_any {
+      return acc
+    }
+    let s = nfa_add_state(inout nfa)
+    let e = nfa_add_state(inout nfa)
+    return NfaFrag { start: s, end: e }
+  }
+
+  // Check `"type"` (string or array of strings)
+  let type_pos = schema_obj_find_key(xs, obj_pos, "type")
+  if type_pos < xs.len {
+    if slice_at(xs, type_pos) == b'[' {
+      let mut i = json_skip_ws(xs, type_pos + 1)
+      let mut has_any = false
+      let mut acc = NfaFrag { start: 0, end: 0 }
+      while i < xs.len && slice_at(xs, i) != b']' {
+        let tname = schema_read_string(xs, i)
+        let br = schema_compile_by_type_name(inout nfa, xs, obj_pos, tname, key_sep, item_sep, ws_flex)
+        if !has_any {
+          acc.start = br.start
+          acc.end = br.end
+          has_any = true
+        } else {
+          let nxt = nfa_alt(inout nfa, acc, br)
+          acc.start = nxt.start
+          acc.end = nxt.end
+        }
+        i = json_skip_ws(xs, schema_skip_value(xs, i))
+        if i < xs.len && slice_at(xs, i) == b',' {
+          i = json_skip_ws(xs, i + 1)
+        }
+      }
+      if has_any {
+        return acc
+      }
+    } else {
+      let tname = schema_read_string(xs, type_pos)
+      return schema_compile_by_type_name(inout nfa, xs, obj_pos, tname, key_sep, item_sep, ws_flex)
+    }
+  }
+
+  // Schema with `"properties"` but no explicit `"type"` -> object
+  if schema_obj_find_key(xs, obj_pos, "properties") < xs.len {
+    return schema_compile_by_type_name(inout nfa, xs, obj_pos, "object", key_sep, item_sep, ws_flex)
+  }
+
+  // Untyped `{}` schema -> generic JSON value
+  nfa_json_generic_value(inout nfa, 1, key_sep, item_sep, ws_flex)
+}
+
+fn schema_compile_node(
+  inout nfa: RegexNfa,
+  xs: Slice<u8>,
+  node_pos: usize,
+  key_sep: Slice<u8>,
+  item_sep: Slice<u8>
+) -> NfaFrag with { Alloc } {
+  schema_compile_node_opts(inout nfa, xs, node_pos, key_sep, item_sep, false)
+}
+
+// Check if root schema is generic `{"type": "object"}` (no `"properties"`, `additionalProperties` not `false`,
+// no `enum`/`const`/`anyOf`/`oneOf`). If so, we compile it with the unbounded deterministic PDA!
+fn schema_is_generic_object_root(schema: Slice<u8>) -> bool {
+  let p = json_skip_ws(schema, 0)
+  if p >= schema.len || slice_at(schema, p) != b'{' {
+    return false
+  }
+  if schema_obj_find_key(schema, p, "enum") < schema.len { return false }
+  if schema_obj_find_key(schema, p, "const") < schema.len { return false }
+  if schema_obj_find_key(schema, p, "anyOf") < schema.len { return false }
+  if schema_obj_find_key(schema, p, "oneOf") < schema.len { return false }
+  if schema_obj_find_key(schema, p, "properties") < schema.len { return false }
+  let type_pos = schema_obj_find_key(schema, p, "type")
+  if type_pos >= schema.len { return false }
+  if !slice_eq(schema_read_string(schema, type_pos), "object") { return false }
+  let addl_pos = schema_obj_find_key(schema, p, "additionalProperties")
+  if addl_pos < schema.len && schema_is_literal(schema, addl_pos, "false") {
+    return false
+  }
+  true
+}
+
+fn fsm_from_json_schema_sep(schema: Slice<u8>, key_sep: Slice<u8>, item_sep: Slice<u8>) -> GrammarFsm with { Alloc } {
+  if schema_is_generic_object_root(schema) {
+    return fsm_json_object_pda(key_sep, item_sep)
+  }
+  let mut nfa = nfa_new()
+  let root = schema_compile_node_opts(inout nfa, schema, 0, key_sep, item_sep, false)
+  let fsm = nfa_compile(nfa, root)
+  nfa_free(move nfa)
+  fsm
+}
+
+fn schema_opt_sep(schema: Slice<u8>, key: Slice<u8>, fallback: Slice<u8>, ignore_options: bool) -> Slice<u8> {
+  if ignore_options {
+    return fallback
+  }
+  let p = json_skip_ws(schema, 0)
+  let xg_pos = schema_obj_find_key(schema, p, "x-guidance")
+  if xg_pos < schema.len && slice_at(schema, xg_pos) == b'{' {
+    let s_pos = schema_obj_find_key(schema, xg_pos, key)
+    if s_pos < schema.len && slice_at(schema, s_pos) == b'"' {
+      return schema_read_string(schema, s_pos)
+    }
+  }
+  fallback
+}
+
+fn schema_opt_ws_flex(schema: Slice<u8>, ignore_options: bool) -> bool {
+  if ignore_options {
+    return false
+  }
+  let p = json_skip_ws(schema, 0)
+  let xg_pos = schema_obj_find_key(schema, p, "x-guidance")
+  if xg_pos < schema.len && slice_at(schema, xg_pos) == b'{' {
+    let wf_pos = schema_obj_find_key(schema, xg_pos, "whitespace_flexible")
+    if wf_pos < schema.len && schema_is_literal(schema, wf_pos, "true") {
+      return true
+    }
+  }
+  false
+}
+
+// Compile a JSON Schema. If `ignore_options` is false, use the `x-guidance` options in the schema
+// (`whitespace_flexible`, `key_separator`, `item_separator`).
+fn fsm_from_json_schema_opts(schema: Slice<u8>, ignore_options: bool) -> GrammarFsm with { Alloc } {
+  let key_sep = schema_opt_sep(schema, "key_separator", ": ", ignore_options)
+  let item_sep = schema_opt_sep(schema, "item_separator", ", ", ignore_options)
+  let ws_flex = schema_opt_ws_flex(schema, ignore_options)
+
+  if !ws_flex && schema_is_generic_object_root(schema) {
+    return fsm_json_object_pda(key_sep, item_sep)
+  }
+  let mut nfa = nfa_new()
+  let root = schema_compile_node_opts(inout nfa, schema, 0, key_sep, item_sep, ws_flex)
+  let fsm = nfa_compile(nfa, root)
+  nfa_free(move nfa)
+  fsm
+}
+
+// Compile a JSON Schema with fixed separators (`": "` and `", "`) and no optional whitespace.
+fn fsm_from_json_schema(schema: Slice<u8>) -> GrammarFsm with { Alloc } {
+  fsm_from_json_schema_opts(schema, true)
+}
+
+// ---- Explicit Pushdown-Stack Recursive JSON Array Grammar (Arbitrary Nesting Depth) ----
+// Matches: `Arr := "[" (Elem (", " Elem)*)? "]"` where `Elem := JsonInt | Arr`
+fn fsm_recursive_json_int_array() -> GrammarFsm with { Alloc } {
+  let mut f = fsm_new()
+  // State 0: START (expects '[')
+  let st_accept = fsm_add_state(inout f, true)  // 1: top-level accepting state
+  let st_arr_first = fsm_add_state(inout f, false)  // 2: right after '[', accepts ']', '[', '-', '0', '1'..'9'
+  let st_arr_after = fsm_add_state(inout f, false)  // 3: after complete elem, accepts ',', ']'
+  let st_arr_comma = fsm_add_state(inout f, false)  // 4: after ',', expects ' '
+  let st_arr_next = fsm_add_state(inout f, false)  // 5: after ", ", expects '[', '-', '0', '1'..'9'
+  let st_int_neg = fsm_add_state(inout f, false)  // 6: after '-', expects '0' or '1'..'9'
+  let st_int_dig = fsm_add_state(inout f, false)  // 7: inside non-zero int, accepts '0'..'9', ',', ']'
+
+  let any_ret = fsm_dead()
+  // START: '[' -> push st_accept, enter st_arr_first
+  fsm_add_push_range(inout f, 0, b'[', b'[', st_arr_first, st_accept)
+
+  // ARR_FIRST
+  fsm_add_pop_range(inout f, st_arr_first, b']', b']', any_ret)
+  fsm_add_push_range(inout f, st_arr_first, b'[', b'[', st_arr_first, st_arr_after)
+  fsm_add_byte(inout f, st_arr_first, b'-', st_int_neg)
+  fsm_add_byte(inout f, st_arr_first, b'0', st_arr_after)
+  fsm_add_range(inout f, st_arr_first, b'1', b'9', st_int_dig)
+
+  // INT_NEG
+  fsm_add_byte(inout f, st_int_neg, b'0', st_arr_after)
+  fsm_add_range(inout f, st_int_neg, b'1', b'9', st_int_dig)
+
+  // INT_DIG
+  fsm_add_range(inout f, st_int_dig, b'0', b'9', st_int_dig)
+  fsm_add_byte(inout f, st_int_dig, b',', st_arr_comma)
+  fsm_add_pop_range(inout f, st_int_dig, b']', b']', any_ret)
+
+  // ARR_AFTER
+  fsm_add_byte(inout f, st_arr_after, b',', st_arr_comma)
+  fsm_add_pop_range(inout f, st_arr_after, b']', b']', any_ret)
+
+  // ARR_COMMA -> space -> ARR_NEXT
+  fsm_add_byte(inout f, st_arr_comma, b' ', st_arr_next)
+
+  // ARR_NEXT
+  fsm_add_push_range(inout f, st_arr_next, b'[', b'[', st_arr_first, st_arr_after)
+  fsm_add_byte(inout f, st_arr_next, b'-', st_int_neg)
+  fsm_add_byte(inout f, st_arr_next, b'0', st_arr_after)
+  fsm_add_range(inout f, st_arr_next, b'1', b'9', st_int_dig)
+
+  f
+}

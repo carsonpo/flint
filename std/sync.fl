@@ -1,0 +1,946 @@
+// std/sync.fl — Composable, memory-safe concurrency primitives (`0` Unsafe, `0` `@trusted`).
+// Provides `SpinLock`, `RawMutex`, `Condvar`, `WaitGroup`, generic `Mutex<T>`, and
+// thread-safe MPSC/MPMC bounded & unbounded `Channel<T>` backed by a growable power-of-two ring buffer.
+// Works natively on macOS ARM64 (`libSystem.B.dylib`) and Linux x86-64 (`libc.so.6`).
+
+@link_name("sched_yield")
+extern "C" fn sync_sched_yield() -> i32 with { Thread }
+
+@link_name("pthread_mutex_init")
+extern "C" fn sync_pthread_mutex_init(mtx: u64, attr: u64) -> i32 with { Thread }
+
+@link_name("pthread_mutex_lock")
+extern "C" fn sync_pthread_mutex_lock(mtx: u64) -> i32 with { Thread }
+
+@link_name("pthread_mutex_trylock")
+extern "C" fn sync_pthread_mutex_trylock(mtx: u64) -> i32 with { Thread }
+
+@link_name("pthread_mutex_unlock")
+extern "C" fn sync_pthread_mutex_unlock(mtx: u64) -> i32 with { Thread }
+
+@link_name("pthread_mutex_destroy")
+extern "C" fn sync_pthread_mutex_destroy(mtx: u64) -> i32 with { Thread }
+
+@link_name("pthread_cond_init")
+extern "C" fn sync_pthread_cond_init(cv: u64, attr: u64) -> i32 with { Thread }
+
+@link_name("pthread_cond_wait")
+extern "C" fn sync_pthread_cond_wait(cv: u64, mtx: u64) -> i32 with { Thread }
+
+@link_name("pthread_cond_signal")
+extern "C" fn sync_pthread_cond_signal(cv: u64) -> i32 with { Thread }
+
+@link_name("pthread_cond_broadcast")
+extern "C" fn sync_pthread_cond_broadcast(cv: u64) -> i32 with { Thread }
+
+@link_name("pthread_cond_destroy")
+extern "C" fn sync_pthread_cond_destroy(cv: u64) -> i32 with { Thread }
+
+@link_name("memcpy")
+extern "C" fn sync_memcpy(dst: u64, src: u64, n: usize) -> u64 with { Thread }
+
+@link_name("memset")
+extern "C" fn sync_memset(dst: u64, val: i32, n: usize) -> u64 with { Thread }
+
+fn sync_next_pow2(n: usize) -> usize {
+  let mut p: usize = 16
+  while p < n {
+    p = p * 2
+  }
+  p
+}
+
+// ============================================================================
+// 1. SpinLock — Pure hardware atomic CAS lock with `sched_yield` backoff
+// ============================================================================
+
+pub linear struct SpinLock {
+  state: AtomicU32,
+}
+
+impl SpinLock {
+  pub fn new() -> SpinLock with { Alloc } {
+    SpinLock { state: AtomicU32::new(0 as u32) }
+  }
+
+  pub fn try_lock(self) -> bool {
+    self.state.compare_exchange(0 as u32, 1 as u32)
+  }
+
+  pub fn lock(self) with { Thread } {
+    let mut spins: u32 = 0
+    while !self.state.compare_exchange(0 as u32, 1 as u32) {
+      // Spin on acquire loads to reduce cache-line invalidation traffic
+      while self.state.load_acquire() != (0 as u32) {
+        spins = spins + 1
+        if spins >= 64 {
+          let _ = sync_sched_yield()
+          spins = 0
+        }
+      }
+      spins = spins + 1
+      if spins >= 64 {
+        let _ = sync_sched_yield()
+        spins = 0
+      }
+    }
+  }
+
+  pub fn unlock(self) {
+    self.state.store_release(0 as u32)
+  }
+
+  pub fn is_locked(self) -> bool {
+    self.state.load_acquire() != (0 as u32)
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.state.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.state.free()
+    consume(move self)
+  }
+}
+
+// ============================================================================
+// 2. RawMutex & Condvar — OS-backed POSIX pthread primitives
+// ============================================================================
+
+pub linear struct RawMutex {
+  // 8 x u64 = 64 bytes (8-byte aligned) covers macOS ARM64 (`sizeof(pthread_mutex_t)=64`)
+  // and Linux x86-64 (`sizeof(pthread_mutex_t)=40`).
+  storage: Buf<u64>,
+}
+
+impl RawMutex {
+  pub fn new() -> RawMutex with { Alloc, Thread } {
+    let storage = BufU64::zeros(8)
+    let _ = sync_pthread_mutex_init(Ffi.buf_ptr(storage), 0)
+    RawMutex { storage: storage }
+  }
+
+  pub fn lock(self) with { Thread } {
+    let _ = sync_pthread_mutex_lock(Ffi.buf_ptr(self.storage))
+  }
+
+  pub fn try_lock(self) -> bool with { Thread } {
+    sync_pthread_mutex_trylock(Ffi.buf_ptr(self.storage)) == (0 as i32)
+  }
+
+  pub fn unlock(self) with { Thread } {
+    let _ = sync_pthread_mutex_unlock(Ffi.buf_ptr(self.storage))
+  }
+
+  pub fn raw_ptr(self) -> u64 with { Thread } {
+    Ffi.buf_ptr(self.storage)
+  }
+
+  pub fn drop(move self) with { Alloc, Thread } {
+    let _ = sync_pthread_mutex_destroy(Ffi.buf_ptr(self.storage))
+    self.storage.free()
+  }
+
+  pub fn free(move self) with { Alloc, Thread } {
+    let _ = sync_pthread_mutex_destroy(Ffi.buf_ptr(self.storage))
+    self.storage.free()
+    consume(move self)
+  }
+}
+
+pub linear struct Condvar {
+  // 8 x u64 = 64 bytes (8-byte aligned) covers macOS ARM64 (`sizeof(pthread_cond_t)=48`)
+  // and Linux x86-64 (`sizeof(pthread_cond_t)=48`).
+  storage: Buf<u64>,
+}
+
+impl Condvar {
+  pub fn new() -> Condvar with { Alloc, Thread } {
+    let storage = BufU64::zeros(8)
+    let _ = sync_pthread_cond_init(Ffi.buf_ptr(storage), 0)
+    Condvar { storage: storage }
+  }
+
+  pub fn wait(self, m: RawMutex) with { Thread } {
+    let _ = sync_pthread_cond_wait(Ffi.buf_ptr(self.storage), m.raw_ptr())
+  }
+
+  pub fn wait_raw(self, mtx_ptr: u64) with { Thread } {
+    let _ = sync_pthread_cond_wait(Ffi.buf_ptr(self.storage), mtx_ptr)
+  }
+
+  pub fn notify_one(self) with { Thread } {
+    let _ = sync_pthread_cond_signal(Ffi.buf_ptr(self.storage))
+  }
+
+  pub fn notify_all(self) with { Thread } {
+    let _ = sync_pthread_cond_broadcast(Ffi.buf_ptr(self.storage))
+  }
+
+  pub fn drop(move self) with { Alloc, Thread } {
+    let _ = sync_pthread_cond_destroy(Ffi.buf_ptr(self.storage))
+    self.storage.free()
+  }
+
+  pub fn free(move self) with { Alloc, Thread } {
+    let _ = sync_pthread_cond_destroy(Ffi.buf_ptr(self.storage))
+    self.storage.free()
+    consume(move self)
+  }
+}
+
+// ============================================================================
+// 3. Mutex<T> — Generic OS-backed mutex usable by borrow across `scope`/`spawn`
+// ============================================================================
+
+pub linear struct Mutex<T> {
+  raw: RawMutex,
+  // 1-element heap cell holding an owned `Box<T>` (always 8 bytes, independent of `T`).
+  // Mutations swap the 8-byte `Box<T>` pointer under `raw` and drop the old `Box<T>` outside the lock.
+  cell: Buf<Box<T>>,
+}
+
+impl<T> Mutex<T> {
+  pub fn new(val: T) -> Mutex<T> with { Alloc, Thread } {
+    let raw = RawMutex::new()
+    let mut cell = Buf::<Box<T>>::with_cap(1)
+    cell.push(Box::<T>::new(val))
+    Mutex { raw: raw, cell: cell }
+  }
+
+  pub fn get_copy(self) -> T with { Thread } {
+    self.raw.lock()
+    check self.cell.len > 0
+    let val = self.cell[0].get()
+    self.raw.unlock()
+    val
+  }
+
+  pub fn get_copy_unlocked(self) -> T {
+    check self.cell.len > 0
+    self.cell[0].get()
+  }
+
+  pub fn set(self, val: T) with { Thread, Alloc } {
+    let mut tmp = Buf::<Box<T>>::with_cap(2)
+    tmp.push(Box::<T>::new(val))
+    let p_cell = Ffi.buf_ptr(self.cell)
+    let p_tmp = Ffi.buf_ptr(tmp)
+    let p_scr = p_tmp + 8
+    self.raw.lock()
+    let _ = sync_memcpy(p_scr, p_cell, 8)
+    let _ = sync_memcpy(p_cell, p_tmp, 8)
+    let _ = sync_memcpy(p_tmp, p_scr, 8)
+    self.raw.unlock()
+    tmp.free()
+  }
+
+  pub fn set_unlocked(self, val: T) with { Thread, Alloc } {
+    let mut tmp = Buf::<Box<T>>::with_cap(2)
+    tmp.push(Box::<T>::new(val))
+    let p_cell = Ffi.buf_ptr(self.cell)
+    let p_tmp = Ffi.buf_ptr(tmp)
+    let p_scr = p_tmp + 8
+    let _ = sync_memcpy(p_scr, p_cell, 8)
+    let _ = sync_memcpy(p_cell, p_tmp, 8)
+    let _ = sync_memcpy(p_tmp, p_scr, 8)
+    tmp.free()
+  }
+
+  pub fn lock_raw(self) with { Thread } {
+    self.raw.lock()
+  }
+
+  pub fn try_lock_raw(self) -> bool with { Thread } {
+    self.raw.try_lock()
+  }
+
+  pub fn unlock_raw(self) with { Thread } {
+    self.raw.unlock()
+  }
+
+  pub fn raw_mutex_ptr(self) -> u64 with { Thread } {
+    self.raw.raw_ptr()
+  }
+
+  pub fn drop(move self) with { Alloc, Thread } {
+    self.cell.free()
+    self.raw.free()
+  }
+
+  pub fn free(move self) with { Alloc, Thread } {
+    self.cell.free()
+    self.raw.free()
+    consume(move self)
+  }
+}
+
+// ============================================================================
+// 4. WaitGroup — Atomic counter + RawMutex + Condvar (zero busy-spinning)
+// ============================================================================
+
+pub linear struct WaitGroup {
+  count: AtomicU32,
+  mtx: RawMutex,
+  cv: Condvar,
+}
+
+impl WaitGroup {
+  pub fn new() -> WaitGroup with { Alloc, Thread } {
+    WaitGroup {
+      count: AtomicU32::new(0 as u32),
+      mtx: RawMutex::new(),
+      cv: Condvar::new(),
+    }
+  }
+
+  pub fn add(self, n: u32) {
+    let _ = self.count.fetch_add(n)
+  }
+
+  pub fn done(self) with { Thread } {
+    let prev = self.count.fetch_sub(1 as u32)
+    if prev == (1 as u32) {
+      // Acquire mutex before broadcast so a concurrent `wait()` cannot miss the wakeup.
+      self.mtx.lock()
+      self.cv.notify_all()
+      self.mtx.unlock()
+    }
+  }
+
+  pub fn wait(self) with { Thread } {
+    if self.count.load_acquire() == (0 as u32) {
+      return
+    }
+    self.mtx.lock()
+    while self.count.load_acquire() > (0 as u32) {
+      self.cv.wait(self.mtx)
+    }
+    self.mtx.unlock()
+  }
+
+  pub fn remaining(self) -> u32 {
+    self.count.load_acquire()
+  }
+
+  pub fn drop(move self) with { Alloc, Thread } {
+    self.cv.free()
+    self.mtx.free()
+    self.count.free()
+  }
+
+  pub fn free(move self) with { Alloc, Thread } {
+    self.cv.free()
+    self.mtx.free()
+    self.count.free()
+    consume(move self)
+  }
+}
+
+// ============================================================================
+// 5. Channel<T> — Thread-safe MPSC / MPMC bounded & unbounded growable ring channel
+// ============================================================================
+
+fn sync_ensure_ring_cap<T>(
+  move ring: Buf<Option<T>>,
+  head: usize,
+  count: usize,
+  old_cap: usize,
+) -> Buf<Option<T>> with { Alloc } {
+  if count < old_cap {
+    return ring
+  }
+  let new_cap = old_cap * 2
+  let mask = old_cap - 1
+  let mut next = Buf::<Option<T>>::with_cap(new_cap)
+  let mut i: usize = 0
+  while i < count {
+    let idx = (head + i) & mask
+    if idx < ring.len {
+      next.push(ring[idx])
+    } else {
+      next.push(Option::<T>::None)
+    }
+    i = i + 1
+  }
+  while i < new_cap {
+    next.push(Option::<T>::None)
+    i = i + 1
+  }
+  ring.free()
+  next
+}
+
+pub linear struct Channel<T> {
+  mtx: RawMutex,
+  not_empty: Condvar,
+  not_full: Condvar,
+  // 1-element heap cell holding the growable power-of-two ring `Buf<Option<T>>` (24B header).
+  ring_cell: Buf<Buf<Option<T>>>,
+  head: AtomicU64,
+  tail: AtomicU64,
+  count: AtomicU64,
+  ring_cap: AtomicU64,
+  closed: AtomicBool,
+  // 0 => unbounded (auto-growing power-of-two ring); >0 => bounded capacity with backpressure
+  max_cap: usize,
+}
+
+impl<T> Channel<T> {
+  pub fn with_cap(cap: usize) -> Channel<T> with { Alloc, Thread } {
+    let real_cap = sync_next_pow2(cap)
+    let mut ring = Buf::<Option<T>>::with_cap(real_cap)
+    let mut i: usize = 0
+    while i < real_cap {
+      ring.push(Option::<T>::None)
+      i = i + 1
+    }
+    let mut ring_cell = Buf::<Buf<Option<T>>>::with_cap(1)
+    ring_cell.push(move ring)
+    Channel {
+      mtx: RawMutex::new(),
+      not_empty: Condvar::new(),
+      not_full: Condvar::new(),
+      ring_cell: ring_cell,
+      head: AtomicU64::new(0),
+      tail: AtomicU64::new(0),
+      count: AtomicU64::new(0),
+      ring_cap: AtomicU64::new(real_cap as u64),
+      closed: AtomicBool::new(false),
+      max_cap: 0,
+    }
+  }
+
+  pub fn new() -> Channel<T> with { Alloc, Thread } {
+    Channel::<T>::with_cap(16)
+  }
+
+  pub fn bounded(cap: usize) -> Channel<T> with { Alloc, Thread } {
+    let mut bound = cap
+    if bound < 1 {
+      bound = 1
+    }
+    let real_cap = sync_next_pow2(bound)
+    let mut ring = Buf::<Option<T>>::with_cap(real_cap)
+    let mut i: usize = 0
+    while i < real_cap {
+      ring.push(Option::<T>::None)
+      i = i + 1
+    }
+    let mut ring_cell = Buf::<Buf<Option<T>>>::with_cap(1)
+    ring_cell.push(move ring)
+    Channel {
+      mtx: RawMutex::new(),
+      not_empty: Condvar::new(),
+      not_full: Condvar::new(),
+      ring_cell: ring_cell,
+      head: AtomicU64::new(0),
+      tail: AtomicU64::new(0),
+      count: AtomicU64::new(0),
+      ring_cap: AtomicU64::new(real_cap as u64),
+      closed: AtomicBool::new(false),
+      max_cap: bound,
+    }
+  }
+
+  pub fn send(self, val: T) -> bool with { Alloc, Thread } {
+    self.mtx.lock()
+    if self.max_cap > 0 {
+      while !self.closed.load_acquire() && (self.count.load() as usize) >= self.max_cap {
+        self.not_full.wait(self.mtx)
+      }
+    }
+    if self.closed.load_acquire() {
+      self.mtx.unlock()
+      return false
+    }
+
+    let mut cur_len = self.count.load() as usize
+    let mut cur_cap = self.ring_cap.load() as usize
+    let mut head = self.head.load() as usize
+    let mut tail = self.tail.load() as usize
+
+    let mut holder = Buf::<Buf<Option<T>>>::with_cap(1)
+    holder.push(Buf::<Option<T>>::new())
+    let p_cell = Ffi.buf_ptr(self.ring_cell)
+    let p_hold = Ffi.buf_ptr(holder)
+    let _ = sync_memcpy(p_hold, p_cell, 24)
+    let _ = sync_memset(p_cell, 0 as i32, 24)
+
+    if let Some(r) = holder.pop_move() {
+      let mut ring = sync_ensure_ring_cap::<T>(move r, head, cur_len, cur_cap)
+      if cur_len == cur_cap {
+        head = 0
+        tail = cur_len
+        cur_cap = cur_cap * 2
+        self.head.store(0)
+        self.ring_cap.store(cur_cap as u64)
+      }
+      if tail < ring.len {
+        ring[tail] = Some(val)
+      }
+      let next_tail = (tail + 1) & (cur_cap - 1)
+      self.tail.store(next_tail as u64)
+      self.count.store_release((cur_len + 1) as u64)
+
+      holder.push(move ring)
+      let p_hold2 = Ffi.buf_ptr(holder)
+      let _ = sync_memcpy(p_cell, p_hold2, 24)
+      let _ = sync_memset(p_hold2, 0 as i32, 24)
+    }
+    holder.free()
+
+    self.not_empty.notify_one()
+    self.mtx.unlock()
+    true
+  }
+
+  pub fn try_send(self, val: T) -> bool with { Alloc, Thread } {
+    self.mtx.lock()
+    if self.closed.load_acquire() {
+      self.mtx.unlock()
+      return false
+    }
+    let cur_len = self.count.load() as usize
+    if self.max_cap > 0 && cur_len >= self.max_cap {
+      self.mtx.unlock()
+      return false
+    }
+
+    let mut cur_cap = self.ring_cap.load() as usize
+    let mut head = self.head.load() as usize
+    let mut tail = self.tail.load() as usize
+
+    let mut holder = Buf::<Buf<Option<T>>>::with_cap(1)
+    holder.push(Buf::<Option<T>>::new())
+    let p_cell = Ffi.buf_ptr(self.ring_cell)
+    let p_hold = Ffi.buf_ptr(holder)
+    let _ = sync_memcpy(p_hold, p_cell, 24)
+    let _ = sync_memset(p_cell, 0 as i32, 24)
+
+    if let Some(r) = holder.pop_move() {
+      let mut ring = sync_ensure_ring_cap::<T>(move r, head, cur_len, cur_cap)
+      if cur_len == cur_cap {
+        head = 0
+        tail = cur_len
+        cur_cap = cur_cap * 2
+        self.head.store(0)
+        self.ring_cap.store(cur_cap as u64)
+      }
+      if tail < ring.len {
+        ring[tail] = Some(val)
+      }
+      let next_tail = (tail + 1) & (cur_cap - 1)
+      self.tail.store(next_tail as u64)
+      self.count.store_release((cur_len + 1) as u64)
+
+      holder.push(move ring)
+      let p_hold2 = Ffi.buf_ptr(holder)
+      let _ = sync_memcpy(p_cell, p_hold2, 24)
+      let _ = sync_memset(p_hold2, 0 as i32, 24)
+    }
+    holder.free()
+
+    self.not_empty.notify_one()
+    self.mtx.unlock()
+    true
+  }
+
+  pub fn try_recv(self) -> Option<T> with { Alloc, Thread } {
+    self.mtx.lock()
+    let cur_len = self.count.load() as usize
+    if cur_len == 0 {
+      self.mtx.unlock()
+      return Option::<T>::None
+    }
+
+    let cur_cap = self.ring_cap.load() as usize
+    let head = self.head.load() as usize
+
+    let mut holder = Buf::<Buf<Option<T>>>::with_cap(1)
+    holder.push(Buf::<Option<T>>::new())
+    let p_cell = Ffi.buf_ptr(self.ring_cell)
+    let p_hold = Ffi.buf_ptr(holder)
+    let _ = sync_memcpy(p_hold, p_cell, 24)
+    let _ = sync_memset(p_cell, 0 as i32, 24)
+
+    let mut out: Option<T> = Option::<T>::None
+    if let Some(r) = holder.pop_move() {
+      let mut ring = r
+      if head < ring.len {
+        out = ring[head]
+        ring[head] = Option::<T>::None
+      }
+      let next_head = (head + 1) & (cur_cap - 1)
+      self.head.store(next_head as u64)
+      self.count.store_release((cur_len - 1) as u64)
+
+      holder.push(move ring)
+      let p_hold2 = Ffi.buf_ptr(holder)
+      let _ = sync_memcpy(p_cell, p_hold2, 24)
+      let _ = sync_memset(p_hold2, 0 as i32, 24)
+    }
+    holder.free()
+
+    if self.max_cap > 0 {
+      self.not_full.notify_one()
+    }
+    self.mtx.unlock()
+    out
+  }
+
+  pub fn recv(self) -> Option<T> with { Alloc, Thread } {
+    self.mtx.lock()
+    while self.count.load() == 0 && !self.closed.load_acquire() {
+      self.not_empty.wait(self.mtx)
+    }
+    let cur_len = self.count.load() as usize
+    if cur_len == 0 {
+      self.mtx.unlock()
+      return Option::<T>::None
+    }
+
+    let cur_cap = self.ring_cap.load() as usize
+    let head = self.head.load() as usize
+
+    let mut holder = Buf::<Buf<Option<T>>>::with_cap(1)
+    holder.push(Buf::<Option<T>>::new())
+    let p_cell = Ffi.buf_ptr(self.ring_cell)
+    let p_hold = Ffi.buf_ptr(holder)
+    let _ = sync_memcpy(p_hold, p_cell, 24)
+    let _ = sync_memset(p_cell, 0 as i32, 24)
+
+    let mut out: Option<T> = Option::<T>::None
+    if let Some(r) = holder.pop_move() {
+      let mut ring = r
+      if head < ring.len {
+        out = ring[head]
+        ring[head] = Option::<T>::None
+      }
+      let next_head = (head + 1) & (cur_cap - 1)
+      self.head.store(next_head as u64)
+      self.count.store_release((cur_len - 1) as u64)
+
+      holder.push(move ring)
+      let p_hold2 = Ffi.buf_ptr(holder)
+      let _ = sync_memcpy(p_cell, p_hold2, 24)
+      let _ = sync_memset(p_hold2, 0 as i32, 24)
+    }
+    holder.free()
+
+    if self.max_cap > 0 {
+      self.not_full.notify_one()
+    }
+    self.mtx.unlock()
+    out
+  }
+
+  pub fn close(self) with { Thread } {
+    self.mtx.lock()
+    self.closed.store_release(true)
+    self.not_empty.notify_all()
+    self.not_full.notify_all()
+    self.mtx.unlock()
+  }
+
+  pub fn is_closed(self) -> bool {
+    self.closed.load_acquire()
+  }
+
+  pub fn len(self) -> usize {
+    self.count.load_acquire() as usize
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.count.load_acquire() == 0
+  }
+
+  pub fn drop(move self) with { Alloc, Thread } {
+    self.ring_cell.free()
+    self.closed.free()
+    self.ring_cap.free()
+    self.count.free()
+    self.tail.free()
+    self.head.free()
+    self.not_full.free()
+    self.not_empty.free()
+    self.mtx.free()
+  }
+
+  pub fn free(move self) with { Alloc, Thread } {
+    self.ring_cell.free()
+    self.closed.free()
+    self.ring_cap.free()
+    self.count.free()
+    self.tail.free()
+    self.head.free()
+    self.not_full.free()
+    self.not_empty.free()
+    self.mtx.free()
+    consume(move self)
+  }
+}
+
+// ============================================================================
+// 6. LinearChannel<T> — Ownership-transferring MPSC / MPMC channel for linear `T`
+//    (e.g., `Buf<u8>`, `StrBuf`, `Box<T>`) with automatic drop of undrained items.
+// ============================================================================
+
+pub linear struct LinearChannel<T> {
+  mtx: RawMutex,
+  not_empty: Condvar,
+  not_full: Condvar,
+  inbox_cell: Buf<Buf<T>>,
+  outbox_cell: Buf<Buf<T>>,
+  count: AtomicU64,
+  closed: AtomicBool,
+  max_cap: usize,
+}
+
+impl<T> LinearChannel<T> {
+  pub fn with_cap(cap: usize) -> LinearChannel<T> with { Alloc, Thread } {
+    let init_cap = sync_next_pow2(cap)
+    let mut inbox_cell = Buf::<Buf<T>>::with_cap(1)
+    inbox_cell.push(Buf::<T>::with_cap(init_cap))
+    let mut outbox_cell = Buf::<Buf<T>>::with_cap(1)
+    outbox_cell.push(Buf::<T>::with_cap(init_cap))
+    LinearChannel {
+      mtx: RawMutex::new(),
+      not_empty: Condvar::new(),
+      not_full: Condvar::new(),
+      inbox_cell: inbox_cell,
+      outbox_cell: outbox_cell,
+      count: AtomicU64::new(0),
+      closed: AtomicBool::new(false),
+      max_cap: 0,
+    }
+  }
+
+  pub fn new() -> LinearChannel<T> with { Alloc, Thread } {
+    LinearChannel::<T>::with_cap(16)
+  }
+
+  pub fn bounded(cap: usize) -> LinearChannel<T> with { Alloc, Thread } {
+    let mut bound = cap
+    if bound < 1 {
+      bound = 1
+    }
+    let init_cap = sync_next_pow2(bound)
+    let mut inbox_cell = Buf::<Buf<T>>::with_cap(1)
+    inbox_cell.push(Buf::<T>::with_cap(init_cap))
+    let mut outbox_cell = Buf::<Buf<T>>::with_cap(1)
+    outbox_cell.push(Buf::<T>::with_cap(init_cap))
+    LinearChannel {
+      mtx: RawMutex::new(),
+      not_empty: Condvar::new(),
+      not_full: Condvar::new(),
+      inbox_cell: inbox_cell,
+      outbox_cell: outbox_cell,
+      count: AtomicU64::new(0),
+      closed: AtomicBool::new(false),
+      max_cap: bound,
+    }
+  }
+
+  pub fn send(self, move val: T) -> bool with { Alloc, Thread } {
+    self.mtx.lock()
+    if self.max_cap > 0 {
+      while !self.closed.load_acquire() && (self.count.load() as usize) >= self.max_cap {
+        self.not_full.wait(self.mtx)
+      }
+    }
+    if self.closed.load_acquire() {
+      self.mtx.unlock()
+      // Drop `val` cleanly via a 1-slot Buf if channel is closed
+      let mut drop_box = Buf::<T>::with_cap(1)
+      drop_box.push(move val)
+      drop_box.free()
+      return false
+    }
+
+    let mut holder = Buf::<Buf<T>>::with_cap(1)
+    holder.push(Buf::<T>::new())
+    let p_cell = Ffi.buf_ptr(self.inbox_cell)
+    let p_hold = Ffi.buf_ptr(holder)
+    let _ = sync_memcpy(p_hold, p_cell, 24)
+    let _ = sync_memset(p_cell, 0 as i32, 24)
+
+    if let Some(b) = holder.pop_move() {
+      let mut inbox = b
+      inbox.push(move val)
+      let cur_len = self.count.load()
+      self.count.store_release(cur_len + 1)
+
+      holder.push(move inbox)
+      let p_hold2 = Ffi.buf_ptr(holder)
+      let _ = sync_memcpy(p_cell, p_hold2, 24)
+      let _ = sync_memset(p_hold2, 0 as i32, 24)
+    } else {
+      let mut drop_box = Buf::<T>::with_cap(1)
+      drop_box.push(move val)
+      drop_box.free()
+    }
+    holder.free()
+
+    self.not_empty.notify_one()
+    self.mtx.unlock()
+    true
+  }
+
+  pub fn try_recv(self) -> Option<T> with { Alloc, Thread } {
+    self.mtx.lock()
+    let cur_len = self.count.load()
+    if cur_len == 0 {
+      self.mtx.unlock()
+      return Option::<T>::None
+    }
+
+    let mut out_holder = Buf::<Buf<T>>::with_cap(1)
+    out_holder.push(Buf::<T>::new())
+    let p_out_cell = Ffi.buf_ptr(self.outbox_cell)
+    let p_out_hold = Ffi.buf_ptr(out_holder)
+    let _ = sync_memcpy(p_out_hold, p_out_cell, 24)
+    let _ = sync_memset(p_out_cell, 0 as i32, 24)
+
+    let result: Option<T> = if let Some(ob) = out_holder.pop_move() {
+      let mut outbox = ob
+      if outbox.len == 0 {
+        let mut in_holder = Buf::<Buf<T>>::with_cap(1)
+        in_holder.push(Buf::<T>::new())
+        let p_in_cell = Ffi.buf_ptr(self.inbox_cell)
+        let p_in_hold = Ffi.buf_ptr(in_holder)
+        let _ = sync_memcpy(p_in_hold, p_in_cell, 24)
+        let _ = sync_memset(p_in_cell, 0 as i32, 24)
+        if let Some(ib) = in_holder.pop_move() {
+          let mut inbox = ib
+          while let Some(item) = inbox.pop_move() {
+            outbox.push(move item)
+          }
+          in_holder.push(move inbox)
+          let p_in_hold2 = Ffi.buf_ptr(in_holder)
+          let _ = sync_memcpy(p_in_cell, p_in_hold2, 24)
+          let _ = sync_memset(p_in_hold2, 0 as i32, 24)
+        }
+        in_holder.free()
+      }
+      let popped = outbox.pop_move()
+      self.count.store_release(cur_len - 1)
+
+      out_holder.push(move outbox)
+      let p_out_hold2 = Ffi.buf_ptr(out_holder)
+      let _ = sync_memcpy(p_out_cell, p_out_hold2, 24)
+      let _ = sync_memset(p_out_hold2, 0 as i32, 24)
+      popped
+    } else {
+      Option::<T>::None
+    }
+    out_holder.free()
+
+    if self.max_cap > 0 {
+      self.not_full.notify_one()
+    }
+    self.mtx.unlock()
+    result
+  }
+
+  pub fn recv(self) -> Option<T> with { Alloc, Thread } {
+    self.mtx.lock()
+    while self.count.load() == 0 && !self.closed.load_acquire() {
+      self.not_empty.wait(self.mtx)
+    }
+    let cur_len = self.count.load()
+    if cur_len == 0 {
+      self.mtx.unlock()
+      return Option::<T>::None
+    }
+
+    let mut out_holder = Buf::<Buf<T>>::with_cap(1)
+    out_holder.push(Buf::<T>::new())
+    let p_out_cell = Ffi.buf_ptr(self.outbox_cell)
+    let p_out_hold = Ffi.buf_ptr(out_holder)
+    let _ = sync_memcpy(p_out_hold, p_out_cell, 24)
+    let _ = sync_memset(p_out_cell, 0 as i32, 24)
+
+    let result: Option<T> = if let Some(ob) = out_holder.pop_move() {
+      let mut outbox = ob
+      if outbox.len == 0 {
+        let mut in_holder = Buf::<Buf<T>>::with_cap(1)
+        in_holder.push(Buf::<T>::new())
+        let p_in_cell = Ffi.buf_ptr(self.inbox_cell)
+        let p_in_hold = Ffi.buf_ptr(in_holder)
+        let _ = sync_memcpy(p_in_hold, p_in_cell, 24)
+        let _ = sync_memset(p_in_cell, 0 as i32, 24)
+        if let Some(ib) = in_holder.pop_move() {
+          let mut inbox = ib
+          while let Some(item) = inbox.pop_move() {
+            outbox.push(move item)
+          }
+          in_holder.push(move inbox)
+          let p_in_hold2 = Ffi.buf_ptr(in_holder)
+          let _ = sync_memcpy(p_in_cell, p_in_hold2, 24)
+          let _ = sync_memset(p_in_hold2, 0 as i32, 24)
+        }
+        in_holder.free()
+      }
+      let popped = outbox.pop_move()
+      self.count.store_release(cur_len - 1)
+
+      out_holder.push(move outbox)
+      let p_out_hold2 = Ffi.buf_ptr(out_holder)
+      let _ = sync_memcpy(p_out_cell, p_out_hold2, 24)
+      let _ = sync_memset(p_out_hold2, 0 as i32, 24)
+      popped
+    } else {
+      Option::<T>::None
+    }
+    out_holder.free()
+
+    if self.max_cap > 0 {
+      self.not_full.notify_one()
+    }
+    self.mtx.unlock()
+    result
+  }
+
+  pub fn close(self) with { Thread } {
+    self.mtx.lock()
+    self.closed.store_release(true)
+    self.not_empty.notify_all()
+    self.not_full.notify_all()
+    self.mtx.unlock()
+  }
+
+  pub fn is_closed(self) -> bool {
+    self.closed.load_acquire()
+  }
+
+  pub fn len(self) -> usize {
+    self.count.load_acquire() as usize
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.count.load_acquire() == 0
+  }
+
+  pub fn drop(move self) with { Alloc, Thread } {
+    self.outbox_cell.free()
+    self.inbox_cell.free()
+    self.closed.free()
+    self.count.free()
+    self.not_full.free()
+    self.not_empty.free()
+    self.mtx.free()
+  }
+
+  pub fn free(move self) with { Alloc, Thread } {
+    self.outbox_cell.free()
+    self.inbox_cell.free()
+    self.closed.free()
+    self.count.free()
+    self.not_full.free()
+    self.not_empty.free()
+    self.mtx.free()
+    consume(move self)
+  }
+}

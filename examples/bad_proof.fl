@@ -1,0 +1,29 @@
+// Negative control: missing scalar tail loop MUST fail Tier-2 proof (F401)
+
+spec fn count_byte_spec(xs: Slice<u8>, needle: u8) -> usize {
+  let mut n: usize = 0
+  for i in 0..xs.len {
+    if xs[i] == needle { n = n + 1 }
+  }
+  n
+}
+
+fn missing_tail(xs: Slice<u8>, needle: u8) -> usize
+  ensures result == count_byte_spec(xs, needle)
+{
+  let v = u8x16::splat(needle)
+  let mut i: usize = 0
+  let mut total: usize = 0
+  while i + 16 <= xs.len
+    invariant i <= xs.len
+    invariant total == count_byte_spec(xs[0..i], needle)
+    decreases xs.len - i
+  {
+    let chunk = u8x16::load(xs, i)
+    total = total + chunk.eq(v).count()
+    i = i + 16
+  }
+  total
+} proof {
+  induction_chunk16; omega; simp
+}

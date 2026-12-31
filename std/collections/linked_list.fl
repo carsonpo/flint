@@ -1,0 +1,312 @@
+// std/collections/linked_list.fl — Arena-backed doubly-linked list `LinkedList<T>` with
+// copyable `NodeId` handles and O(1) intrusive freelist reuse.
+// Zero interior pointers, zero `Unsafe`, zero `@trusted`, works on ARM64, x86-64, and WASM32.
+
+pub const NODE_NONE: u32 = 4294967295
+
+pub struct NodeId {
+  idx: u32,
+}
+
+impl NodeId {
+  pub fn none() -> NodeId {
+    NodeId { idx: NODE_NONE }
+  }
+
+  pub fn from_u32(idx: u32) -> NodeId {
+    NodeId { idx: idx }
+  }
+
+  pub fn is_none(self) -> bool {
+    self.idx == NODE_NONE
+  }
+
+  pub fn is_some(self) -> bool {
+    self.idx != NODE_NONE
+  }
+
+  pub fn index(self) -> u32 {
+    self.idx
+  }
+}
+
+pub linear struct LinkedList<T> {
+  vals: Buf<T>,
+  prevs: Buf<u32>,
+  nexts: Buf<u32>,
+  alive: Buf<u8>,
+  head: u32,
+  tail: u32,
+  free_head: u32,
+  len: usize,
+}
+
+impl<T> LinkedList<T> {
+  pub fn with_cap(cap: usize) -> LinkedList<T> with { Alloc } {
+    let c = if cap < 8 { 8 } else { cap }
+    LinkedList {
+      vals: Buf<T>::with_cap(c),
+      prevs: Buf<u32>::with_cap(c),
+      nexts: Buf<u32>::with_cap(c),
+      alive: Buf<u8>::with_cap(c),
+      head: NODE_NONE,
+      tail: NODE_NONE,
+      free_head: NODE_NONE,
+      len: 0,
+    }
+  }
+
+  pub fn new() -> LinkedList<T> with { Alloc } {
+    LinkedList::<T>::with_cap(16)
+  }
+
+  pub fn len(self) -> usize {
+    self.len
+  }
+
+  pub fn arena_len(self) -> usize {
+    self.vals.len
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.len == 0
+  }
+
+  fn is_valid_idx(self, idx: u32) -> bool {
+    if idx == NODE_NONE {
+      return false
+    }
+    let u = idx as usize
+    u < self.alive.len && self.alive[u] == 1
+  }
+
+  fn alloc_node(inout self, val: T) -> u32 with { Alloc } {
+    if self.free_head != NODE_NONE {
+      let idx = self.free_head
+      let u = idx as usize
+      if u < self.nexts.len {
+        self.free_head = self.nexts[u]
+      } else {
+        self.free_head = NODE_NONE
+      }
+      if u < self.vals.len { self.vals[u] = val }
+      if u < self.prevs.len { self.prevs[u] = NODE_NONE }
+      if u < self.nexts.len { self.nexts[u] = NODE_NONE }
+      if u < self.alive.len { self.alive[u] = 1 }
+      return idx
+    }
+    let idx = self.vals.len as u32
+    self.vals.push(val)
+    self.prevs.push(NODE_NONE)
+    self.nexts.push(NODE_NONE)
+    self.alive.push(1)
+    idx
+  }
+
+  fn release_node(inout self, idx: u32) {
+    let u = idx as usize
+    if u < self.alive.len { self.alive[u] = 0 }
+    if u < self.prevs.len { self.prevs[u] = NODE_NONE }
+    if u < self.nexts.len { self.nexts[u] = self.free_head }
+    self.free_head = idx
+  }
+
+  pub fn push_front(inout self, val: T) -> NodeId with { Alloc } {
+    let idx = self.alloc_node(val)
+    let u = idx as usize
+    let old_head = self.head
+    if u < self.nexts.len { self.nexts[u] = old_head }
+    if u < self.prevs.len { self.prevs[u] = NODE_NONE }
+    if old_head != NODE_NONE {
+      let hu = old_head as usize
+      if hu < self.prevs.len { self.prevs[hu] = idx }
+    } else {
+      self.tail = idx
+    }
+    self.head = idx
+    self.len = self.len + 1
+    NodeId { idx: idx }
+  }
+
+  pub fn push_back(inout self, val: T) -> NodeId with { Alloc } {
+    let idx = self.alloc_node(val)
+    let u = idx as usize
+    let old_tail = self.tail
+    if u < self.prevs.len { self.prevs[u] = old_tail }
+    if u < self.nexts.len { self.nexts[u] = NODE_NONE }
+    if old_tail != NODE_NONE {
+      let tu = old_tail as usize
+      if tu < self.nexts.len { self.nexts[tu] = idx }
+    } else {
+      self.head = idx
+    }
+    self.tail = idx
+    self.len = self.len + 1
+    NodeId { idx: idx }
+  }
+
+  pub fn pop_front(inout self) -> Option<T> {
+    if self.head == NODE_NONE {
+      return None
+    }
+    let h = self.head
+    self.remove(NodeId { idx: h })
+  }
+
+  pub fn pop_back(inout self) -> Option<T> {
+    if self.tail == NODE_NONE {
+      return None
+    }
+    let t = self.tail
+    self.remove(NodeId { idx: t })
+  }
+
+  pub fn insert_after(inout self, id: NodeId, val: T) -> Option<NodeId> with { Alloc } {
+    if !self.is_valid_idx(id.idx) {
+      return None
+    }
+    let idx = self.alloc_node(val)
+    let u = idx as usize
+    let au = id.idx as usize
+    let old_next = if au < self.nexts.len { self.nexts[au] } else { NODE_NONE }
+    if u < self.prevs.len { self.prevs[u] = id.idx }
+    if u < self.nexts.len { self.nexts[u] = old_next }
+    if au < self.nexts.len { self.nexts[au] = idx }
+    if old_next != NODE_NONE {
+      let nu = old_next as usize
+      if nu < self.prevs.len { self.prevs[nu] = idx }
+    } else {
+      self.tail = idx
+    }
+    self.len = self.len + 1
+    Some(NodeId { idx: idx })
+  }
+
+  pub fn insert_before(inout self, id: NodeId, val: T) -> Option<NodeId> with { Alloc } {
+    if !self.is_valid_idx(id.idx) {
+      return None
+    }
+    let idx = self.alloc_node(val)
+    let u = idx as usize
+    let au = id.idx as usize
+    let old_prev = if au < self.prevs.len { self.prevs[au] } else { NODE_NONE }
+    if u < self.prevs.len { self.prevs[u] = old_prev }
+    if u < self.nexts.len { self.nexts[u] = id.idx }
+    if au < self.prevs.len { self.prevs[au] = idx }
+    if old_prev != NODE_NONE {
+      let pu = old_prev as usize
+      if pu < self.nexts.len { self.nexts[pu] = idx }
+    } else {
+      self.head = idx
+    }
+    self.len = self.len + 1
+    Some(NodeId { idx: idx })
+  }
+
+  pub fn remove(inout self, id: NodeId) -> Option<T> {
+    if !self.is_valid_idx(id.idx) {
+      return None
+    }
+    let u = id.idx as usize
+    if u >= self.vals.len {
+      return None
+    }
+    let val = self.vals[u]
+    let prev = if u < self.prevs.len { self.prevs[u] } else { NODE_NONE }
+    let next = if u < self.nexts.len { self.nexts[u] } else { NODE_NONE }
+    if prev != NODE_NONE {
+      let pu = prev as usize
+      if pu < self.nexts.len { self.nexts[pu] = next }
+    } else {
+      self.head = next
+    }
+    if next != NODE_NONE {
+      let nu = next as usize
+      if nu < self.prevs.len { self.prevs[nu] = prev }
+    } else {
+      self.tail = prev
+    }
+    self.release_node(id.idx)
+    self.len = self.len - 1
+    Some(val)
+  }
+
+  pub fn get(self, id: NodeId) -> Option<T> {
+    if !self.is_valid_idx(id.idx) {
+      return None
+    }
+    let u = id.idx as usize
+    if u < self.vals.len {
+      return Some(self.vals[u])
+    }
+    None
+  }
+
+  pub fn set(inout self, id: NodeId, val: T) -> bool {
+    if !self.is_valid_idx(id.idx) {
+      return false
+    }
+    let u = id.idx as usize
+    if u < self.vals.len {
+      self.vals[u] = val
+      return true
+    }
+    false
+  }
+
+  pub fn front_id(self) -> NodeId {
+    NodeId { idx: self.head }
+  }
+
+  pub fn back_id(self) -> NodeId {
+    NodeId { idx: self.tail }
+  }
+
+  pub fn next_id(self, id: NodeId) -> NodeId {
+    if !self.is_valid_idx(id.idx) {
+      return NodeId { idx: NODE_NONE }
+    }
+    let u = id.idx as usize
+    if u < self.nexts.len {
+      return NodeId { idx: self.nexts[u] }
+    }
+    NodeId { idx: NODE_NONE }
+  }
+
+  pub fn prev_id(self, id: NodeId) -> NodeId {
+    if !self.is_valid_idx(id.idx) {
+      return NodeId { idx: NODE_NONE }
+    }
+    let u = id.idx as usize
+    if u < self.prevs.len {
+      return NodeId { idx: self.prevs[u] }
+    }
+    NodeId { idx: NODE_NONE }
+  }
+
+  pub fn clear(inout self) {
+    self.vals.clear()
+    self.prevs.clear()
+    self.nexts.clear()
+    self.alive.clear()
+    self.head = NODE_NONE
+    self.tail = NODE_NONE
+    self.free_head = NODE_NONE
+    self.len = 0
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.vals.free()
+    self.prevs.free()
+    self.nexts.free()
+    self.alive.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.vals.free()
+    self.prevs.free()
+    self.nexts.free()
+    self.alive.free()
+    consume(move self)
+  }
+}

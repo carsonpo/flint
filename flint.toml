@@ -1,0 +1,6 @@
+[packages]
+demo = "packages/demo"
+tokenizer = "packages/tokenizer"
+grammar = "packages/grammar"
+safetensors = "packages/safetensors"
+verified_weights = "packages/verified_weights"

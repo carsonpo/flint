@@ -1,0 +1,7 @@
+// Negative control: assigning out-of-range value to a refined `usize in 0..10` MUST fail with F302!
+
+fn bad_refined() -> usize {
+  let mut slot: usize in 0..10 = 0
+  slot = 999
+  slot
+}

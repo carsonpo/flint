@@ -1,0 +1,545 @@
+// std/sort.fl — Deterministic generic sorting (introsort) & formally verified binary search.
+// Zero `Unsafe` blocks, zero `@trusted`, zero heap allocations in sort/search/dedup/reverse.
+// Works on any copyable `T` supported by structural `cmp_ord` (integers, floats, bool, POD structs, enums).
+
+// ============================================================================
+// Part 1: Formal Verification Theorems & Verified Search Bounds
+// ============================================================================
+
+// Overflow-free midpoint lies strictly within [lo, hi) whenever lo < hi.
+pub theorem midpoint_bounds(lo: usize, hi: usize)
+  requires lo < hi
+  ensures lo + ((hi - lo) >> 1) >= lo
+  ensures lo + ((hi - lo) >> 1) < hi
+{
+  omega
+}
+
+// Overflow-free division midpoint is always within [lo, hi].
+pub theorem midpoint_div_bounds(lo: usize, hi: usize)
+  requires lo <= hi
+  ensures lo + (hi - lo) / 2 >= lo
+  ensures lo + (hi - lo) / 2 <= hi
+{
+  omega
+}
+
+// Partition split progress: any split point `p` strictly inside (lo, hi) produces
+// strictly smaller left `[lo, p)` and right `[p, hi)` subranges.
+pub theorem partition_split_progress(lo: usize, p: usize, hi: usize)
+  requires lo < p && p < hi
+  ensures p - lo < hi - lo
+  ensures hi - p < hi - lo
+  ensures (p - lo) + (hi - p) == hi - lo
+{
+  omega
+}
+
+// Swap & range indexing safety: for `lo <= i < hi <= n` and `lo <= j < hi <= n`,
+// both indices are in bounds of the buffer of length `n`.
+pub theorem swap_indices_in_bounds(lo: usize, hi: usize, i: usize, j: usize, n: usize)
+  requires lo <= hi && hi <= n
+  requires lo <= i && i < hi
+  requires lo <= j && j < hi
+  ensures i < n && j < n
+{
+  omega
+}
+
+// Heapsort child index offset safety: for `root < n`, `left = 2*root + 1 < n`,
+// `lo + left < lo + n <= buf_len`.
+pub theorem heap_child_in_bounds(lo: usize, root: usize, n: usize, buf_len: usize)
+  requires lo + n <= buf_len
+  requires 2 * root + 1 < n
+  ensures lo + root < buf_len
+  ensures lo + (2 * root + 1) < buf_len
+{
+  omega
+}
+
+// Adjacent sortedness implies full pairwise monotonicity (proved by Peano induction).
+theorem sort_adj_implies_step(xs: Slice<u64>, i: usize, d: usize)
+  requires i + d < xs.len
+  requires forall k in 0..xs.len - 1: xs[k] <= xs[k + 1]
+  ensures xs[i] <= xs[i + d]
+{
+  induction d {
+    omega
+  } step {
+    assert xs[i + d] <= xs[i + d + 1]
+    omega
+  }
+}
+
+theorem sort_adj_to_mono(xs: Slice<u64>)
+  requires forall k in 0..xs.len - 1: xs[k] <= xs[k + 1]
+  ensures forall i in 0..xs.len: forall j in i..xs.len: xs[i] <= xs[j]
+{
+  intro i
+  intro j
+  use_lemma sort_adj_implies_step(xs, i, j - i)
+  omega
+}
+
+// Formally verified overflow-free binary search on sorted `Slice<u64>` (returns `xs.len` if absent).
+pub fn binary_search_u64_verified(xs: Slice<u64>, target: u64) -> usize
+  requires forall k in 0..xs.len - 1: xs[k] <= xs[k + 1]
+  ensures result <= xs.len
+  ensures (result < xs.len && xs[result] == target)
+    || (result == xs.len && (forall i in 0..xs.len: xs[i] != target))
+{
+  use_lemma sort_adj_to_mono(xs)
+  let mut lo: usize = 0
+  let mut hi: usize = xs.len
+  while lo < hi
+    invariant lo <= hi && hi <= xs.len
+    invariant forall i in 0..xs.len: forall j in i..xs.len: xs[i] <= xs[j]
+    invariant forall i in 0..lo: xs[i] < target
+    invariant forall i in hi..xs.len: xs[i] > target
+    decreases hi - lo
+  {
+    let mid = lo + ((hi - lo) >> 1)
+    let v = xs[mid]
+    if v == target {
+      return mid
+    }
+    if v < target {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  xs.len
+} proof {
+  omega
+}
+
+// Formally verified overflow-free lower_bound on sorted `Slice<u64>`:
+// returns first index `res <= xs.len` with `xs[res] >= target` (and all `i < res` have `xs[i] < target`).
+pub fn lower_bound_u64_verified(xs: Slice<u64>, target: u64) -> usize
+  requires forall k in 0..xs.len - 1: xs[k] <= xs[k + 1]
+  ensures result <= xs.len
+  ensures forall i in 0..result: xs[i] < target
+  ensures forall i in result..xs.len: xs[i] >= target
+{
+  use_lemma sort_adj_to_mono(xs)
+  let mut lo: usize = 0
+  let mut hi: usize = xs.len
+  while lo < hi
+    invariant lo <= hi && hi <= xs.len
+    invariant forall i in 0..xs.len: forall j in i..xs.len: xs[i] <= xs[j]
+    invariant forall i in 0..lo: xs[i] < target
+    invariant forall i in hi..xs.len: xs[i] >= target
+    decreases hi - lo
+  {
+    let mid = lo + ((hi - lo) >> 1)
+    if xs[mid] < target {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+} proof {
+  omega
+}
+
+// Formally verified overflow-free upper_bound on sorted `Slice<u64>`:
+// returns first index `res <= xs.len` with `xs[res] > target` (and all `i < res` have `xs[i] <= target`).
+pub fn upper_bound_u64_verified(xs: Slice<u64>, target: u64) -> usize
+  requires forall k in 0..xs.len - 1: xs[k] <= xs[k + 1]
+  ensures result <= xs.len
+  ensures forall i in 0..result: xs[i] <= target
+  ensures forall i in result..xs.len: xs[i] > target
+{
+  use_lemma sort_adj_to_mono(xs)
+  let mut lo: usize = 0
+  let mut hi: usize = xs.len
+  while lo < hi
+    invariant lo <= hi && hi <= xs.len
+    invariant forall i in 0..xs.len: forall j in i..xs.len: xs[i] <= xs[j]
+    invariant forall i in 0..lo: xs[i] <= target
+    invariant forall i in hi..xs.len: xs[i] > target
+    decreases hi - lo
+  {
+    let mid = lo + ((hi - lo) >> 1)
+    if xs[mid] <= target {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+} proof {
+  omega
+}
+
+// Verified O(n) sortedness predicate for `Slice<u64>` (soundness + completeness), enabling
+// unverified callers to discharge the `forall` precondition of the `*_u64_verified` searches.
+pub fn is_sorted_u64_verified(xs: Slice<u64>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall k in 0..xs.len - 1: xs[k] <= xs[k + 1])
+  ensures (result == 0) => !(forall k in 0..xs.len - 1: xs[k] <= xs[k + 1])
+{
+  if xs.len == 0 {
+    return 1
+  }
+  let mut i: usize = 0
+  while i + 1 < xs.len
+    invariant i < xs.len
+    invariant forall k in 0..i: xs[k] <= xs[k + 1]
+    decreases xs.len - i
+  {
+    if xs[i] > xs[i + 1] {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+pub fn binary_search_u64_checked(xs: Slice<u64>, target: u64) -> usize
+  ensures result <= xs.len
+  ensures (result < xs.len) => (xs[result] == target)
+{
+  let ok = is_sorted_u64_verified(xs)
+  if ok == 0 {
+    return xs.len
+  }
+  binary_search_u64_verified(xs, target)
+} proof {
+  omega
+}
+
+pub fn lower_bound_u64_checked(xs: Slice<u64>, target: u64) -> usize
+  ensures result <= xs.len
+{
+  let ok = is_sorted_u64_verified(xs)
+  if ok == 0 {
+    return xs.len
+  }
+  lower_bound_u64_verified(xs, target)
+} proof {
+  omega
+}
+
+pub fn upper_bound_u64_checked(xs: Slice<u64>, target: u64) -> usize
+  ensures result <= xs.len
+{
+  let ok = is_sorted_u64_verified(xs)
+  if ok == 0 {
+    return xs.len
+  }
+  upper_bound_u64_verified(xs, target)
+} proof {
+  omega
+}
+
+// ============================================================================
+// Part 2: Generic Binary Search, Bounds, Sortedness, Reverse, Dedup
+// ============================================================================
+
+pub fn is_sorted<T>(s: Slice<T>) -> bool {
+  if s.len <= 1 {
+    return true
+  }
+  let mut i: usize = 0
+  while i + 1 < s.len {
+    if cmp_ord(s[i], s[i + 1]) > 0 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+pub fn binary_search<T>(s: Slice<T>, target: T) -> Option<usize> {
+  let mut lo: usize = 0
+  let mut hi: usize = s.len
+  while lo < hi {
+    let mid = lo + ((hi - lo) >> 1)
+    let c = cmp_ord(s[mid], target)
+    if c == 0 {
+      return Some(mid)
+    }
+    if c < 0 {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  None
+}
+
+// Returns the first index in `0..=s.len` where `s[i] >= target`.
+pub fn lower_bound<T>(s: Slice<T>, target: T) -> usize
+  ensures result <= s.len
+{
+  let mut lo: usize = 0
+  let mut hi: usize = s.len
+  while lo < hi
+    invariant lo <= hi && hi <= s.len
+    decreases hi - lo
+  {
+    let mid = lo + ((hi - lo) >> 1)
+    if cmp_ord(s[mid], target) < 0 {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+} proof {
+  omega
+}
+
+// Returns the first index in `0..=s.len` where `s[i] > target`.
+pub fn upper_bound<T>(s: Slice<T>, target: T) -> usize
+  ensures result <= s.len
+{
+  let mut lo: usize = 0
+  let mut hi: usize = s.len
+  while lo < hi
+    invariant lo <= hi && hi <= s.len
+    decreases hi - lo
+  {
+    let mid = lo + ((hi - lo) >> 1)
+    if cmp_ord(s[mid], target) <= 0 {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+} proof {
+  omega
+}
+
+// Reverses `buf` in place in O(n) time and O(1) space.
+pub fn reverse<T>(inout buf: Buf<T>) {
+  let n = buf.len
+  if n <= 1 {
+    return
+  }
+  let mut lo: usize = 0
+  let mut hi: usize = n - 1
+  while lo < hi {
+    if lo < buf.len && hi < buf.len {
+      let tmp = buf[lo]
+      buf[lo] = buf[hi]
+      buf[hi] = tmp
+    }
+    lo = lo + 1
+    hi = hi - 1
+  }
+}
+
+// Removes consecutive duplicate elements from `buf` in place (according to `cmp_ord == 0`).
+pub fn dedup<T>(inout buf: Buf<T>) {
+  let n = buf.len
+  if n <= 1 {
+    return
+  }
+  let mut write: usize = 1
+  let mut read: usize = 1
+  while read < n {
+    if write > 0 {
+      let prev = write - 1
+      if read < buf.len && prev < buf.len {
+        if cmp_ord(buf[read], buf[prev]) != 0 {
+          if write < buf.len {
+            buf[write] = buf[read]
+          }
+          write = write + 1
+        }
+      }
+    }
+    read = read + 1
+  }
+  while buf.len > write {
+    let _dropped = buf.pop()
+  }
+}
+
+// ============================================================================
+// Part 3: Hybrid Introsort (Median-of-3 Quicksort + Heapsort + Insertion Sort)
+// ============================================================================
+
+fn sort_swap<T>(inout buf: Buf<T>, i: usize, j: usize) {
+  if i < buf.len && j < buf.len {
+    let tmp = buf[i]
+    buf[i] = buf[j]
+    buf[j] = tmp
+  }
+}
+
+fn insertion_sort_range<T>(inout buf: Buf<T>, lo: usize, hi: usize) {
+  if hi <= lo + 1 || hi > buf.len {
+    return
+  }
+  let mut i: usize = lo + 1
+  while i < hi {
+    if i < buf.len {
+      let key = buf[i]
+      let mut j: usize = i
+      while j > lo {
+        let prev = j - 1
+        if prev < buf.len && j < buf.len {
+          if cmp_ord(buf[prev], key) > 0 {
+            buf[j] = buf[prev]
+            j = prev
+          } else {
+            break
+          }
+        } else {
+          break
+        }
+      }
+      if j < buf.len {
+        buf[j] = key
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn heap_sift_down<T>(inout buf: Buf<T>, lo: usize, n: usize, start: usize) {
+  let mut root: usize = start
+  while true {
+    let left: usize = root * 2 + 1
+    if left >= n {
+      break
+    }
+    let mut largest: usize = root
+    let l_idx: usize = lo + left
+    let lg_idx1: usize = lo + largest
+    if l_idx < buf.len && lg_idx1 < buf.len {
+      if cmp_ord(buf[l_idx], buf[lg_idx1]) > 0 {
+        largest = left
+      }
+    }
+    let right: usize = left + 1
+    if right < n {
+      let r_idx: usize = lo + right
+      let lg_idx2: usize = lo + largest
+      if r_idx < buf.len && lg_idx2 < buf.len {
+        if cmp_ord(buf[r_idx], buf[lg_idx2]) > 0 {
+          largest = right
+        }
+      }
+    }
+    if largest == root {
+      break
+    }
+    sort_swap(inout buf, lo + root, lo + largest)
+    root = largest
+  }
+}
+
+fn heapsort_range<T>(inout buf: Buf<T>, lo: usize, hi: usize) {
+  if hi <= lo + 1 || hi > buf.len {
+    return
+  }
+  let n: usize = hi - lo
+  // Build max-heap bottom-up
+  let mut i: usize = n >> 1
+  while i > 0 {
+    i = i - 1
+    heap_sift_down(inout buf, lo, n, i)
+  }
+  // Extract max repeatedly
+  let mut end: usize = n - 1
+  while end > 0 {
+    sort_swap(inout buf, lo, lo + end)
+    heap_sift_down(inout buf, lo, end, 0)
+    end = end - 1
+  }
+}
+
+fn sort_log2_depth(n: usize) -> usize {
+  let mut x: usize = n
+  let mut d: usize = 0
+  while x > 1 {
+    x = x >> 1
+    d = d + 1
+  }
+  d * 2
+}
+
+fn introsort_range<T>(inout buf: Buf<T>, lo_init: usize, hi_init: usize, depth_init: usize) {
+  let mut lo: usize = lo_init
+  let mut hi: usize = hi_init
+  let mut depth: usize = depth_init
+
+  while hi > lo + 16 {
+    if hi > buf.len {
+      return
+    }
+    if depth == 0 {
+      heapsort_range(inout buf, lo, hi)
+      return
+    }
+    depth = depth - 1
+
+    // Median-of-3 pivot selection: sort (lo, mid, last) so buf[lo] <= pivot <= buf[last]
+    let mid: usize = lo + ((hi - lo) >> 1)
+    let last: usize = hi - 1
+    if lo < buf.len && mid < buf.len && cmp_ord(buf[mid], buf[lo]) < 0 {
+      sort_swap(inout buf, lo, mid)
+    }
+    if lo < buf.len && last < buf.len && cmp_ord(buf[last], buf[lo]) < 0 {
+      sort_swap(inout buf, lo, last)
+    }
+    if mid < buf.len && last < buf.len && cmp_ord(buf[last], buf[mid]) < 0 {
+      sort_swap(inout buf, mid, last)
+    }
+    if mid >= buf.len {
+      return
+    }
+    let pivot = buf[mid]
+
+    // Hoare partition with guaranteed sentinels buf[lo] <= pivot <= buf[last].
+    // Result split point `i` satisfies `lo < i < hi`, with [lo..i) <= pivot and [i..hi) >= pivot.
+    let mut i: usize = lo
+    let mut j: usize = last
+    while true {
+      i = i + 1
+      while i < last && i < buf.len && cmp_ord(buf[i], pivot) < 0 {
+        i = i + 1
+      }
+      j = j - 1
+      while j > lo && j < buf.len && cmp_ord(buf[j], pivot) > 0 {
+        j = j - 1
+      }
+      if i >= j {
+        break
+      }
+      sort_swap(inout buf, i, j)
+    }
+
+    // Recurse on smaller partition, loop on larger partition (bounds call stack to O(log n))
+    let left_len: usize = i - lo
+    let right_len: usize = hi - i
+    if left_len < right_len {
+      introsort_range(inout buf, lo, i, depth)
+      lo = i
+    } else {
+      introsort_range(inout buf, i, hi, depth)
+      hi = i
+    }
+  }
+
+  insertion_sort_range(inout buf, lo, hi)
+}
+
+// Deterministic in-place hybrid introsort: guaranteed O(n log n) worst case, O(1) extra heap.
+pub fn sort<T>(inout buf: Buf<T>) {
+  let n = buf.len
+  if n <= 1 {
+    return
+  }
+  let max_depth = sort_log2_depth(n)
+  introsort_range(inout buf, 0, n, max_depth)
+}

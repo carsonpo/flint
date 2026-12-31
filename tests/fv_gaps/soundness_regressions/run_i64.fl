@@ -1,0 +1,18 @@
+theorem neg(x: i64)
+  ensures x % 2 >= 0
+{
+  omega
+}
+
+fn g(x: i64) -> i64
+  ensures result >= 0
+{
+  use_lemma neg(x)
+  let r = x % 2
+  r
+} proof { omega }
+
+test "g is never negative" {
+  let v: i64 = 0 - 7
+  assert g(v) >= 0
+}

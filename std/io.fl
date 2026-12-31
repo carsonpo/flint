@@ -1,0 +1,259 @@
+// std/io.fl — Raw POSIX Stdio & Language Server Protocol (LSP) Framing (`0` Unsafe, `0` @trusted).
+// Works identically on macOS ARM64 and Linux x86-64.
+
+use "std/string.fl"
+
+// ---- Platform-specific POSIX C bindings ----
+
+@cfg(macos)
+@link_name("__error")
+extern "C" fn io_posix_errno_ptr() -> u64 with { Fs }
+
+@cfg(linux)
+@link_name("__errno_location")
+extern "C" fn io_posix_errno_ptr() -> u64 with { Fs }
+
+@link_name("read")
+extern "C" fn io_posix_read(fd: i32, buf: u64, count: usize) -> i64 with { Fs }
+
+@link_name("write")
+extern "C" fn io_posix_write(fd: i32, buf: u64, count: usize) -> i64 with { Fs }
+
+// ---- Internal helpers ----
+
+fn io_last_errno() -> i32 with { Fs, Ffi } {
+  let p = io_posix_errno_ptr()
+  if p == 0 {
+    return 1 as i32
+  }
+  Ffi.read_i32(p)
+}
+
+fn io_fd_write(fd: i32, data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi } {
+  if data.len == 0 {
+    return Ok(0)
+  }
+  while true {
+    let n = io_posix_write(fd, Ffi.slice_ptr(data), data.len)
+    if n < 0 {
+      let err = io_last_errno()
+      if err == 4 {
+        continue  // EINTR
+      }
+      return Err(err)
+    }
+    return Ok(n as usize)
+  }
+  Ok(0)
+}
+
+fn io_fd_write_all(fd: i32, data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi } {
+  let mut off: usize = 0
+  while off < data.len {
+    let n = io_fd_write(fd, data[off..data.len])?
+    if n == 0 {
+      return Err(5 as i32)  // EIO
+    }
+    off = off + n
+  }
+  Ok(off)
+}
+
+fn io_ascii_lower(b: u8) -> u8 {
+  if b >= b'A' && b <= b'Z' {
+    return b + 32
+  }
+  b
+}
+
+fn io_starts_with_ci(s: Slice<u8>, lower_prefix: Slice<u8>) -> bool {
+  if lower_prefix.len > s.len {
+    return false
+  }
+  for i in 0..lower_prefix.len {
+    if i >= s.len {
+      return false
+    }
+    if io_ascii_lower(s[i]) != lower_prefix[i] {
+      return false
+    }
+  }
+  true
+}
+
+// ---- Public Stdio API ----
+
+pub fn stdin_read(inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Fs, Ffi, Alloc } {
+  if max_bytes == 0 {
+    return Ok(0)
+  }
+  let tmp = BufU8::zeros(max_bytes)
+  defer { tmp.free() }
+  while true {
+    let n = io_posix_read(0 as i32, Ffi.buf_ptr(tmp), max_bytes)
+    if n < 0 {
+      let err = io_last_errno()
+      if err == 4 {
+        continue  // EINTR
+      }
+      return Err(err)
+    }
+    let cnt = n as usize
+    if cnt > 0 && cnt <= tmp.len {
+      dst.extend_slice(tmp.slice(0, cnt))
+    }
+    return Ok(cnt)
+  }
+  Ok(0)
+}
+
+pub fn stdin_read_exact(inout dst: Buf<u8>, n: usize) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
+  let mut remaining: usize = n
+  while remaining > 0 {
+    let got = stdin_read(inout dst, remaining)?
+    if got == 0 {
+      return Ok(false)  // Clean EOF before `n` bytes
+    }
+    remaining = remaining - got
+  }
+  Ok(true)
+}
+
+// Reads one line from stdin (clearing `out` first, stripping trailing `\n` and `\r\n`).
+// Reads 1 byte at a time so subsequent binary/LSP frames are never over-buffered.
+// Returns `Ok(true)` if a line was read, or `Ok(false)` on clean EOF with 0 bytes read.
+pub fn stdin_read_line(inout out: StrBuf) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
+  out.clear()
+  let one = BufU8::zeros(1)
+  defer { one.free() }
+  let mut read_any = false
+  let mut prev_cr = false
+
+  while true {
+    let n = io_posix_read(0 as i32, Ffi.buf_ptr(one), 1)
+    if n < 0 {
+      let err = io_last_errno()
+      if err == 4 {
+        continue  // EINTR
+      }
+      return Err(err)
+    }
+    if n == 0 {
+      if prev_cr {
+        out.push_byte(b'\r')
+      }
+      return Ok(read_any)
+    }
+    read_any = true
+    let b = if one.len > 0 { one[0] } else { 0 }
+    if b == b'\n' {
+      return Ok(true)
+    }
+    if prev_cr {
+      out.push_byte(b'\r')
+      prev_cr = false
+    }
+    if b == b'\r' {
+      prev_cr = true
+    } else {
+      out.push_byte(b)
+    }
+  }
+  Ok(read_any)
+}
+
+pub fn stdin_read_all() -> Result<Buf<u8>, i32> with { Fs, Ffi, Alloc } {
+  let mut out = BufU8::with_cap(4096)
+  while true {
+    let got = match stdin_read(inout out, 4096) {
+      Ok(n) => n,
+      Err(e) => {
+        out.free()
+        return Err(e)
+      }
+    }
+    if got == 0 {
+      break
+    }
+  }
+  Ok(out)
+}
+
+pub fn stdout_write(data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi } {
+  io_fd_write(1 as i32, data)
+}
+
+pub fn stdout_write_all(data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi } {
+  io_fd_write_all(1 as i32, data)
+}
+
+pub fn stderr_write(data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi } {
+  io_fd_write(2 as i32, data)
+}
+
+pub fn stderr_write_all(data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi } {
+  io_fd_write_all(2 as i32, data)
+}
+
+// ---- LSP (`Content-Length: N\r\n\r\n<payload>`) Framing ----
+
+pub fn read_lsp_frame() -> Result<Option<Buf<u8>>, i32> with { Fs, Ffi, Alloc } {
+  let mut line = StrBuf::new()
+  defer { line.free() }
+  let mut content_len: usize = 0
+  let mut has_len = false
+  let mut first = true
+
+  while true {
+    let got_line = stdin_read_line(inout line)?
+    if !got_line {
+      if first {
+        return Ok(None)  // Clean EOF before any header
+      }
+      return Err(22 as i32)  // Truncated headers
+    }
+    first = false
+    let s = line.as_slice()
+    if s.len == 0 {
+      break  // Blank separator line (`\r\n\r\n`)
+    }
+    if io_starts_with_ci(s, "content-length:") {
+      let val_slice = str_trim(s[15..s.len])
+      let parsed = str_parse_u64(val_slice)
+      if !parsed.ok {
+        return Err(22 as i32)
+      }
+      content_len = parsed.val as usize
+      has_len = true
+    }
+  }
+
+  if !has_len {
+    return Err(22 as i32)  // Missing Content-Length header
+  }
+
+  let mut payload = BufU8::with_cap(content_len)
+  let ok = match stdin_read_exact(inout payload, content_len) {
+    Ok(b) => b,
+    Err(e) => {
+      payload.free()
+      return Err(e)
+    }
+  }
+  if !ok {
+    payload.free()
+    return Err(5 as i32)  // EIO: truncated payload
+  }
+  Ok(Some(payload))
+}
+
+pub fn write_lsp_frame(payload: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi, Alloc } {
+  let mut hdr = StrBuf::with_cap(48)
+  defer { hdr.free() }
+  hdr.push_str("Content-Length: ")
+  hdr.push_u64(payload.len as u64)
+  hdr.push_str("\r\n\r\n")
+  let n1 = stdout_write_all(hdr.as_slice())?
+  let n2 = stdout_write_all(payload)?
+  Ok(n1 + n2)
+}

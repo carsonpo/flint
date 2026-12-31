@@ -1,0 +1,37 @@
+// Flint Real-World Web Server + CUDA `.cubin` launcher via `libcuda.so.1` (`dlopen`).
+// Compiles directly (zero clang, zero gcc, zero ld, zero LLVM) to:
+//   - macOS ARM64 Mach-O: `flint build examples/cubin_server.fl --target arm64 -o cubin_server`
+//   - Linux x86-64 ELF64: `flint build examples/cubin_server.fl --target x86_64-linux -o cubin_server.elf`
+
+// Pure, effect-free HTTP request router (compiled through general SSA IR on both ARM64 & x86-64)
+fn handle_request(
+  req_path_tag: u64,
+  cuda_ready: u64,
+  cubin_loaded: u64,
+  nact: u32 in 1..=64,
+) -> u64 {
+  let _ = cubin_loaded
+  let _ = nact
+  if req_path_tag == 0 {
+    return 200
+  } else if req_path_tag == 1 {
+    return 201
+  } else if req_path_tag == 2 {
+    if cuda_ready != 0 {
+      return 202
+    }
+    return 203
+  }
+  404
+}
+
+fn main() with { Net, Cuda, Fs } {
+  // 1. Dynamically open `libcuda.so.1` and resolve CUDA Driver API entry points.
+  //    On hosts without an NVIDIA driver (e.g. macOS), cleanly returns 0 (safe fallback).
+  let cuda = Cuda.init()
+  // 2. Load a `.cubin` image + kernel entry symbol via cuModuleLoadData/cuModuleGetFunction.
+  let cubin_ok = Cuda.load_cubin(cuda, "layer.cubin", "layer")
+  // 3. Start TCP HTTP/1.1 + SSE server on 127.0.0.1:8080 (or argv[1] port),
+  //    routing every connection through the pure verified `handle_request`.
+  Net.serve_http(8080, cuda, cubin_ok, handle_request)
+}

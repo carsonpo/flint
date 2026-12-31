@@ -1,0 +1,19 @@
+{
+  // flintlang.sh: Flint Language documentation site deployed via Cloudflare Workers Static Assets.
+  // Reads CLOUDFLARE_ACCOUNT_ID & CLOUDFLARE_API_TOKEN from environment in CI.
+  "name": "flint-docs",
+  "main": "./worker.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "routes": [
+    { "pattern": "flintlang.sh", "custom_domain": true },
+    { "pattern": "www.flintlang.sh", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "../dist",
+    "binding": "ASSETS",
+    "html_handling": "drop-trailing-slash",
+    "not_found_handling": "single-page-application"
+  },
+  "observability": { "enabled": true }
+}

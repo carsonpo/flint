@@ -1,0 +1,712 @@
+// packages/grammar/tests.fl — Comprehensive test suite for `TokTrie`, `GrammarFsm`,
+// NFA->DFA regex compiler, JSON Schema constrained decoding, and pushdown-stack recursion.
+
+use "std/bytes.fl"
+use "std/vec.fl"
+use "./toktrie.fl"
+use "./fsm.fl"
+
+test "TokTrie insertion, shared prefix compression, lookup, and token bytes" {
+  provide { Alloc } {
+    let eos: u32 = 0
+    let mut tr = trie_new(eos)
+
+    // Insert tokens sharing prefixes: "fa", "fast", "fair", "false", "f"
+    trie_add_token(inout tr, 1, "f")
+    trie_add_token(inout tr, 2, "fa")
+    trie_add_token(inout tr, 3, "fast")
+    trie_add_token(inout tr, 4, "fair")
+    trie_add_token(inout tr, 5, "false")
+    trie_add_token(inout tr, 6, "safe")
+
+    // Total raw byte length is 1 + 2 + 4 + 4 + 5 + 4 = 20 bytes.
+    // Shared prefixes:
+    //   root(1) + f(1) + a(1) + s(1)+t(1) + i(1)+r(1) + l(1)+s(1)+e(1) + s(1)+a(1)+f(1)+e(1) = 14 nodes
+    check tr.node_len == 14
+    check tr.vocab_size == 7
+
+    check slice_eq(trie_token_bytes(tr, 1), "f")
+    check slice_eq(trie_token_bytes(tr, 2), "fa")
+    check slice_eq(trie_token_bytes(tr, 3), "fast")
+    check slice_eq(trie_token_bytes(tr, 4), "fair")
+    check slice_eq(trie_token_bytes(tr, 5), "false")
+    check slice_eq(trie_token_bytes(tr, 6), "safe")
+    check slice_eq(trie_token_bytes(tr, eos), "")
+
+    check trie_lookup_bytes(tr, "f") == 1
+    check trie_lookup_bytes(tr, "fa") == 2
+    check trie_lookup_bytes(tr, "fast") == 3
+    check trie_lookup_bytes(tr, "fair") == 4
+    check trie_lookup_bytes(tr, "false") == 5
+    check trie_lookup_bytes(tr, "safe") == 6
+    check trie_lookup_bytes(tr, "fas") == trie_none()
+    check trie_lookup_bytes(tr, "unknown") == trie_none()
+
+    // Test dynamic growth beyond 64 tokens (spans multiple 64-bit mask words)
+    let mut tid: u32 = 10
+    while tid < 90 {
+      let mut buf = bytes_new()
+      bytes_push(inout buf, b't')
+      bytes_push(inout buf, b'0' + ((tid / 10) % 10))
+      bytes_push(inout buf, b'0' + (tid % 10))
+      trie_add_token(inout tr, tid, bytes_as_slice(buf))
+      bytes_free(move buf)
+      tid = tid + 1
+    }
+    check tr.vocab_size == 90
+    check trie_mask_words(tr) == 2
+    check slice_eq(trie_token_bytes(tr, 73), "t73")
+    check trie_lookup_bytes(tr, "t89") == 89
+
+    trie_free(move tr)
+  }
+}
+
+test "Regex FSM mask computation, multi-byte tokens, multi-word mask, and dead subtree pruning" {
+  provide { Alloc } {
+    let eos: u32 = 0
+    let mut tr = trie_new(eos)
+
+    // Grammar regex: (fast|fair)_[0-9]+
+    // Valid starting tokens & multi-byte tokens:
+    trie_add_token(inout tr, 1, "fa")
+    trie_add_token(inout tr, 2, "fast")
+    trie_add_token(inout tr, 3, "fair")
+    trie_add_token(inout tr, 4, "fast_1")
+    trie_add_token(inout tr, 5, "fast_99")
+    trie_add_token(inout tr, 6, "fair_0")
+    trie_add_token(inout tr, 7, "st_")
+    trie_add_token(inout tr, 8, "ir_42")
+    trie_add_token(inout tr, 9, "fast_abc")  // illegal suffix after '_'
+    trie_add_token(inout tr, 10, "far")  // illegal 3rd byte
+    // High token ID (> 64) to exercise second u64 mask word
+    trie_add_token(inout tr, 70, "fast_7")
+    trie_add_token(inout tr, 71, "fail_7")
+
+    // Large dead subtree all starting with 'z' (10 deep tokens -> pruned at root edge 'z'!)
+    trie_add_token(inout tr, 20, "zzzzzzzz0")
+    trie_add_token(inout tr, 21, "zzzzzzzz1")
+    trie_add_token(inout tr, 22, "zzzzzzzz2")
+    trie_add_token(inout tr, 23, "zzzzzzzz3")
+    trie_add_token(inout tr, 24, "zzzzzzzz4")
+    trie_add_token(inout tr, 25, "zzzzzzza0")
+    trie_add_token(inout tr, 26, "zzzzzzzb0")
+    trie_add_token(inout tr, 27, "zzzzzzzc0")
+
+    let mut fsm = fsm_from_regex("(fast|fair)_[0-9]+")
+    let mut mask = mask_new(tr)
+
+    // Step 0: start state (not accepting yet)
+    check !fsm_is_accepting(fsm)
+    let st0 = fsm_compute_mask_stats(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 1)  // "fa"
+    check mask_get(mask, 2)  // "fast"
+    check mask_get(mask, 3)  // "fair"
+    check mask_get(mask, 4)  // "fast_1"
+    check mask_get(mask, 5)  // "fast_99"
+    check mask_get(mask, 6)  // "fair_0"
+    check mask_get(mask, 70)  // "fast_7" (word 1!)
+    // Disallowed tokens
+    check !mask_get(mask, 7)  // "st_"
+    check !mask_get(mask, 8)  // "ir_42"
+    check !mask_get(mask, 9)  // "fast_abc"
+    check !mask_get(mask, 10)  // "far"
+    check !mask_get(mask, 71)  // "fail_7"
+    check !mask_get(mask, 20)  // "zzzzzzzz0"
+    check st0.allowed == 7
+    check mask_popcount(mask) == 7
+    // Prove dead 'z...' subtree was pruned immediately (visited << total trie nodes)
+    check st0.pruned_edges > 0
+    check st0.visited_nodes + 15 < tr.node_len
+
+    // Advance by partial prefix token 1 ("fa")
+    check !fsm_advance_token(inout fsm, tr, 10)  // "far" rejected without corrupting state
+    check fsm_advance_token(inout fsm, tr, 1)  // "fa" accepted
+    check !fsm_is_accepting(fsm)
+
+    let _n1 = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 7)  // "st_" allowed after "fa"
+    check mask_get(mask, 8)  // "ir_42" allowed after "fa"
+    check !mask_get(mask, 1)  // "fa" not allowed after "fa"
+    check !mask_get(mask, 2)  // "fast" not allowed after "fa"
+
+    // Advance by multi-byte token 8 ("ir_42") -> complete match "fair_42"!
+    check fsm_advance_token(inout fsm, tr, 8)
+    check fsm_is_accepting(fsm)
+    let _n2 = fsm_compute_mask(fsm, tr, inout mask)
+    check mask_get(mask, eos)  // EOS now allowed!
+    check fsm_advance_token(inout fsm, tr, eos)
+
+    mask_free(move mask)
+    fsm_free(move fsm)
+    trie_free(move tr)
+  }
+}
+
+test "JSON primitive FSMs: string escapes, integer, number, bool, null" {
+  provide { Alloc } {
+    // 1. JSON string with escapes (`\"`, `\\`, `\n`, `\u0041`)
+    let mut nfa_s = nfa_new()
+    let f_s = nfa_json_string(inout nfa_s)
+    let mut fsm_s = nfa_compile(nfa_s, f_s)
+    nfa_free(move nfa_s)
+
+    check fsm_advance_bytes(inout fsm_s, "\"hello \\\"flint\\\"\\\\\\n\\u004F\"")
+    check fsm_is_accepting(fsm_s)
+
+    fsm_reset(inout fsm_s)
+    // Reject invalid escape `\q`
+    check !fsm_advance_bytes(inout fsm_s, "\"bad\\q\"")
+    // Reject unescaped control byte (0x0A newline inside quotes)
+    check !fsm_advance_bytes(inout fsm_s, "\"line1\nline2\"")
+    // Reject trailing bytes after closing quote
+    check !fsm_advance_bytes(inout fsm_s, "\"ok\"x")
+    fsm_free(move fsm_s)
+
+    // 2. JSON integer
+    let mut nfa_i = nfa_new()
+    let f_i = nfa_json_int(inout nfa_i)
+    let mut fsm_i = nfa_compile(nfa_i, f_i)
+    nfa_free(move nfa_i)
+
+    check fsm_advance_bytes(inout fsm_i, "0") && fsm_is_accepting(fsm_i)
+    fsm_reset(inout fsm_i)
+    check fsm_advance_bytes(inout fsm_i, "-4209") && fsm_is_accepting(fsm_i)
+    fsm_reset(inout fsm_i)
+    check !fsm_advance_bytes(inout fsm_i, "01")  // leading zero forbidden in JSON!
+    check !fsm_advance_bytes(inout fsm_i, "--5")
+    check !fsm_advance_bytes(inout fsm_i, "+5")
+    fsm_free(move fsm_i)
+
+    // 3. JSON number (float + exponent)
+    let mut nfa_n = nfa_new()
+    let f_n = nfa_json_number(inout nfa_n)
+    let mut fsm_n = nfa_compile(nfa_n, f_n)
+    nfa_free(move nfa_n)
+
+    check fsm_advance_bytes(inout fsm_n, "-12.345e+6") && fsm_is_accepting(fsm_n)
+    fsm_reset(inout fsm_n)
+    check fsm_advance_bytes(inout fsm_n, "0.5E-2") && fsm_is_accepting(fsm_n)
+    fsm_reset(inout fsm_n)
+    // "12." and "1e" are valid prefixes (can continue to "12.5" / "1e5") but NOT accepting!
+    check fsm_advance_bytes(inout fsm_n, "12.") && !fsm_is_accepting(fsm_n)
+    fsm_reset(inout fsm_n)
+    check fsm_advance_bytes(inout fsm_n, "1e") && !fsm_is_accepting(fsm_n)
+    fsm_reset(inout fsm_n)
+    check !fsm_advance_bytes(inout fsm_n, "12..3")
+    check !fsm_advance_bytes(inout fsm_n, "1ea")
+    fsm_free(move fsm_n)
+
+    // 4. JSON bool & null
+    let mut nfa_b = nfa_new()
+    let f_bool = nfa_json_bool(inout nfa_b)
+    let f_null = nfa_json_null(inout nfa_b)
+    let f_b = nfa_alt(inout nfa_b, f_bool, f_null)
+    let mut fsm_b = nfa_compile(nfa_b, f_b)
+    nfa_free(move nfa_b)
+
+    check fsm_advance_bytes(inout fsm_b, "true") && fsm_is_accepting(fsm_b)
+    fsm_reset(inout fsm_b)
+    check fsm_advance_bytes(inout fsm_b, "false") && fsm_is_accepting(fsm_b)
+    fsm_reset(inout fsm_b)
+    check fsm_advance_bytes(inout fsm_b, "null") && fsm_is_accepting(fsm_b)
+    fsm_reset(inout fsm_b)
+    check !fsm_advance_bytes(inout fsm_b, "True")
+    fsm_free(move fsm_b)
+  }
+}
+
+test "Structured JSON Schema step-by-step constrained generation: {ok, count, tag}" {
+  provide { Alloc } {
+    let eos: u32 = 0
+    let mut tr = trie_new(eos)
+
+    // Vocabulary with multi-byte tokens, split tokens, and illegal decoys
+    trie_add_token(inout tr, 1, "{")
+    trie_add_token(inout tr, 2, "{\"ok\": ")
+    trie_add_token(inout tr, 3, "{\"bad\": ")
+    trie_add_token(inout tr, 4, "true")
+    trie_add_token(inout tr, 5, "false")
+    trie_add_token(inout tr, 6, "maybe")
+    trie_add_token(inout tr, 7, ", \"count\": ")
+    trie_add_token(inout tr, 8, ", \"wrong\": ")
+    trie_add_token(inout tr, 9, "0")
+    trie_add_token(inout tr, 10, "42")
+    trie_add_token(inout tr, 11, "-7")
+    trie_add_token(inout tr, 12, "007")  // illegal leading zero!
+    trie_add_token(inout tr, 13, "abc")
+    trie_add_token(inout tr, 14, ", \"tag\": \"")
+    trie_add_token(inout tr, 15, "fast\"")
+    trie_add_token(inout tr, 16, "safe\"")
+    trie_add_token(inout tr, 17, "slow\"")  // illegal enum value!
+    trie_add_token(inout tr, 18, "fa")
+    trie_add_token(inout tr, 19, "st\"}")  // crosses closing quote AND closing brace!
+    trie_add_token(inout tr, 20, "}")
+    trie_add_token(inout tr, 21, "}}")  // extra brace illegal!
+    trie_add_token(inout tr, 22, "true, \"count\": 42")  // multi-field single token!
+
+    let schema = "{\"type\": \"object\", \"properties\": {\"ok\": {\"type\": \"boolean\"}, \"count\": {\"type\": \"integer\"}, \"tag\": {\"type\": \"string\", \"enum\": [\"fast\", \"safe\"]}}}"
+    let mut fsm = fsm_from_json_schema(schema)
+    let mut mask = mask_new(tr)
+
+    // ---- Path A: `{"ok": ` -> `true` -> `, "count": ` -> `42` -> `, "tag": "` -> `safe"` -> `}` -> EOS ----
+
+    // Step 0: Start
+    check !fsm_is_accepting(fsm)
+    let _c0 = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 1)  // "{"
+    check mask_get(mask, 2)  // "{\"ok\": "
+    check !mask_get(mask, 3)  // "{\"bad\": " masked to 0!
+    check !mask_get(mask, 4)  // "true" masked to 0!
+    check !mask_get(mask, 20)  // "}" masked to 0!
+
+    // Illegal token rejected cleanly without changing state
+    check !fsm_advance_token(inout fsm, tr, 3)
+    check fsm_advance_token(inout fsm, tr, 2)  // emit `{"ok": `
+
+    // Step 1: Expecting boolean (`true` | `false`)
+    check !fsm_is_accepting(fsm)
+    let _c1 = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 4)  // "true"
+    check mask_get(mask, 5)  // "false"
+    check mask_get(mask, 22)  // "true, \"count\": 42" also legal!
+    check !mask_get(mask, 6)  // "maybe" masked to 0!
+    check !mask_get(mask, 10)  // "42" masked to 0!
+    check mask_get(mask, 18)  // "fa" IS legal prefix of "false"!
+
+    check fsm_advance_token(inout fsm, tr, 4)  // emit `true`
+
+    // Step 2: Expecting `, "count": `
+    check !fsm_is_accepting(fsm)
+    let _c2 = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 7)  // ", \"count\": "
+    check !mask_get(mask, 8)  // ", \"wrong\": " masked to 0!
+    check !mask_get(mask, 20)  // "}" masked to 0!
+
+    check fsm_advance_token(inout fsm, tr, 7)  // emit `, "count": `
+
+    // Step 3: Expecting integer
+    check !fsm_is_accepting(fsm)
+    let _c3 = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 9)  // "0"
+    check mask_get(mask, 10)  // "42"
+    check mask_get(mask, 11)  // "-7"
+    check !mask_get(mask, 12)  // "007" masked to 0 (leading zero)!
+    check !mask_get(mask, 13)  // "abc" masked to 0!
+    check !mask_get(mask, 4)  // "true" masked to 0!
+
+    check fsm_advance_token(inout fsm, tr, 10)  // emit `42`
+
+    // Step 4: After `42`, can emit more digits (`0`, `42`) OR `, "tag": "`
+    check !fsm_is_accepting(fsm)
+    let _c4 = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 9)  // "0" (makes 420)
+    check mask_get(mask, 10)  // "42" (makes 4242)
+    check mask_get(mask, 14)  // ", \"tag\": \""
+    check !mask_get(mask, 11)  // "-7" masked to 0!
+    check !mask_get(mask, 20)  // "}" masked to 0!
+
+    check fsm_advance_token(inout fsm, tr, 14)  // emit `, "tag": "`
+
+    // Step 5: Inside tag enum (`fast"` | `safe"`)
+    check !fsm_is_accepting(fsm)
+    let _c5 = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 15)  // "fast\""
+    check mask_get(mask, 16)  // "safe\""
+    check mask_get(mask, 18)  // "fa"
+    check !mask_get(mask, 17)  // "slow\"" masked to 0!
+    check !mask_get(mask, 19)  // "st\"}" masked to 0!
+    check !mask_get(mask, 20)  // "}" masked to 0!
+
+    check fsm_advance_token(inout fsm, tr, 16)  // emit `safe"`
+
+    // Step 6: Only closing `}` is legal; EOS is STILL 0!
+    check !fsm_is_accepting(fsm)
+    let _c6 = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 20)  // "}"
+    check !mask_get(mask, 21)  // "}}" masked to 0!
+    check mask_popcount(mask) == 1
+
+    check fsm_advance_token(inout fsm, tr, 20)  // emit `}`
+
+    // Step 7: Complete! Only EOS is allowed!
+    check fsm_is_accepting(fsm)
+    let c7 = fsm_compute_mask(fsm, tr, inout mask)
+    check mask_get(mask, eos)
+    check !mask_get(mask, 20)
+    check c7 == 1
+    check mask_popcount(mask) == 1
+    check fsm_advance_token(inout fsm, tr, eos)
+
+    // ---- Path B: Multi-field + cross-boundary token (`true, "count": 42` + `fa` + `st"}`) ----
+    fsm_reset(inout fsm)
+    check fsm_advance_token(inout fsm, tr, 2)  // `{"ok": `
+    check fsm_advance_token(inout fsm, tr, 22)  // `true, "count": 42`
+    check fsm_advance_token(inout fsm, tr, 14)  // `, "tag": "`
+    check fsm_advance_token(inout fsm, tr, 18)  // `fa`
+    let _cb = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 19)  // `st"}` crosses closing quote AND `}`!
+    check !mask_get(mask, 16)  // `safe"` disallowed
+    check fsm_advance_token(inout fsm, tr, 19)  // emit `st"}`
+    check fsm_is_accepting(fsm)
+    let c_end = fsm_compute_mask(fsm, tr, inout mask)
+    check mask_get(mask, eos)
+    check c_end == 1
+
+    mask_free(move mask)
+    fsm_free(move fsm)
+    trie_free(move tr)
+  }
+}
+
+test "Nested JSON Schema: nested object, typed array, and regex-constrained string" {
+  provide { Alloc } {
+    let eos: u32 = 0
+    let mut tr = trie_new(eos)
+
+    trie_add_token(inout tr, 1, "{\"meta\": {\"id\": ")
+    trie_add_token(inout tr, 2, "7")
+    trie_add_token(inout tr, 3, ", \"code\": \"")
+    trie_add_token(inout tr, 4, "A42\"")
+    trie_add_token(inout tr, 5, "a42\"")  // fails [A-Z][0-9]+
+    trie_add_token(inout tr, 6, "A\"")  // fails [A-Z][0-9]+ (missing digit)
+    trie_add_token(inout tr, 7, "}, \"scores\": [")
+    trie_add_token(inout tr, 8, "10, 20, 30]")
+    trie_add_token(inout tr, 9, "]")
+    trie_add_token(inout tr, 10, "10, \"bad\"]")
+    trie_add_token(inout tr, 11, ", \"note\": \"ok \\\"hi\\\"\"}")
+
+    let schema = "{\"type\": \"object\", \"properties\": {\"meta\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"integer\"}, \"code\": {\"type\": \"string\", \"pattern\": \"[A-Z][0-9]+\"}}}, \"scores\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}, \"minItems\": 1}, \"note\": {\"type\": \"string\"}}}"
+    let mut fsm = fsm_from_json_schema(schema)
+    let mut mask = mask_new(tr)
+
+    check fsm_advance_token(inout fsm, tr, 1)  // `{"meta": {"id": `
+    check fsm_advance_token(inout fsm, tr, 2)  // `7`
+    check fsm_advance_token(inout fsm, tr, 3)  // `, "code": "`
+
+    // Verify regex pattern `[A-Z][0-9]+` masks out `a42"` and `A"`
+    let _m1 = fsm_compute_mask(fsm, tr, inout mask)
+    check mask_get(mask, 4)  // `A42"`
+    check !mask_get(mask, 5)  // `a42"`
+    check !mask_get(mask, 6)  // `A"`
+    check !mask_get(mask, eos)
+
+    check fsm_advance_token(inout fsm, tr, 4)  // `A42"`
+    check fsm_advance_token(inout fsm, tr, 7)  // `}, "scores": [`
+
+    // Verify minItems: 1 blocks immediate `]`, and array element type blocks `"bad"`
+    let _m2 = fsm_compute_mask(fsm, tr, inout mask)
+    check mask_get(mask, 8)  // `10, 20, 30]`
+    check !mask_get(mask, 9)  // `]` blocked by minItems: 1!
+    check !mask_get(mask, 10)  // `10, "bad"]` blocked!
+
+    check fsm_advance_token(inout fsm, tr, 8)  // `10, 20, 30]`
+    check fsm_advance_token(inout fsm, tr, 11)  // `, "note": "ok \"hi\""}`
+    check fsm_is_accepting(fsm)
+
+    let c_done = fsm_compute_mask(fsm, tr, inout mask)
+    check mask_get(mask, eos)
+    check c_done == 1
+
+    mask_free(move mask)
+    fsm_free(move fsm)
+    trie_free(move tr)
+  }
+}
+
+test "Pushdown-stack (PDA) recursive nested JSON arrays + multi-byte bracket mask pruning" {
+  provide { Alloc } {
+    let eos: u32 = 0
+    let mut tr = trie_new(eos)
+
+    trie_add_token(inout tr, 1, "[")
+    trie_add_token(inout tr, 2, "[[")
+    trie_add_token(inout tr, 3, "1, 2")
+    trie_add_token(inout tr, 4, "], [")
+    trie_add_token(inout tr, 5, "3, [4")
+    trie_add_token(inout tr, 6, "]")
+    trie_add_token(inout tr, 7, "]]")
+    trie_add_token(inout tr, 8, "]]]")
+    trie_add_token(inout tr, 9, "]]]]")
+    trie_add_token(inout tr, 10, ", 5")
+    trie_add_token(inout tr, 11, "bad")
+
+    let mut fsm = fsm_recursive_json_int_array()
+    let mut mask = mask_new(tr)
+
+    // At root: `[` and `[[` allowed; `]` and `1, 2` and EOS disallowed
+    let _m0 = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 1)  // `[`
+    check mask_get(mask, 2)  // `[[`
+    check !mask_get(mask, 3)  // `1, 2`
+    check !mask_get(mask, 6)  // `]`
+    check !mask_get(mask, 11)  // `bad`
+
+    // Generate `[[1, 2], [3, [4]]]` (depth reaches 3!)
+    check fsm_advance_token(inout fsm, tr, 2)  // `[[` -> depth 2
+    check fsm.pda_len == 2
+    check fsm_advance_token(inout fsm, tr, 3)  // `1, 2`
+    check fsm_advance_token(inout fsm, tr, 4)  // `], [` -> pop & push, still depth 2
+    check fsm.pda_len == 2
+    check fsm_advance_token(inout fsm, tr, 5)  // `3, [4` -> depth 3!
+    check fsm.pda_len == 3
+    check !fsm_is_accepting(fsm)
+
+    // At depth 3: `]`, `]]`, `]]]` and `, 5` are ALL allowed, but `]]]]` (depth 4 pop!) MUST be 0!
+    let _m_deep = fsm_compute_mask(fsm, tr, inout mask)
+    check !mask_get(mask, eos)
+    check mask_get(mask, 6)  // `]` -> depth 2
+    check mask_get(mask, 7)  // `]]` -> depth 1
+    check mask_get(mask, 8)  // `]]]` -> depth 0 (accepting!)
+    check !mask_get(mask, 9)  // `]]]]` -> stack underflow PRUNED!
+    check mask_get(mask, 10)  // `, 5`
+    check !mask_get(mask, 11)  // `bad`
+
+    // Attempting illegal `]]]]` fails atomically without altering pda_len
+    check !fsm_advance_token(inout fsm, tr, 9)
+    check fsm.pda_len == 3
+
+    // Emit `]]]` -> closes all 3 nested arrays -> accepting!
+    check fsm_advance_token(inout fsm, tr, 8)
+    check fsm.pda_len == 0
+    check fsm_is_accepting(fsm)
+
+    let c_end = fsm_compute_mask(fsm, tr, inout mask)
+    check mask_get(mask, eos)
+    check !mask_get(mask, 6)  // no more `]` allowed at depth 0
+    check c_end == 1
+
+    mask_free(move mask)
+    fsm_free(move fsm)
+    trie_free(move tr)
+  }
+}
+
+test "Direct DFA API, overlapping regex quantifiers, negated char class, and compact schema" {
+  provide { Alloc } {
+    // 1. Direct DFA builder: `[a-c][0-9]`
+    let mut dfa = fsm_new()
+    let s1 = fsm_add_state(inout dfa, false)
+    let s2 = fsm_add_state(inout dfa, true)
+    fsm_add_range(inout dfa, 0, b'a', b'c', s1)
+    fsm_add_range(inout dfa, s1, b'0', b'9', s2)
+    check fsm_advance_bytes(inout dfa, "b7") && fsm_is_accepting(dfa)
+    fsm_reset(inout dfa)
+    check !fsm_advance_bytes(inout dfa, "d7")
+    check !fsm_advance_bytes(inout dfa, "aX")
+    fsm_free(move dfa)
+
+    // 2. Overlapping alternation + quantifiers: `(a|ab)+c?`
+    let mut r1 = fsm_from_regex("(a|ab)+c?")
+    check fsm_advance_bytes(inout r1, "a") && fsm_is_accepting(r1)
+    fsm_reset(inout r1)
+    check fsm_advance_bytes(inout r1, "aababc") && fsm_is_accepting(r1)
+    fsm_reset(inout r1)
+    check !fsm_advance_bytes(inout r1, "abb")
+    check !fsm_advance_bytes(inout r1, "c")
+    fsm_free(move r1)
+
+    // 3. Negated char class + \w / \d: `[^0-9]+-\d+`
+    let mut r2 = fsm_from_regex("[^0-9]+-\\d+")
+    check fsm_advance_bytes(inout r2, "flint-42") && fsm_is_accepting(r2)
+    fsm_reset(inout r2)
+    check !fsm_advance_bytes(inout r2, "9lives-1")
+    check fsm_advance_bytes(inout r2, "flint-x") && !fsm_is_accepting(r2)
+    fsm_reset(inout r2)
+    check !fsm_advance_bytes(inout r2, "flint-42x")
+    fsm_free(move r2)
+
+    // 4. Compact JSON Schema separators (`:` and `,` without spaces)
+    let schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"boolean\"}}}"
+    let mut cf = fsm_from_json_schema_sep(schema, ":", ",")
+    check fsm_advance_bytes(inout cf, "{\"x\":12,\"y\":false}") && fsm_is_accepting(cf)
+    fsm_reset(inout cf)
+    check !fsm_advance_bytes(inout cf, "{\"x\": 12,\"y\":false}")  // space rejected in compact mode
+    fsm_free(move cf)
+  }
+}
+
+test "End-to-end constrained decode loop over 140-token vocab (3 u64 mask words)" {
+  provide { Alloc } {
+    let eos: u32 = 135
+    let mut tr = trie_new(eos)
+
+    // Add 100 irrelevant decoy tokens with various prefixes (ids 1..100)
+    let mut d: u32 = 1
+    while d <= 100 {
+      let mut buf = bytes_new()
+      bytes_push(inout buf, b'x')
+      bytes_push(inout buf, b'a' + (d % 26))
+      bytes_push(inout buf, b'0' + ((d / 10) % 10))
+      bytes_push(inout buf, b'0' + (d % 10))
+      trie_add_token(inout tr, d, bytes_as_slice(buf))
+      bytes_free(move buf)
+      d = d + 1
+    }
+
+    // Add valid generation tokens in high word (ids 128..134 -> word index 2!)
+    trie_add_token(inout tr, 128, "{\"ok\": ")
+    trie_add_token(inout tr, 129, "false")
+    trie_add_token(inout tr, 130, ", \"count\": ")
+    trie_add_token(inout tr, 131, "-9")
+    trie_add_token(inout tr, 132, ", \"tag\": \"")
+    trie_add_token(inout tr, 133, "fast\"")
+    trie_add_token(inout tr, 134, "}")
+
+    check trie_mask_words(tr) == 3
+
+    let schema = "{\"type\": \"object\", \"properties\": {\"ok\": {\"type\": \"boolean\"}, \"count\": {\"type\": \"integer\"}, \"tag\": {\"type\": \"string\", \"enum\": [\"fast\", \"safe\"]}}}"
+    let mut fsm = fsm_from_json_schema(schema)
+    let mut mask = mask_new(tr)
+    let mut out = bytes_new()
+
+    // Autoregressive decode loop: pick the single allowed token from the 3-word bitmask each step
+    let mut steps: u64 = 0
+    while steps < 20 {
+      let stats = fsm_compute_mask_stats(fsm, tr, inout mask)
+      // At every step, the 100-token 'x...' subtree is pruned immediately!
+      check stats.visited_nodes < 30
+      check stats.pruned_edges > 0
+
+      // Find first allowed token in [0..vocab_size)
+      let mut chosen: u32 = trie_none()
+      let mut tid: u32 = 0
+      while tid < tr.vocab_size {
+        if mask_get(mask, tid) {
+          chosen = tid
+          break
+        }
+        tid = tid + 1
+      }
+      check chosen != trie_none()
+      if chosen == eos {
+        check fsm_is_accepting(fsm)
+        check stats.allowed == 1
+        break
+      }
+      check !mask_get(mask, eos)
+      check fsm_advance_token(inout fsm, tr, chosen)
+      bytes_extend(inout out, trie_token_bytes(tr, chosen))
+      steps = steps + 1
+    }
+
+    check steps == 7
+    check slice_eq(bytes_as_slice(out), "{\"ok\": false, \"count\": -9, \"tag\": \"fast\"}")
+
+    bytes_free(move out)
+    mask_free(move mask)
+    fsm_free(move fsm)
+    trie_free(move tr)
+  }
+}
+
+test "Schema validation: invalid type, unsatisfiable required property, non-object schema" {
+  provide { Alloc } {
+    // 1. Bad type: {"type": "strnig"}
+    let bad_type = "{\"type\":\"strnig\"}"
+    let v1 = schema_validate(bad_type)
+    check !v1.ok && v1.code == SCHEMA_ERR_INVALID_TYPE()
+
+    // 2. Unsatisfiable required property: {"type":"object","properties":{"a":false},"required":["a"]}
+    let unsat = "{\"type\":\"object\",\"properties\":{\"a\":false},\"required\":[\"a\"]}"
+    let v2 = schema_validate(unsat)
+    check !v2.ok && v2.code == SCHEMA_ERR_UNSATISFIABLE()
+
+    // 3. Non-object schema
+    let non_obj = "false"
+    let v3 = schema_validate(non_obj)
+    check !v3.ok && v3.code == SCHEMA_ERR_NOT_OBJECT()
+
+    // 4. Empty enum, minItems > maxItems, minimum > maximum -> unsatisfiable
+    let v4 = schema_validate("{\"enum\": []}")
+    let v5 = schema_validate("{\"type\": \"array\", \"items\": {\"type\": \"integer\"}, \"minItems\": 3, \"maxItems\": 1}")
+    let v6 = schema_validate("{\"type\": \"integer\", \"minimum\": 10, \"maximum\": 5}")
+    check !v4.ok && !v5.ok && !v6.ok
+
+    // 5. Optional property with schema `false` is STILL satisfiable!
+    let opt_false = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":false},\"required\":[\"a\"]}"
+    let v7 = schema_validate(opt_false)
+    check v7.ok
+  }
+}
+
+test "JSON Schema options: `x-guidance` separators and optional whitespace" {
+  provide { Alloc } {
+    let schema = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"x-guidance\":{\"whitespace_flexible\":true,\"key_separator\":\":\"}}"
+    let mut fixed = fsm_from_json_schema(schema)
+    check fsm_advance_bytes(inout fixed, "{\"n\": 7}") && fsm_is_accepting(fixed)
+    fsm_reset(inout fixed)
+    check !fsm_advance_bytes(inout fixed, "{\"n\":7}")
+    fsm_free(move fixed)
+
+    let mut flexible = fsm_from_json_schema_opts(schema, false)
+    check fsm_advance_bytes(inout flexible, "{\"n\":7}") && fsm_is_accepting(flexible)
+    fsm_reset(inout flexible)
+    check fsm_advance_bytes(inout flexible, "{\"n\" : 7}") && fsm_is_accepting(flexible)
+    fsm_free(move flexible)
+  }
+}
+
+test "Expanded JSON Schema: required+optional, maxItems/minItems, pattern {n}, min/max int, anyOf/oneOf" {
+  provide { Alloc } {
+    // 1. An optional property (`price`) and `maxItems`
+    let shop = "{\"type\": \"object\", \"additionalProperties\": false, \"required\": [\"id\", \"open\", \"sizes\"], \"properties\": {\"id\": {\"type\": \"integer\"}, \"open\": {\"type\": \"boolean\"}, \"sizes\": {\"type\": \"array\", \"items\": {\"enum\": [\"S\", \"M\", null]}, \"maxItems\": 2}, \"price\": {\"type\": \"number\"}}}"
+    let mut fr = fsm_from_json_schema(shop)
+    check fsm_advance_bytes(inout fr, "{\"id\": -4, \"open\": true, \"sizes\": [\"S\", null]}") && fsm_is_accepting(fr)
+    fsm_reset(inout fr)
+    check fsm_advance_bytes(inout fr, "{\"id\": 0, \"open\": false, \"sizes\": [], \"price\": 2.5e1}") && fsm_is_accepting(fr)
+    // Too many items
+    fsm_reset(inout fr)
+    check !fsm_advance_bytes(inout fr, "{\"id\": 1, \"open\": true, \"sizes\": [\"S\", \"M\", \"S\"]}")
+    fsm_free(move fr)
+
+    // 2. `pattern`, `minItems`, `minimum` and `maximum`
+    let car = "{\"type\": \"object\", \"additionalProperties\": false, \"required\": [\"plate\", \"seats\"], \"properties\": {\"plate\": {\"type\": \"string\", \"pattern\": \"^[A-Z]{3}[0-9]+$\"}, \"seats\": {\"type\": \"array\", \"items\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 9}, \"minItems\": 2}}}"
+    let mut fs = fsm_from_json_schema(car)
+    check fsm_advance_bytes(inout fs, "{\"plate\": \"ABC7\", \"seats\": [2, 9]}") && fsm_is_accepting(fs)
+    fsm_reset(inout fs)
+    check fsm_advance_bytes(inout fs, "{\"plate\": \"XYZ120\", \"seats\": [1, 1, 5]}") && fsm_is_accepting(fs)
+    // The pattern needs 3 letters
+    fsm_reset(inout fs)
+    check !fsm_advance_bytes(inout fs, "{\"plate\": \"AB7\", \"seats\": [2, 9]}")
+    // Not sufficient items
+    fsm_reset(inout fs)
+    check !fsm_advance_bytes(inout fs, "{\"plate\": \"ABC7\", \"seats\": [2]}")
+    // More than the maximum
+    fsm_reset(inout fs)
+    check !fsm_advance_bytes(inout fs, "{\"plate\": \"ABC7\", \"seats\": [2, 10]}")
+    fsm_free(move fs)
+
+    // 3. `anyOf` and `oneOf`
+    let u1 = "{\"anyOf\": [{\"type\": \"integer\"}, {\"type\": \"string\", \"enum\": [\"auto\"]}]}"
+    let mut fu = fsm_from_json_schema(u1)
+    check fsm_advance_bytes(inout fu, "42") && fsm_is_accepting(fu)
+    fsm_reset(inout fu)
+    check fsm_advance_bytes(inout fu, "\"auto\"") && fsm_is_accepting(fu)
+    fsm_reset(inout fu)
+    check !fsm_advance_bytes(inout fu, "true")
+    fsm_reset(inout fu)
+    check !fsm_advance_bytes(inout fu, "\"manual\"")
+    fsm_free(move fu)
+
+    // 4. Generic `{"type": "object"}` PDA handles deeply nested arbitrary JSON
+    let mut fp = fsm_from_json_schema("{\"type\": \"object\"}")
+    check fsm_advance_bytes(inout fp, "{}") && fsm_is_accepting(fp)
+    fsm_reset(inout fp)
+    check fsm_advance_bytes(inout fp, "{\"k\": [1, true, null, {\"nested\": [\"ok\", -3.5e+2]}]}") && fsm_is_accepting(fp)
+    fsm_reset(inout fp)
+    check !fsm_advance_bytes(inout fp, "{\"k\": [1}]")
+    fsm_free(move fp)
+  }
+}

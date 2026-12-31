@@ -1,0 +1,9 @@
+// Negative control: `move` linear parameter dropped without `consume` or forwarding MUST fail with F222!
+
+linear struct GpuBuf {
+  handle: u64,
+}
+
+fn leak_param(move b: GpuBuf) -> u64 {
+  b.handle
+}

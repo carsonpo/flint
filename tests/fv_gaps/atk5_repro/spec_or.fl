@@ -1,0 +1,13 @@
+spec fn set1(x: u64) -> u64 { x | 1 }
+
+fn f(x: u64) -> u64
+  requires x == 1
+  ensures result == set1(x)
+{
+  x + 1
+} proof { omega }
+
+fn main() with { Fs } {
+  Fs.print_u64(f(1))
+}
+

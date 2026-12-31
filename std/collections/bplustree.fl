@@ -1,0 +1,1124 @@
+// std/collections/bplustree.fl — Arena-allocated B+Tree (`BPlusTree<K, V>`) with doubly-linked leaf chain.
+// Zero `Unsafe` blocks, zero `@trusted`, zero interior pointers (copyable `u32` arena node IDs).
+// All values live in linked leaf nodes (`next`/`prev` leaf handles), providing O(log n + k) ordered range scans.
+
+const BP_LEAF_CAP: usize = 16
+const BP_LEAF_MIN: usize = 8
+const BP_INT_MAX_KEYS: usize = 15
+const BP_INT_MIN_KEYS: usize = 7
+const BP_INT_MAX_CHILDREN: usize = 16
+const BP_NONE: u32 = 0xFFFF_FFFF
+
+// ============================================================================
+// Part 1: Formally Verified B+Tree Split, Merge, & Arena Slot Invariants
+// ============================================================================
+
+// Splitting a full leaf (16 keys) + 1 inserted key yields 8 left keys and 9 right keys:
+// both halves satisfy [BP_LEAF_MIN=8, BP_LEAF_CAP=16] and conserve all 17 entries.
+pub theorem bplus_leaf_split_bounds(cap: usize)
+  requires cap == 16
+  ensures (cap / 2) == 8
+  ensures (cap / 2) >= 8 && (cap / 2) <= 16
+  ensures (cap + 1 - (cap / 2)) == 9
+  ensures (cap + 1 - (cap / 2)) >= 8 && (cap + 1 - (cap / 2)) <= 16
+  ensures (cap / 2) + (cap + 1 - (cap / 2)) == cap + 1
+{
+  omega
+}
+
+// Merging an underflowing leaf (7 keys) with a minimal sibling (8 keys) fits in leaf capacity 16.
+pub theorem bplus_leaf_merge_bounds(left_len: usize, right_len: usize)
+  requires left_len <= 8 && right_len <= 8
+  ensures left_len + right_len <= 16
+{
+  omega
+}
+
+// Splitting a full internal node (15 keys, 16 children) + 1 promoted entry yields
+// 7 left keys (8 children), 1 promoted median key, and 8 right keys (9 children).
+pub theorem bplus_int_split_bounds(max_k: usize)
+  requires max_k == 15
+  ensures (max_k / 2) == 7
+  ensures (max_k + 1 - 1 - (max_k / 2)) == 8
+  ensures (max_k / 2) + 1 + (max_k + 1 - 1 - (max_k / 2)) == max_k + 1
+  ensures ((max_k / 2) + 1) + ((max_k + 1 - 1 - (max_k / 2)) + 1) == max_k + 2
+{
+  omega
+}
+
+// Merging an underflowing internal node (6 keys) + 1 separator + minimal sibling (7 keys)
+// yields 14 keys <= 15 and 15 children <= 16.
+pub theorem bplus_int_merge_bounds(left_len: usize, right_len: usize)
+  requires left_len <= 7 && right_len <= 7
+  ensures left_len + 1 + right_len <= 15
+  ensures (left_len + 1) + (right_len + 1) <= 16
+{
+  omega
+}
+
+// Arena slot bounds for leaf (stride 16) and internal (keys stride 15, children stride 16).
+pub theorem bplus_arena_slot_bounds(
+  lid: usize,
+  num_leaves: usize,
+  lslot: usize,
+  iid: usize,
+  num_ints: usize,
+  kslot: usize,
+  cslot: usize
+)
+  requires lid < num_leaves && lslot < 16
+  requires iid < num_ints && kslot < 15 && cslot < 16
+  ensures lid * 16 + lslot < num_leaves * 16
+  ensures iid * 15 + kslot < num_ints * 15
+  ensures iid * 16 + cslot < num_ints * 16
+{
+  omega
+}
+
+pub fn bplus_leaf_split_left(cap: usize) -> usize
+  requires cap == 16
+  ensures result == 8
+  ensures cap + 1 - result == 9
+{
+  cap >> 1
+} proof {
+  omega
+}
+
+pub fn bplus_int_split_mid(max_k: usize) -> usize
+  requires max_k == 15
+  ensures result == 7
+  ensures max_k - result == 8
+{
+  max_k >> 1
+} proof {
+  omega
+}
+
+// ============================================================================
+// Part 2: `BPlusTree<K, V>` (Separate Leaf & Internal SoA Arenas)
+// ============================================================================
+
+struct BpLeafMeta {
+  len: u32,
+  next: u32,
+  prev: u32,
+}
+
+pub linear struct BPlusTree<K, V> {
+  // Leaf arena (all values live here, doubly-linked in key order)
+  leaf_meta: Buf<BpLeafMeta>,
+  leaf_keys: Buf<K>,
+  leaf_vals: Buf<V>,
+  leaf_free_head: u32,
+
+  // Internal node arena (separator keys + child handles only)
+  int_len: Buf<u32>,
+  int_keys: Buf<K>,
+  int_children: Buf<u32>,
+  int_free_head: u32,
+
+  root: u32,
+  first_leaf: u32,
+  last_leaf: u32,
+  height: u32,
+  count: usize,
+  num_leaves: usize,
+}
+
+impl<K, V> BPlusTree<K, V> {
+  pub fn new() -> BPlusTree<K, V> with { Alloc } {
+    BPlusTree {
+      leaf_meta: Buf<BpLeafMeta>::new(),
+      leaf_keys: Buf<K>::new(),
+      leaf_vals: Buf<V>::new(),
+      leaf_free_head: BP_NONE,
+      int_len: Buf<u32>::new(),
+      int_keys: Buf<K>::new(),
+      int_children: Buf<u32>::new(),
+      int_free_head: BP_NONE,
+      root: BP_NONE,
+      first_leaf: BP_NONE,
+      last_leaf: BP_NONE,
+      height: 0,
+      count: 0,
+      num_leaves: 0,
+    }
+  }
+
+  pub fn len(self) -> usize {
+    self.count
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.count == 0
+  }
+
+  pub fn leaf_count(self) -> usize {
+    self.num_leaves
+  }
+
+  pub fn clear(inout self) {
+    self.leaf_meta.clear()
+    self.leaf_keys.clear()
+    self.leaf_vals.clear()
+    self.leaf_free_head = BP_NONE
+    self.int_len.clear()
+    self.int_keys.clear()
+    self.int_children.clear()
+    self.int_free_head = BP_NONE
+    self.root = BP_NONE
+    self.first_leaf = BP_NONE
+    self.last_leaf = BP_NONE
+    self.height = 0
+    self.count = 0
+    self.num_leaves = 0
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.leaf_meta.free()
+    self.leaf_keys.free()
+    self.leaf_vals.free()
+    self.int_len.free()
+    self.int_keys.free()
+    self.int_children.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.leaf_meta.free()
+    self.leaf_keys.free()
+    self.leaf_vals.free()
+    self.int_len.free()
+    self.int_keys.free()
+    self.int_children.free()
+    consume(move self)
+  }
+
+  // ---- Bounds-proven leaf arena helpers ----
+
+  fn lmeta(self, lid: u32) -> BpLeafMeta {
+    let i = lid as usize
+    if i < self.leaf_meta.len {
+      return self.leaf_meta[i]
+    }
+    BpLeafMeta { len: 0, next: BP_NONE, prev: BP_NONE }
+  }
+
+  fn leaf_len(self, lid: u32) -> usize {
+    let m = self.lmeta(lid)
+    m.len as usize
+  }
+
+  fn leaf_next(self, lid: u32) -> u32 {
+    let m = self.lmeta(lid)
+    m.next
+  }
+
+  fn leaf_prev(self, lid: u32) -> u32 {
+    let m = self.lmeta(lid)
+    m.prev
+  }
+
+  fn set_lmeta(inout self, lid: u32, len: usize, next: u32, prev: u32) {
+    let i = lid as usize
+    if i < self.leaf_meta.len {
+      self.leaf_meta[i] = BpLeafMeta { len: len as u32, next: next, prev: prev }
+    }
+  }
+
+  fn set_leaf_len(inout self, lid: u32, len: usize) {
+    let m = self.lmeta(lid)
+    self.set_lmeta(lid, len, m.next, m.prev)
+  }
+
+  fn set_leaf_next(inout self, lid: u32, next: u32) {
+    let m = self.lmeta(lid)
+    self.set_lmeta(lid, m.len as usize, next, m.prev)
+  }
+
+  fn set_leaf_prev(inout self, lid: u32, prev: u32) {
+    let m = self.lmeta(lid)
+    self.set_lmeta(lid, m.len as usize, m.next, prev)
+  }
+
+  fn leaf_set_kv(inout self, lid: u32, i: usize, k: K, v: V) {
+    let slot = (lid as usize) * BP_LEAF_CAP + i
+    if slot < self.leaf_keys.len {
+      self.leaf_keys[slot] = k
+    }
+    if slot < self.leaf_vals.len {
+      self.leaf_vals[slot] = v
+    }
+  }
+
+  fn leaf_copy_kv(inout self, dst_lid: u32, dst_i: usize, src_lid: u32, src_i: usize) {
+    let src = (src_lid as usize) * BP_LEAF_CAP + src_i
+    let dst = (dst_lid as usize) * BP_LEAF_CAP + dst_i
+    if src < self.leaf_keys.len && dst < self.leaf_keys.len {
+      let kv = self.leaf_keys[src]
+      self.leaf_keys[dst] = kv
+    }
+    if src < self.leaf_vals.len && dst < self.leaf_vals.len {
+      let vv = self.leaf_vals[src]
+      self.leaf_vals[dst] = vv
+    }
+  }
+
+  fn leaf_key_opt(self, lid: u32, i: usize) -> Option<K> {
+    let slot = (lid as usize) * BP_LEAF_CAP + i
+    if slot < self.leaf_keys.len {
+      return Some(self.leaf_keys[slot])
+    }
+    None
+  }
+
+  fn leaf_val_opt(self, lid: u32, i: usize) -> Option<V> {
+    let slot = (lid as usize) * BP_LEAF_CAP + i
+    if slot < self.leaf_vals.len {
+      return Some(self.leaf_vals[slot])
+    }
+    None
+  }
+
+  fn leaf_cmp_key(self, lid: u32, i: usize, k: K) -> i32 {
+    let slot = (lid as usize) * BP_LEAF_CAP + i
+    if slot < self.leaf_keys.len {
+      return cmp_ord(self.leaf_keys[slot], k)
+    }
+    0
+  }
+
+  fn alloc_leaf(inout self, fill_k: K, fill_v: V) -> u32 with { Alloc } {
+    if self.leaf_free_head != BP_NONE {
+      let lid = self.leaf_free_head
+      self.leaf_free_head = self.leaf_next(lid)
+      self.set_lmeta(lid, 0, BP_NONE, BP_NONE)
+      return lid
+    }
+    let lid = self.leaf_meta.len as u32
+    self.leaf_meta.push(BpLeafMeta { len: 0, next: BP_NONE, prev: BP_NONE })
+    let mut i: usize = 0
+    while i < BP_LEAF_CAP {
+      self.leaf_keys.push(fill_k)
+      self.leaf_vals.push(fill_v)
+      i = i + 1
+    }
+    lid
+  }
+
+  fn recycle_leaf(inout self, lid: u32) {
+    let fh = self.leaf_free_head
+    self.set_lmeta(lid, 0, fh, BP_NONE)
+    self.leaf_free_head = lid
+  }
+
+  // ---- Bounds-proven internal arena helpers ----
+
+  fn ilen(self, iid: u32) -> usize {
+    let i = iid as usize
+    if i < self.int_len.len {
+      return self.int_len[i] as usize
+    }
+    0
+  }
+
+  fn set_ilen(inout self, iid: u32, len: usize) {
+    let i = iid as usize
+    if i < self.int_len.len {
+      self.int_len[i] = len as u32
+    }
+  }
+
+  fn ichild(self, iid: u32, i: usize) -> u32 {
+    let slot = (iid as usize) * BP_INT_MAX_CHILDREN + i
+    if slot < self.int_children.len {
+      return self.int_children[slot]
+    }
+    BP_NONE
+  }
+
+  fn set_ichild(inout self, iid: u32, i: usize, c: u32) {
+    let slot = (iid as usize) * BP_INT_MAX_CHILDREN + i
+    if slot < self.int_children.len {
+      self.int_children[slot] = c
+    }
+  }
+
+  fn icopy_child(inout self, dst_id: u32, dst_i: usize, src_id: u32, src_i: usize) {
+    let c = self.ichild(src_id, src_i)
+    self.set_ichild(dst_id, dst_i, c)
+  }
+
+  fn iset_key(inout self, iid: u32, i: usize, k: K) {
+    let slot = (iid as usize) * BP_INT_MAX_KEYS + i
+    if slot < self.int_keys.len {
+      self.int_keys[slot] = k
+    }
+  }
+
+  fn icopy_key(inout self, dst_id: u32, dst_i: usize, src_id: u32, src_i: usize) {
+    let src = (src_id as usize) * BP_INT_MAX_KEYS + src_i
+    let dst = (dst_id as usize) * BP_INT_MAX_KEYS + dst_i
+    if src < self.int_keys.len && dst < self.int_keys.len {
+      let kv = self.int_keys[src]
+      self.int_keys[dst] = kv
+    }
+  }
+
+  fn ikey_or(self, iid: u32, i: usize, fallback: K) -> K {
+    let slot = (iid as usize) * BP_INT_MAX_KEYS + i
+    if slot < self.int_keys.len {
+      return self.int_keys[slot]
+    }
+    fallback
+  }
+
+  fn icmp_key(self, iid: u32, i: usize, k: K) -> i32 {
+    let slot = (iid as usize) * BP_INT_MAX_KEYS + i
+    if slot < self.int_keys.len {
+      return cmp_ord(self.int_keys[slot], k)
+    }
+    0
+  }
+
+  fn alloc_int(inout self, fill_k: K) -> u32 with { Alloc } {
+    if self.int_free_head != BP_NONE {
+      let iid = self.int_free_head
+      self.int_free_head = self.ichild(iid, 0)
+      self.set_ilen(iid, 0)
+      return iid
+    }
+    let iid = self.int_len.len as u32
+    self.int_len.push(0)
+    let mut i: usize = 0
+    while i < BP_INT_MAX_KEYS {
+      self.int_keys.push(fill_k)
+      i = i + 1
+    }
+    let mut j: usize = 0
+    while j < BP_INT_MAX_CHILDREN {
+      self.int_children.push(BP_NONE)
+      j = j + 1
+    }
+    iid
+  }
+
+  fn recycle_int(inout self, iid: u32) {
+    self.set_ilen(iid, 0)
+    let fh = self.int_free_head
+    self.set_ichild(iid, 0, fh)
+    self.int_free_head = iid
+  }
+
+  // ---- Node search helpers ----
+
+  // First child index `i` such that `k < keys[i]` (upper_bound on separator keys).
+  fn int_find_child_idx(self, iid: u32, k: K) -> usize {
+    let n = self.ilen(iid)
+    let mut lo: usize = 0
+    let mut hi: usize = n
+    while lo < hi {
+      let mid = lo + ((hi - lo) >> 1)
+      if self.icmp_key(iid, mid, k) <= 0 {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    lo
+  }
+
+  // First key index `i` in leaf `lid` such that `leaf_keys[i] >= k` (lower_bound).
+  fn leaf_lower_bound(self, lid: u32, k: K) -> usize {
+    let n = self.leaf_len(lid)
+    let mut lo: usize = 0
+    let mut hi: usize = n
+    while lo < hi {
+      let mid = lo + ((hi - lo) >> 1)
+      if self.leaf_cmp_key(lid, mid, k) < 0 {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    lo
+  }
+
+  fn find_leaf(self, k: K) -> u32 {
+    if self.height == 0 || self.root == BP_NONE {
+      return BP_NONE
+    }
+    let mut cur = self.root
+    let mut lvl: u32 = self.height
+    while lvl > 1 {
+      let ci = self.int_find_child_idx(cur, k)
+      cur = self.ichild(cur, ci)
+      lvl = lvl - 1
+    }
+    cur
+  }
+
+  // ---- Point lookup ----
+
+  pub fn get(self, k: K) -> Option<V> {
+    let lid = self.find_leaf(k)
+    if lid == BP_NONE {
+      return None
+    }
+    let n = self.leaf_len(lid)
+    let pos = self.leaf_lower_bound(lid, k)
+    if pos < n && self.leaf_cmp_key(lid, pos, k) == 0 {
+      return self.leaf_val_opt(lid, pos)
+    }
+    None
+  }
+
+  pub fn contains(self, k: K) -> bool {
+    let lid = self.find_leaf(k)
+    if lid == BP_NONE {
+      return false
+    }
+    let n = self.leaf_len(lid)
+    let pos = self.leaf_lower_bound(lid, k)
+    pos < n && self.leaf_cmp_key(lid, pos, k) == 0
+  }
+
+  // ---- Insertion (bottom-up split, iterative path stack) ----
+
+  pub fn put(inout self, k: K, v: V) -> Option<V> with { Alloc } {
+    if self.height == 0 || self.root == BP_NONE {
+      let lid = self.alloc_leaf(k, v)
+      self.leaf_set_kv(lid, 0, k, v)
+      self.set_lmeta(lid, 1, BP_NONE, BP_NONE)
+      self.root = lid
+      self.first_leaf = lid
+      self.last_leaf = lid
+      self.height = 1
+      self.count = 1
+      self.num_leaves = 1
+      return None
+    }
+
+    let mut path_nodes: [32]u32 = [0 as u32; 32]
+    let mut path_idx: [32]usize = [0 as usize; 32]
+    let mut depth: usize = 0
+    let mut cur = self.root
+    let mut lvl: u32 = self.height
+    while lvl > 1 {
+      let ci = self.int_find_child_idx(cur, k)
+      if depth < 32 {
+        path_nodes[depth] = cur
+        path_idx[depth] = ci
+      }
+      cur = self.ichild(cur, ci)
+      depth = depth + 1
+      lvl = lvl - 1
+    }
+
+    // `cur` is the target leaf
+    let lm = self.lmeta(cur)
+    let n = lm.len as usize
+    let pos = self.leaf_lower_bound(cur, k)
+    if pos < n && self.leaf_cmp_key(cur, pos, k) == 0 {
+      let old_v = self.leaf_val_opt(cur, pos)
+      let slot = (cur as usize) * BP_LEAF_CAP + pos
+      if slot < self.leaf_vals.len {
+        self.leaf_vals[slot] = v
+      }
+      return old_v
+    }
+
+    self.count = self.count + 1
+    if n < BP_LEAF_CAP {
+      let mut s: usize = n
+      while s > pos {
+        self.leaf_copy_kv(cur, s, cur, s - 1)
+        s = s - 1
+      }
+      self.leaf_set_kv(cur, pos, k, v)
+      self.set_leaf_len(cur, n + 1)
+      return None
+    }
+
+    // Leaf is full (16 entries): split into 8 left + 9 right
+    let right_leaf = self.alloc_leaf(k, v)
+    let left_cnt = bplus_leaf_split_left(BP_LEAF_CAP)
+    let right_cnt = BP_LEAF_CAP + 1 - left_cnt
+
+    if pos < left_cnt {
+      // Move cur[7..16] -> right_leaf[0..9]
+      let mut j: usize = 0
+      while j < right_cnt {
+        self.leaf_copy_kv(right_leaf, j, cur, left_cnt - 1 + j)
+        j = j + 1
+      }
+      let mut s: usize = left_cnt - 1
+      while s > pos {
+        self.leaf_copy_kv(cur, s, cur, s - 1)
+        s = s - 1
+      }
+      self.leaf_set_kv(cur, pos, k, v)
+    } else {
+      let rpos = pos - left_cnt
+      let mut j: usize = 0
+      while j < rpos {
+        self.leaf_copy_kv(right_leaf, j, cur, left_cnt + j)
+        j = j + 1
+      }
+      self.leaf_set_kv(right_leaf, rpos, k, v)
+      let mut j2: usize = rpos
+      while j2 < BP_LEAF_CAP - left_cnt {
+        self.leaf_copy_kv(right_leaf, j2 + 1, cur, left_cnt + j2)
+        j2 = j2 + 1
+      }
+    }
+
+    // Link doubly-linked leaf chain: cur <-> right_leaf <-> old_next
+    let old_next = lm.next
+    self.set_lmeta(cur, left_cnt, right_leaf, lm.prev)
+    self.set_lmeta(right_leaf, right_cnt, old_next, cur)
+    if old_next != BP_NONE {
+      self.set_leaf_prev(old_next, right_leaf)
+    } else {
+      self.last_leaf = right_leaf
+    }
+    self.num_leaves = self.num_leaves + 1
+
+    let r0_slot = (right_leaf as usize) * BP_LEAF_CAP
+    let mut sep_k: K = if r0_slot < self.leaf_keys.len { self.leaf_keys[r0_slot] } else { k }
+    let mut new_child: u32 = right_leaf
+
+    // Propagate split up the ancestor path
+    let mut d: usize = depth
+    while d > 0 {
+      d = d - 1
+      if d >= 32 {
+        break
+      }
+      let parent = path_nodes[d]
+      let ins_pos = path_idx[d]
+      let plen = self.ilen(parent)
+
+      if plen < BP_INT_MAX_KEYS {
+        let mut ks: usize = plen
+        while ks > ins_pos {
+          self.icopy_key(parent, ks, parent, ks - 1)
+          ks = ks - 1
+        }
+        self.iset_key(parent, ins_pos, sep_k)
+
+        let mut cs: usize = plen + 1
+        while cs > ins_pos + 1 {
+          self.icopy_child(parent, cs, parent, cs - 1)
+          cs = cs - 1
+        }
+        self.set_ichild(parent, ins_pos + 1, new_child)
+        self.set_ilen(parent, plen + 1)
+        return None
+      }
+
+      // Internal node is full (15 keys, 16 children): split into 7 left + 1 promoted + 8 right
+      let right_int = self.alloc_int(k)
+      let mid = bplus_int_split_mid(BP_INT_MAX_KEYS)
+      let right_k_cnt = BP_INT_MAX_KEYS - mid
+      let mut up_k: K = sep_k
+
+      if ins_pos < mid {
+        up_k = self.ikey_or(parent, mid - 1, sep_k)
+        let mut j: usize = 0
+        while j < right_k_cnt {
+          self.icopy_key(right_int, j, parent, mid + j)
+          j = j + 1
+        }
+        let mut cj: usize = 0
+        while cj <= right_k_cnt {
+          self.icopy_child(right_int, cj, parent, mid + cj)
+          cj = cj + 1
+        }
+        let mut ks: usize = mid - 1
+        while ks > ins_pos {
+          self.icopy_key(parent, ks, parent, ks - 1)
+          ks = ks - 1
+        }
+        self.iset_key(parent, ins_pos, sep_k)
+
+        let mut cs: usize = mid
+        while cs > ins_pos + 1 {
+          self.icopy_child(parent, cs, parent, cs - 1)
+          cs = cs - 1
+        }
+        self.set_ichild(parent, ins_pos + 1, new_child)
+      } else if ins_pos == mid {
+        up_k = sep_k
+        let mut j: usize = 0
+        while j < right_k_cnt {
+          self.icopy_key(right_int, j, parent, mid + j)
+          j = j + 1
+        }
+        self.set_ichild(right_int, 0, new_child)
+        let mut cj: usize = 0
+        while cj < right_k_cnt {
+          self.icopy_child(right_int, cj + 1, parent, mid + 1 + cj)
+          cj = cj + 1
+        }
+      } else {
+        up_k = self.ikey_or(parent, mid, sep_k)
+        let rpos = ins_pos - (mid + 1)
+        let mut j: usize = 0
+        while j < rpos {
+          self.icopy_key(right_int, j, parent, mid + 1 + j)
+          j = j + 1
+        }
+        self.iset_key(right_int, rpos, sep_k)
+        let mut j2: usize = rpos
+        while j2 < BP_INT_MAX_KEYS - (mid + 1) {
+          self.icopy_key(right_int, j2 + 1, parent, mid + 1 + j2)
+          j2 = j2 + 1
+        }
+
+        let mut cj: usize = 0
+        while cj <= rpos {
+          self.icopy_child(right_int, cj, parent, mid + 1 + cj)
+          cj = cj + 1
+        }
+        self.set_ichild(right_int, rpos + 1, new_child)
+        let mut cj2: usize = rpos + 1
+        while cj2 < BP_INT_MAX_CHILDREN - (mid + 1) {
+          self.icopy_child(right_int, cj2 + 1, parent, mid + 1 + cj2)
+          cj2 = cj2 + 1
+        }
+      }
+
+      self.set_ilen(parent, mid)
+      self.set_ilen(right_int, right_k_cnt)
+      sep_k = up_k
+      new_child = right_int
+    }
+
+    // Split reached above root: allocate new internal root
+    let new_root = self.alloc_int(k)
+    self.iset_key(new_root, 0, sep_k)
+    let old_root = self.root
+    self.set_ichild(new_root, 0, old_root)
+    self.set_ichild(new_root, 1, new_child)
+    self.set_ilen(new_root, 1)
+    self.root = new_root
+    self.height = self.height + 1
+    None
+  }
+
+  // ---- Deletion with full leaf + internal borrow/merge rebalancing (zero Alloc) ----
+
+  pub fn remove(inout self, k: K) -> Option<V> {
+    if self.height == 0 || self.root == BP_NONE {
+      return None
+    }
+
+    let mut path_nodes: [32]u32 = [0 as u32; 32]
+    let mut path_idx: [32]usize = [0 as usize; 32]
+    let mut depth: usize = 0
+    let mut cur = self.root
+    let mut lvl: u32 = self.height
+    while lvl > 1 {
+      let ci = self.int_find_child_idx(cur, k)
+      if depth < 32 {
+        path_nodes[depth] = cur
+        path_idx[depth] = ci
+      }
+      cur = self.ichild(cur, ci)
+      depth = depth + 1
+      lvl = lvl - 1
+    }
+
+    let lm = self.lmeta(cur)
+    let n = lm.len as usize
+    let pos = self.leaf_lower_bound(cur, k)
+    if pos >= n || self.leaf_cmp_key(cur, pos, k) != 0 {
+      return None
+    }
+
+    let old_v = self.leaf_val_opt(cur, pos)
+    let mut s: usize = pos + 1
+    while s < n {
+      self.leaf_copy_kv(cur, s - 1, cur, s)
+      s = s + 1
+    }
+    let new_len = n - 1
+    self.set_leaf_len(cur, new_len)
+    if self.count > 0 {
+      self.count = self.count - 1
+    }
+
+    // Root is a single leaf
+    if depth == 0 {
+      if new_len == 0 {
+        self.recycle_leaf(cur)
+        self.root = BP_NONE
+        self.first_leaf = BP_NONE
+        self.last_leaf = BP_NONE
+        self.height = 0
+        self.num_leaves = 0
+      }
+      return old_v
+    }
+
+    if new_len >= BP_LEAF_MIN {
+      return old_v
+    }
+
+    // Underflowing leaf: borrow from sibling or merge
+    let p_idx = depth - 1
+    if p_idx >= 32 {
+      return old_v
+    }
+    let p = path_nodes[p_idx]
+    let ci = path_idx[p_idx]
+    let plen = self.ilen(p)
+
+    // Try borrow from left leaf sibling
+    if ci > 0 {
+      let left = self.ichild(p, ci - 1)
+      let llen = self.leaf_len(left)
+      if llen > BP_LEAF_MIN {
+        let mut sh: usize = new_len
+        while sh > 0 {
+          self.leaf_copy_kv(cur, sh, cur, sh - 1)
+          sh = sh - 1
+        }
+        self.leaf_copy_kv(cur, 0, left, llen - 1)
+        self.set_leaf_len(cur, new_len + 1)
+        self.set_leaf_len(left, llen - 1)
+        if let Some(new_sep) = self.leaf_key_opt(cur, 0) {
+          self.iset_key(p, ci - 1, new_sep)
+        }
+        return old_v
+      }
+    }
+
+    // Try borrow from right leaf sibling
+    if ci < plen {
+      let right = self.ichild(p, ci + 1)
+      let rlen = self.leaf_len(right)
+      if rlen > BP_LEAF_MIN {
+        self.leaf_copy_kv(cur, new_len, right, 0)
+        let mut sh: usize = 1
+        while sh < rlen {
+          self.leaf_copy_kv(right, sh - 1, right, sh)
+          sh = sh + 1
+        }
+        self.set_leaf_len(cur, new_len + 1)
+        self.set_leaf_len(right, rlen - 1)
+        if let Some(new_sep) = self.leaf_key_opt(right, 0) {
+          self.iset_key(p, ci, new_sep)
+        }
+        return old_v
+      }
+    }
+
+    // Merge two leaves (always keep the left leaf so `first_leaf` stays valid)
+    let mut keep_leaf: u32 = cur
+    let mut drop_leaf: u32 = BP_NONE
+    let mut del_sep_idx: usize = 0
+    if ci > 0 {
+      keep_leaf = self.ichild(p, ci - 1)
+      drop_leaf = cur
+      del_sep_idx = ci - 1
+    } else {
+      keep_leaf = cur
+      drop_leaf = self.ichild(p, 1)
+      del_sep_idx = 0
+    }
+
+    let klen = self.leaf_len(keep_leaf)
+    let dmeta = self.lmeta(drop_leaf)
+    let dlen = dmeta.len as usize
+    let mut mj: usize = 0
+    while mj < dlen {
+      self.leaf_copy_kv(keep_leaf, klen + mj, drop_leaf, mj)
+      mj = mj + 1
+    }
+    let after_drop = dmeta.next
+    let keep_prev = self.leaf_prev(keep_leaf)
+    self.set_lmeta(keep_leaf, klen + dlen, after_drop, keep_prev)
+    if after_drop != BP_NONE {
+      self.set_leaf_prev(after_drop, keep_leaf)
+    } else {
+      self.last_leaf = keep_leaf
+    }
+    self.recycle_leaf(drop_leaf)
+    if self.num_leaves > 0 {
+      self.num_leaves = self.num_leaves - 1
+    }
+
+    // Cascade separator deletion upward through internal nodes
+    let mut d: usize = depth - 1
+    while true {
+      if d >= 32 {
+        break
+      }
+      let cur_int = path_nodes[d]
+      let cur_len = self.ilen(cur_int)
+
+      // Remove keys[del_sep_idx] and children[del_sep_idx + 1]
+      let mut rk: usize = del_sep_idx + 1
+      while rk < cur_len {
+        self.icopy_key(cur_int, rk - 1, cur_int, rk)
+        rk = rk + 1
+      }
+      let mut rc: usize = del_sep_idx + 2
+      while rc <= cur_len {
+        self.icopy_child(cur_int, rc - 1, cur_int, rc)
+        rc = rc + 1
+      }
+      let next_len = if cur_len > 0 { cur_len - 1 } else { 0 }
+      self.set_ilen(cur_int, next_len)
+
+      if d == 0 {
+        if next_len == 0 {
+          let only_child = self.ichild(cur_int, 0)
+          self.recycle_int(cur_int)
+          self.root = only_child
+          if self.height > 0 {
+            self.height = self.height - 1
+          }
+        }
+        break
+      }
+
+      if next_len >= BP_INT_MIN_KEYS {
+        break
+      }
+
+      let gp = path_nodes[d - 1]
+      let gci = path_idx[d - 1]
+      let gplen = self.ilen(gp)
+
+      // Try borrow from left internal sibling
+      if gci > 0 {
+        let lsib = self.ichild(gp, gci - 1)
+        let lslen = self.ilen(lsib)
+        if lslen > BP_INT_MIN_KEYS {
+          let mut sh: usize = next_len
+          while sh > 0 {
+            self.icopy_key(cur_int, sh, cur_int, sh - 1)
+            sh = sh - 1
+          }
+          let mut shc: usize = next_len + 1
+          while shc > 0 {
+            self.icopy_child(cur_int, shc, cur_int, shc - 1)
+            shc = shc - 1
+          }
+          self.icopy_key(cur_int, 0, gp, gci - 1)
+          self.icopy_child(cur_int, 0, lsib, lslen)
+          self.icopy_key(gp, gci - 1, lsib, lslen - 1)
+          self.set_ilen(cur_int, next_len + 1)
+          self.set_ilen(lsib, lslen - 1)
+          break
+        }
+      }
+
+      // Try borrow from right internal sibling
+      if gci < gplen {
+        let rsib = self.ichild(gp, gci + 1)
+        let rslen = self.ilen(rsib)
+        if rslen > BP_INT_MIN_KEYS {
+          self.icopy_key(cur_int, next_len, gp, gci)
+          self.icopy_child(cur_int, next_len + 1, rsib, 0)
+          self.icopy_key(gp, gci, rsib, 0)
+          let mut sh: usize = 1
+          while sh < rslen {
+            self.icopy_key(rsib, sh - 1, rsib, sh)
+            sh = sh + 1
+          }
+          let mut shc: usize = 1
+          while shc <= rslen {
+            self.icopy_child(rsib, shc - 1, rsib, shc)
+            shc = shc + 1
+          }
+          self.set_ilen(cur_int, next_len + 1)
+          self.set_ilen(rsib, rslen - 1)
+          break
+        }
+      }
+
+      // Merge two internal nodes
+      let mut li: u32 = cur_int
+      let mut ri: u32 = BP_NONE
+      let mut sep_i: usize = 0
+      if gci > 0 {
+        li = self.ichild(gp, gci - 1)
+        ri = cur_int
+        sep_i = gci - 1
+      } else {
+        li = cur_int
+        ri = self.ichild(gp, 1)
+        sep_i = 0
+      }
+
+      let lilen = self.ilen(li)
+      let rilen = self.ilen(ri)
+      self.icopy_key(li, lilen, gp, sep_i)
+      let mut mk: usize = 0
+      while mk < rilen {
+        self.icopy_key(li, lilen + 1 + mk, ri, mk)
+        mk = mk + 1
+      }
+      let mut mc: usize = 0
+      while mc <= rilen {
+        self.icopy_child(li, lilen + 1 + mc, ri, mc)
+        mc = mc + 1
+      }
+      self.set_ilen(li, lilen + 1 + rilen)
+      self.recycle_int(ri)
+
+      del_sep_idx = sep_i
+      d = d - 1
+    }
+
+    old_v
+  }
+
+  // ---- O(log n + k) Linked-Leaf Range Scans & Full Ordered Iteration ----
+
+  pub fn range_keys(self, lo: K, hi: K) -> Buf<K> with { Alloc } {
+    let mut out = Buf<K>::new()
+    if self.count == 0 || cmp_ord(lo, hi) > 0 {
+      return out
+    }
+    let mut lid = self.find_leaf(lo)
+    if lid == BP_NONE {
+      return out
+    }
+    let mut idx = self.leaf_lower_bound(lid, lo)
+    while lid != BP_NONE {
+      let m = self.lmeta(lid)
+      let n = m.len as usize
+      while idx < n {
+        if self.leaf_cmp_key(lid, idx, hi) > 0 {
+          return out
+        }
+        if let Some(k) = self.leaf_key_opt(lid, idx) {
+          out.push(k)
+        }
+        idx = idx + 1
+      }
+      lid = m.next
+      idx = 0
+    }
+    out
+  }
+
+  pub fn range_vals(self, lo: K, hi: K) -> Buf<V> with { Alloc } {
+    let mut out = Buf<V>::new()
+    if self.count == 0 || cmp_ord(lo, hi) > 0 {
+      return out
+    }
+    let mut lid = self.find_leaf(lo)
+    if lid == BP_NONE {
+      return out
+    }
+    let mut idx = self.leaf_lower_bound(lid, lo)
+    while lid != BP_NONE {
+      let m = self.lmeta(lid)
+      let n = m.len as usize
+      while idx < n {
+        if self.leaf_cmp_key(lid, idx, hi) > 0 {
+          return out
+        }
+        if let Some(v) = self.leaf_val_opt(lid, idx) {
+          out.push(v)
+        }
+        idx = idx + 1
+      }
+      lid = m.next
+      idx = 0
+    }
+    out
+  }
+
+  pub fn all_keys_sorted(self) -> Buf<K> with { Alloc } {
+    let mut out = Buf<K>::with_cap(self.count)
+    let mut lid = self.first_leaf
+    while lid != BP_NONE {
+      let m = self.lmeta(lid)
+      let n = m.len as usize
+      let mut i: usize = 0
+      while i < n {
+        if let Some(k) = self.leaf_key_opt(lid, i) {
+          out.push(k)
+        }
+        i = i + 1
+      }
+      lid = m.next
+    }
+    out
+  }
+
+  pub fn min_key(self) -> Option<K> {
+    if self.first_leaf == BP_NONE || self.count == 0 {
+      return None
+    }
+    self.leaf_key_opt(self.first_leaf, 0)
+  }
+
+  pub fn max_key(self) -> Option<K> {
+    if self.last_leaf == BP_NONE || self.count == 0 {
+      return None
+    }
+    let n = self.leaf_len(self.last_leaf)
+    if n == 0 {
+      return None
+    }
+    self.leaf_key_opt(self.last_leaf, n - 1)
+  }
+
+  // Verifies doubly-linked leaf chain forward/backward linkage, leaf count, and total key count.
+  pub fn verify_leaf_chain(self) -> bool {
+    if self.count == 0 {
+      return self.first_leaf == BP_NONE && self.last_leaf == BP_NONE && self.num_leaves == 0
+    }
+    let mut cur = self.first_leaf
+    let mut prev: u32 = BP_NONE
+    let mut seen_leaves: usize = 0
+    let mut seen_keys: usize = 0
+    while cur != BP_NONE {
+      let m = self.lmeta(cur)
+      if m.prev != prev {
+        return false
+      }
+      let n = m.len as usize
+      if n == 0 || n > BP_LEAF_CAP {
+        return false
+      }
+      // Keys within leaf must be strictly increasing
+      let mut i: usize = 1
+      while i < n {
+        if let Some(k) = self.leaf_key_opt(cur, i) {
+          if self.leaf_cmp_key(cur, i - 1, k) >= 0 {
+            return false
+          }
+        }
+        i = i + 1
+      }
+      // Boundary key across adjacent leaves must be strictly increasing
+      if prev != BP_NONE {
+        let plen = self.leaf_len(prev)
+        if plen > 0 {
+          if let Some(k0) = self.leaf_key_opt(cur, 0) {
+            if self.leaf_cmp_key(prev, plen - 1, k0) >= 0 {
+              return false
+            }
+          }
+        }
+      }
+      seen_leaves = seen_leaves + 1
+      seen_keys = seen_keys + n
+      prev = cur
+      cur = m.next
+      if seen_leaves > self.num_leaves + 1 {
+        return false
+      }
+    }
+    prev == self.last_leaf && seen_leaves == self.num_leaves && seen_keys == self.count
+  }
+}

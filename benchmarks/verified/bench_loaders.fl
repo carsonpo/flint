@@ -1,0 +1,46 @@
+// Time to open one file: parse the header, build the index, check the layout, release the memory.
+// Usage: bench_loaders <file.safetensors | file.gguf>
+// Prints: <tensors> <ns per open, with the proven check> <ns per open, parser only (Safetensors)>
+
+use "std/mem.fl"
+use "pkg:safetensors/safetensors.fl"
+use "pkg:verified_weights/py_api.fl"
+
+fn main() with { Alloc, Clock, Fs, Env } {
+  let raw = Fs.mmap(Args.file_path())
+  let reps: u64 = 2000
+  let mut n: u64 = 0
+  if vw_gguf_verify_header_frame(raw) == 1 {
+    let mut t0 = Clock.now_ns()
+    for r in 0..reps + 200 {
+      if r == 200 { t0 = Clock.now_ns() }
+      let g = vw_gguf_open(raw)
+      n = vw_gguf_count(g) as u64
+      vw_gguf_free(move g)
+    }
+    let t1 = Clock.now_ns()
+    Fs.print_u64(n)
+    Fs.print_u64((t1 - t0) / reps)
+    Fs.print_u64(0)
+    return
+  }
+  let mut t0 = Clock.now_ns()
+  for r in 0..reps + 200 {
+    if r == 200 { t0 = Clock.now_ns() }
+    let s = vw_st_open(raw, 0)
+    n = vw_st_count(s) as u64
+    vw_st_free(move s)
+  }
+  let t1 = Clock.now_ns()
+  let mut m: u64 = 0
+  for r in 0..reps {
+    let s = st_parse(raw)
+    m = m + s.count as u64
+    st_free(move s)
+  }
+  let t2 = Clock.now_ns()
+  if m != n * reps { n = 0 }
+  Fs.print_u64(n)
+  Fs.print_u64((t1 - t0) / reps)
+  Fs.print_u64((t2 - t1) / reps)
+}

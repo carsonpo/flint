@@ -1,0 +1,644 @@
+// packages/verified_weights/gguf.fl
+// Formally verified zero-copy GGUF v2/v3 binary weight loader (`llama.cpp` spec).
+// 0 `Unsafe`, 0 `@trusted`, 0 `sorry`. Every opened file passes the `[QED]` gates:
+//   - `gguf_verify_header_frame` (exact `"GGUF"` magic, LE v2/v3 version, tensor & KV counts)
+//   - `vw_read_u32_le` / `vw_read_u64_le` (byte-exact little-endian decoding)
+//   - `gguf_scalar_type_size` (exact GGUF scalar metadata type size table)
+//   - `gguf_parse_nonempty_str_end` / `gguf_parse_str_end` (byte-exact string length, non-NUL, cursor advance)
+//   - `gguf_verify_tensor_info_bytes` (`n_dims`, `d0..d3`, `ggml_type`, `offset`, exact cursor advance)
+//   - `gguf_quant_block_elems` / `gguf_quant_block_bytes` (exact 37-entry `llama.cpp` spec)
+//   - `gguf_verify_table_outer_products` (i64::MAX dim bounds & exact `(d1 * d2) * d3`)
+//   - `gguf_verify_table_quant_rows` (innermost-row block divisibility & exact byte size)
+//   - `gguf_verify_layout_end_to_end` (strict sequential packed alignment, bounds, pairwise disjointness)
+
+use "std/bytes.fl"
+use "pkg:verified_weights/proofs.fl"
+
+pub struct GgufTensorInfo {
+  name_off: usize,
+  name_len: usize,
+  ggml_type: u64,
+  n_dims: usize,
+  dim0: u64,
+  dim1: u64,
+  dim2: u64,
+  dim3: u64,
+  offset: u64,
+  byte_size: u64,
+  abs_start: u64,
+  abs_end: u64,
+  ok: bool,
+}
+
+pub fn gguf_tensor_info_none() -> GgufTensorInfo {
+  GgufTensorInfo {
+    name_off: 0,
+    name_len: 0,
+    ggml_type: 0,
+    n_dims: 0,
+    dim0: 0,
+    dim1: 0,
+    dim2: 0,
+    dim3: 0,
+    offset: 0,
+    byte_size: 0,
+    abs_start: 0,
+    abs_end: 0,
+    ok: false,
+  }
+}
+
+// Linear owned GGUF v2/v3 index table.
+// Enforces deterministic heap teardown via `gguf_free(move gf)`.
+pub linear struct GgufFile {
+  version: u32,
+  tensor_count: usize,
+  kv_count: usize,
+  alignment: u64,
+  data_base: u64,
+  file_len: usize,
+  arch_off: usize,
+  arch_len: usize,
+  // Flat tensor records: 8 words per tensor:
+  //   [0] (name_off << 32) | name_len
+  //   [1] (ggml_type << 8) | n_dims
+  //   [2] dim0
+  //   [3] dim1
+  //   [4] dim2
+  //   [5] dim3
+  //   [6] offset (relative to data_base)
+  //   [7] byte_size
+  entries: Buf<u64>,
+  names: Buf<u8>,
+  // Open-addressing hash table storing `(hash_hi32 << 32) | (idx + 1)`, 0 = empty.
+  hash: Buf<u64>,
+  valid: bool,
+}
+
+fn gguf_empty_invalid() -> GgufFile with { Alloc } {
+  GgufFile {
+    version: 0,
+    tensor_count: 0,
+    kv_count: 0,
+    alignment: 32,
+    data_base: 0,
+    file_len: 0,
+    arch_off: 0,
+    arch_len: 0,
+    entries: BufU64::new(),
+    names: BufU8::new(),
+    hash: BufU64::new(),
+    valid: false,
+  }
+}
+
+pub fn gguf_free(move gf: GgufFile) with { Alloc } {
+  gf.entries.free()
+  gf.names.free()
+  gf.hash.free()
+  consume(move gf)
+}
+
+fn gguf_name_hash(s: Slice<u8>) -> u64 {
+  let mut h: u64 = 14695981039346656037
+  for i in 0..s.len {
+    h = (h ^ (s[i] as u64)) * 1099511628211
+  }
+  if h == 0 {
+    return 1
+  }
+  h
+}
+
+fn gguf_slice_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len {
+    return false
+  }
+  for i in 0..a.len {
+    if i < b.len {
+      if a[i] != b[i] {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn gguf_subslice(buf: Slice<u8>, off: usize, len: usize) -> Slice<u8> {
+  if off > buf.len || len > buf.len - off {
+    return ""
+  }
+  let end = off + len
+  if off <= buf.len && end <= buf.len {
+    return buf[off..end]
+  }
+  ""
+}
+
+@inline
+fn gguf_scalar_type_size(vtype: u32) -> usize
+  ensures result == 0 || result == 1 || result == 2 || result == 4 || result == 8
+  ensures (vtype == 0 || vtype == 1 || vtype == 7) => (result == 1)
+  ensures (vtype == 2 || vtype == 3) => (result == 2)
+  ensures (vtype == 4 || vtype == 5 || vtype == 6) => (result == 4)
+  ensures (vtype == 10 || vtype == 11 || vtype == 12) => (result == 8)
+  ensures (vtype != 0 && vtype != 1 && vtype != 2 && vtype != 3 && vtype != 4 && vtype != 5 && vtype != 6 && vtype != 7 && vtype != 10 && vtype != 11 && vtype != 12) => (result == 0)
+{
+  if vtype == 0 || vtype == 1 || vtype == 7 { return 1 }  // UINT8, INT8, BOOL
+  if vtype == 2 || vtype == 3 { return 2 }  // UINT16, INT16
+  if vtype == 4 || vtype == 5 || vtype == 6 { return 4 }  // UINT32, INT32, FLOAT32
+  if vtype == 10 || vtype == 11 || vtype == 12 { return 8 }  // UINT64, INT64, FLOAT64
+  0
+} proof {
+  omega
+}
+
+// Skips one GGUF metadata value starting at `pos` with bounded recursion depth (`depth <= 16`).
+// Returns new byte offset `> 0`, or `0` on malformed/truncated input.
+fn gguf_skip_value(raw: Slice<u8>, pos: usize, vtype: u32, depth: usize) -> usize {
+  if depth > 16 || pos > raw.len {
+    return 0
+  }
+  let ssz = gguf_scalar_type_size(vtype)
+  if ssz > 0 {
+    if ssz > raw.len - pos {
+      return 0
+    }
+    return pos + ssz
+  }
+  if vtype == 8 {
+    // STRING: u64 byte_len + bytes (verified byte-exact length & cursor advance)
+    return gguf_parse_str_end(raw, pos)
+  }
+  if vtype == 9 {
+    // ARRAY: u32 elem_type + u64 count + count elements
+    if pos > raw.len || 12 > raw.len - pos {
+      return 0
+    }
+    let etype = vw_read_u32_le(raw, pos)
+    let count = vw_read_u64_le(raw, pos + 4)
+    let mut cur = pos + 12
+    let esz = gguf_scalar_type_size(etype)
+    if esz > 0 {
+      let rem = raw.len - cur
+      if count > (rem as u64) / (esz as u64) {
+        return 0
+      }
+      return cur + ((count as usize) * esz)
+    }
+    // Variable-size array elements (STRING or nested ARRAY): cap to remaining bytes so loop is strictly bounded.
+    if count > (raw.len - cur) as u64 {
+      return 0
+    }
+    if etype == 8 {
+      let mut i: u64 = 0
+      while i < count {
+        let nxt = gguf_parse_str_end(raw, cur)
+        if nxt == 0 {
+          return 0
+        }
+        cur = nxt
+        i = i + 1
+      }
+      return cur
+    }
+    let mut i: u64 = 0
+    while i < count {
+      let nxt = gguf_skip_value(raw, cur, etype, depth + 1)
+      if nxt == 0 {
+        return 0
+      }
+      cur = nxt
+      i = i + 1
+    }
+    return cur
+  }
+  0
+}
+
+fn gguf_is_power_of_two(x: u64) -> bool {
+  x >= 1 && (x & (x - 1)) == 0
+}
+
+// Parses and formally validates a raw GGUF v2/v3 file buffer in zero-copy fashion.
+// Returns `GgufFile` with `valid == true` ONLY if:
+//   1. `gguf_verify_header_frame(raw) == 1` (`"GGUF"` magic, v2/v3, bounded counts)
+//   2. All KV metadata entries parse cleanly (extracting `general.alignment` & `general.architecture`)
+//   3. All tensor descriptors parse cleanly with unique names (zero duplicates)
+//   4. `gguf_verify_table_outer_products`, `gguf_verify_table_quant_rows`, and
+//      `gguf_verify_layout_end_to_end` all return `1` (proving strict `llama.cpp` sequential
+//      packed alignment, innermost-row block divisibility, exact 4D sizing, bounds inside `raw.len`,
+//      and pairwise disjointness)!
+pub fn gguf_open(raw: Slice<u8>) -> GgufFile with { Alloc } {
+  if gguf_verify_header_frame(raw) == 0 || raw.len < 24 {
+    return gguf_empty_invalid()
+  }
+  let ver = vw_read_u32_le(raw, 4)
+  let tcount_u64 = vw_read_u64_le(raw, 8)
+  let kvcount_u64 = vw_read_u64_le(raw, 16)
+  let tcount = tcount_u64 as usize
+  let kvcount = kvcount_u64 as usize
+
+  let mut pos: usize = 24
+  let mut align: u64 = 32
+  let mut seen_align: bool = false
+  let mut arch_off: usize = 0
+  let mut arch_len: usize = 0
+  let mut seen_arch: bool = false
+
+  // 1. Parse all KV metadata entries using verified byte-exact string & LE readers
+  let mut ki: usize = 0
+  while ki < kvcount {
+    let key_end = gguf_parse_nonempty_str_end(raw, pos, raw.len as u64)
+    if key_end == 0 {
+      return gguf_empty_invalid()
+    }
+    let kstart = pos + 8
+    let klen_u = key_end - kstart
+    pos = key_end
+    if pos > raw.len || 4 > raw.len - pos {
+      return gguf_empty_invalid()
+    }
+    let vtype = vw_read_u32_le(raw, pos)
+    pos = pos + 4
+    let key_sl = gguf_subslice(raw, kstart, klen_u)
+
+    if gguf_slice_eq(key_sl, "general.alignment") {
+      if seen_align || vtype != 4 {
+        return gguf_empty_invalid()
+      }
+      if pos > raw.len || 4 > raw.len - pos {
+        return gguf_empty_invalid()
+      }
+      let a = vw_read_u32_le(raw, pos) as u64
+      if !gguf_is_power_of_two(a) {
+        return gguf_empty_invalid()
+      }
+      align = a
+      seen_align = true
+      pos = pos + 4
+    } else if gguf_slice_eq(key_sl, "general.architecture") {
+      if seen_arch || vtype != 8 {
+        return gguf_empty_invalid()
+      }
+      let val_end = gguf_parse_str_end(raw, pos)
+      if val_end == 0 {
+        return gguf_empty_invalid()
+      }
+      arch_off = pos + 8
+      arch_len = val_end - arch_off
+      seen_arch = true
+      pos = val_end
+    } else {
+      let nxt = gguf_skip_value(raw, pos, vtype, 0)
+      if nxt == 0 {
+        return gguf_empty_invalid()
+      }
+      pos = nxt
+    }
+    ki = ki + 1
+  }
+
+  // 2. Allocate index buffers and open-addressing hash table (load factor <= 0.5)
+  let mut hcap: usize = 16
+  while hcap < tcount * 2 + 8 {
+    hcap = hcap << 1
+  }
+  let mut entries = BufU64::new()
+  let mut names = BufU8::new()
+  let mut hash = BufU64::zeros(hcap)
+  if hash.len == 0 {
+    entries.free()
+    names.free()
+    hash.free()
+    return gguf_empty_invalid()
+  }
+  let hmask = hash.len - 1
+
+  // Temporary verification arrays (freed on every exit path via `defer`)
+  let mut raw_offsets = BufU64::new()
+  defer { raw_offsets.free() }
+  let mut raw_sizes = BufU64::new()
+  defer { raw_sizes.free() }
+  let mut raw_dim0s = BufU64::new()
+  defer { raw_dim0s.free() }
+  let mut raw_dim1s = BufU64::new()
+  defer { raw_dim1s.free() }
+  let mut raw_dim2s = BufU64::new()
+  defer { raw_dim2s.free() }
+  let mut raw_dim3s = BufU64::new()
+  defer { raw_dim3s.free() }
+  let mut raw_outers = BufU64::new()
+  defer { raw_outers.free() }
+  let mut raw_belems = BufU64::new()
+  defer { raw_belems.free() }
+  let mut raw_bbytes = BufU64::new()
+  defer { raw_bbytes.free() }
+
+  let mut parse_ok = true
+
+  // 3. Parse all tensor descriptors using verified byte-exact binary field readers & gate
+  let mut ti: usize = 0
+  while ti < tcount {
+    let t_start = pos
+    let p_ndims = gguf_parse_nonempty_str_end(raw, t_start, 65536)
+    if p_ndims == 0 {
+      parse_ok = false
+      break
+    }
+    let nlen_u64 = vw_read_u64_le(raw, t_start)
+    let nlen = nlen_u64 as usize
+    let name_sl = gguf_subslice(raw, t_start + 8, nlen)
+
+    // Copy name into arena and check duplicate name in hash table
+    let noff = names.len
+    names.extend_slice(name_sl)
+    let nh = gguf_name_hash(name_sl)
+    let tag32 = nh >> 32
+    let mut slot: usize = (nh as usize) & hmask
+    let mut dup = false
+    while true {
+      let cur = hash[slot]
+      if cur == 0 {
+        hash[slot] = (tag32 << 32) | ((ti as u64) + 1)
+        break
+      }
+      if (cur >> 32) == tag32 {
+        let prev_i: usize = ((cur & 4294967295) - 1) as usize
+        let pbase = prev_i << 3
+        if pbase < entries.len {
+          let pp0 = entries[pbase]
+          let pn_off = (pp0 >> 32) as usize
+          let pn_len = (pp0 & 4294967295) as usize
+          if pn_len == nlen && pn_off <= names.len && pn_len <= names.len - pn_off {
+            if gguf_slice_eq(names.slice(pn_off, pn_off + pn_len), name_sl) {
+              dup = true
+              break
+            }
+          }
+        }
+      }
+      slot = (slot + 1) & hmask
+    }
+    if dup {
+      parse_ok = false
+      break
+    }
+
+    let next_pos = gguf_parse_tensor_body_end(raw, p_ndims)
+    if next_pos == 0 {
+      parse_ok = false
+      break
+    }
+    let n_dims = vw_read_u32_le(raw, p_ndims) as usize
+    let p_dims = p_ndims + 4
+    let d0 = gguf_parse_tensor_dim(raw, p_dims, n_dims, 0)
+    let d1 = gguf_parse_tensor_dim(raw, p_dims, n_dims, 1)
+    let d2 = gguf_parse_tensor_dim(raw, p_dims, n_dims, 2)
+    let d3 = gguf_parse_tensor_dim(raw, p_dims, n_dims, 3)
+    let p_tail = p_dims + n_dims * 8
+    let ggml_type = vw_read_u32_le(raw, p_tail) as u64
+    let offset = vw_read_u64_le(raw, p_tail + 4)
+    if gguf_verify_tensor_info_bytes(
+      raw, t_start, nlen_u64, p_ndims, n_dims, d0, d1, d2, d3, ggml_type, offset, next_pos
+    ) == 0 {
+      parse_ok = false
+      break
+    }
+    pos = next_pos
+
+    let be = gguf_quant_block_elems(ggml_type)
+    let bb = gguf_quant_block_bytes(ggml_type)
+    if be == 0 || bb == 0 || d0 % be != 0 {
+      parse_ok = false
+      break
+    }
+    // Match `llama.cpp` `INT64_MAX` dimension & element-count checks + overflow-free `outer = (d1 * d2) * d3`
+    let i64_max: u64 = 9223372036854775807
+    if d0 > i64_max || d1 > i64_max || d2 > i64_max || d3 > i64_max {
+      parse_ok = false
+      break
+    }
+    let u64_max: u64 = 18446744073709551615
+    let mut d12: u64 = 0
+    if d1 == 0 || d2 == 0 {
+      d12 = 0
+    } else if d1 > u64_max / d2 {
+      parse_ok = false
+      break
+    } else {
+      d12 = d1 * d2
+    }
+    let mut outer: u64 = 0
+    if d12 == 0 || d3 == 0 {
+      outer = 0
+    } else if d12 > u64_max / d3 {
+      parse_ok = false
+      break
+    } else {
+      outer = d12 * d3
+    }
+    let row_blocks = d0 / be
+    let mut total_blocks: u64 = 0
+    if outer == 0 {
+      total_blocks = 0
+    } else if row_blocks > u64_max / outer {
+      parse_ok = false
+      break
+    } else {
+      total_blocks = row_blocks * outer
+    }
+    if total_blocks > u64_max / bb {
+      parse_ok = false
+      break
+    }
+    let byte_size = total_blocks * bb
+
+    entries.push(((noff as u64) << 32) | (nlen as u64))
+    entries.push((ggml_type << 8) | (n_dims as u64))
+    entries.push(d0)
+    entries.push(d1)
+    entries.push(d2)
+    entries.push(d3)
+    entries.push(offset)
+    entries.push(byte_size)
+
+    raw_offsets.push(offset)
+    raw_sizes.push(byte_size)
+    raw_dim0s.push(d0)
+    raw_dim1s.push(d1)
+    raw_dim2s.push(d2)
+    raw_dim3s.push(d3)
+    raw_outers.push(outer)
+    raw_belems.push(be)
+    raw_bbytes.push(bb)
+
+    ti = ti + 1
+  }
+
+  if !parse_ok {
+    entries.free()
+    names.free()
+    hash.free()
+    return gguf_empty_invalid()
+  }
+
+  // 4. Compute verified `data_base`: zero-tensor files need no alignment padding (`llama.cpp` spec);
+  //    non-empty files align `pos` up to `align`.
+  let mut data_base: u64 = pos as u64
+  if tcount > 0 {
+    if (pos as u64) > 18446744073709551615 - align {
+      entries.free()
+      names.free()
+      hash.free()
+      return gguf_empty_invalid()
+    }
+    data_base = gguf_align_offset(pos as u64, align)
+  }
+
+  // 5. Run the `[QED]` GGUF outer-product, innermost-row quantization, and strict sequential
+  //    packed-aligned layout theorem gates directly on the parsed arrays (zero unverified sorting)!
+  let mut verified_ok: u64 = 0
+  let outer_ok = gguf_verify_table_outer_products(
+    raw_dim0s.as_slice(),
+    raw_dim1s.as_slice(),
+    raw_dim2s.as_slice(),
+    raw_dim3s.as_slice(),
+    raw_outers.as_slice(),
+  )
+  if outer_ok == 1 {
+    let qrows_ok = gguf_verify_table_quant_rows(
+      raw_sizes.as_slice(),
+      raw_dim0s.as_slice(),
+      raw_outers.as_slice(),
+      raw_belems.as_slice(),
+      raw_bbytes.as_slice(),
+    )
+    if qrows_ok == 1 {
+      verified_ok = gguf_verify_layout_end_to_end(
+        raw,
+        data_base,
+        align,
+        raw_offsets.as_slice(),
+        raw_sizes.as_slice(),
+      )
+    }
+  }
+
+  if verified_ok == 0 {
+    entries.free()
+    names.free()
+    hash.free()
+    return gguf_empty_invalid()
+  }
+
+  GgufFile {
+    version: ver,
+    tensor_count: tcount,
+    kv_count: kvcount,
+    alignment: align,
+    data_base: data_base,
+    file_len: raw.len,
+    arch_off: arch_off,
+    arch_len: arch_len,
+    entries: entries,
+    names: names,
+    hash: hash,
+    valid: true,
+  }
+}
+
+pub fn gguf_tensor_at(gf: GgufFile, idx: usize) -> GgufTensorInfo {
+  if !gf.valid || idx >= gf.tensor_count {
+    return gguf_tensor_info_none()
+  }
+  let base = idx << 3
+  if base <= gf.entries.len && base + 8 <= gf.entries.len {
+    let p0 = gf.entries[base]
+    let p1 = gf.entries[base + 1]
+    let d0 = gf.entries[base + 2]
+    let d1 = gf.entries[base + 3]
+    let d2 = gf.entries[base + 4]
+    let d3 = gf.entries[base + 5]
+    let off = gf.entries[base + 6]
+    let sz = gf.entries[base + 7]
+    let abs_s = gf.data_base + off
+    let abs_e = abs_s + sz
+    return GgufTensorInfo {
+      name_off: (p0 >> 32) as usize,
+      name_len: (p0 & 4294967295) as usize,
+      ggml_type: p1 >> 8,
+      n_dims: (p1 & 255) as usize,
+      dim0: d0,
+      dim1: d1,
+      dim2: d2,
+      dim3: d3,
+      offset: off,
+      byte_size: sz,
+      abs_start: abs_s,
+      abs_end: abs_e,
+      ok: true,
+    }
+  }
+  gguf_tensor_info_none()
+}
+
+pub fn gguf_find(gf: GgufFile, name: Slice<u8>) -> GgufTensorInfo {
+  if !gf.valid || gf.hash.len == 0 {
+    return gguf_tensor_info_none()
+  }
+  let mask = gf.hash.len - 1
+  let h = gguf_name_hash(name)
+  let tag32 = h >> 32
+  let mut slot: usize = (h as usize) & mask
+  while true {
+    let v = gf.hash[slot]
+    if v == 0 {
+      return gguf_tensor_info_none()
+    }
+    if (v >> 32) == tag32 {
+      let idx = ((v & 4294967295) - 1) as usize
+      let base = idx << 3
+      if base < gf.entries.len {
+        let p0 = gf.entries[base]
+        let nlen = (p0 & 4294967295) as usize
+        if nlen == name.len {
+          let noff = (p0 >> 32) as usize
+          if noff <= gf.names.len && nlen <= gf.names.len - noff {
+            if gguf_slice_eq(gf.names.slice(noff, noff + nlen), name) {
+              return gguf_tensor_at(gf, idx)
+            }
+          }
+        }
+      }
+    }
+    slot = (slot + 1) & mask
+  }
+  gguf_tensor_info_none()
+}
+
+pub fn gguf_tensor_name(gf: GgufFile, info: GgufTensorInfo) -> Slice<u8> {
+  if !gf.valid || !info.ok {
+    return ""
+  }
+  if info.name_off > gf.names.len || info.name_len > gf.names.len - info.name_off {
+    return ""
+  }
+  gf.names.slice(info.name_off, info.name_off + info.name_len)
+}
+
+pub fn gguf_arch(gf: GgufFile, raw: Slice<u8>) -> Slice<u8> {
+  if !gf.valid || gf.arch_len == 0 {
+    return ""
+  }
+  gguf_subslice(raw, gf.arch_off, gf.arch_len)
+}
+
+pub fn gguf_tensor_slice(gf: GgufFile, raw: Slice<u8>, info: GgufTensorInfo) -> Slice<u8> {
+  if !gf.valid || !info.ok {
+    return ""
+  }
+  let s = info.abs_start as usize
+  let sz = info.byte_size as usize
+  gguf_subslice(raw, s, sz)
+}

@@ -1,0 +1,2189 @@
+// examples/verified_paged_kv.fl
+// Formally verified PagedAttention / KV-Cache Block-Table, Refcount Conservation,
+// Prefix-Sharing, Copy-on-Write (COW), Refcount-to-Table Consistency, and
+// Symmetric Cross-Tenant Isolation module.
+// Scope note: physical block CONTENTS (KV tensor bytes) are not modelled here;
+// the proofs cover block indices/tables, shared-prefix sharing, ownership,
+// cross-tenant isolation, and exact reference counts.
+// Zero `sorry`, zero `Unsafe`, zero `@trusted`, 100% checked by `flint-check-proof`.
+
+// ============================================================================
+// 0. Structural Invariant Specs & Theorems
+// ============================================================================
+
+// Ghost specification: exact number of entries in `bt` pointing to physical block `blk`.
+spec fn kv_count_in_table(bt: Slice<u64>, blk: u64) -> usize {
+  let mut c: usize = 0
+  for i in 0..bt.len {
+    if bt[i] == blk {
+      c = c + 1
+    }
+  }
+  c
+}
+
+// Any active block (`refcounts[phys_blk] >= 1`) cannot appear on a valid free stack.
+pub theorem kv_active_not_in_free_stack(phys_blk: usize, free_stack: Slice<u64>, free_top: usize, refcounts: Slice<u64>)
+  requires phys_blk < refcounts.len && refcounts[phys_blk] >= 1 && free_top <= free_stack.len
+  requires forall k in 0..free_top: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+  ensures forall idx in 0..free_top: free_stack[idx] != phys_blk
+{ intro idx; omega }
+
+// Popping from an immutable pairwise-distinct free stack preserves pairwise distinctness.
+pub theorem kv_free_stack_shrink_distinct(free_stack: Slice<u64>, n: usize, m: usize)
+  requires m <= n && n <= free_stack.len
+  requires forall i in 0..n: forall j in i + 1..n: free_stack[i] != free_stack[j]
+  ensures forall a in 0..m: forall b in a + 1..m: free_stack[a] != free_stack[b]
+{ intro a; intro b; omega }
+
+// ============================================================================
+// 1. Verified Block-Table & Paged Slot Translation
+// ============================================================================
+
+// Soundness + completeness: `result == 1 <=> forall k in 0..bt.len: bt[k] < num_phys_blocks`.
+pub fn kv_verify_block_table(bt: Slice<u64>, num_phys_blocks: usize) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall k in 0..bt.len: bt[k] < num_phys_blocks)
+  ensures (forall k in 0..bt.len: bt[k] < num_phys_blocks) => (result == 1)
+{
+  let mut i: usize = 0
+  while i < bt.len
+    invariant i <= bt.len
+    invariant forall k in 0..i: bt[k] < num_phys_blocks
+    decreases bt.len - i
+  {
+    if bt[i] >= (num_phys_blocks as u64) { return 0 }
+    i = i + 1
+  }
+  1
+} proof { omega }
+
+// Translates logical `token_pos < seq_len` to physical GPU KV-cache slot
+// `bt[token_pos / block_size] * block_size + (token_pos % block_size)` for standard
+// PagedAttention block sizes (1, 8, 16, 32, 64, 128, 256). Proves zero OOB & no overflow.
+pub fn kv_translate_slot(bt: Slice<u64>, num_phys_blocks: usize, block_size: usize, seq_len: usize, token_pos: usize) -> usize
+  requires block_size == 1 || block_size == 8 || block_size == 16 || block_size == 32 || block_size == 64 || block_size == 128 || block_size == 256
+  requires num_phys_blocks <= 1000000000 && bt.len <= 1000000000
+  requires token_pos < seq_len && seq_len <= bt.len * block_size
+  requires forall k in 0..bt.len: bt[k] < num_phys_blocks
+  ensures token_pos / block_size < bt.len && bt[token_pos / block_size] < num_phys_blocks
+  ensures result == bt[token_pos / block_size] * block_size + (token_pos % block_size)
+  ensures result < num_phys_blocks * block_size
+{
+  if block_size == 0 { return 0 }
+  let blk_idx = token_pos / block_size
+  let blk_off = token_pos % block_size
+  let phys_blk = bt[blk_idx] as usize
+  phys_blk * block_size + blk_off
+} proof { omega }
+
+// Verified runtime boundary for `kv_translate_slot` (discharges `forall` precondition).
+pub fn kv_translate_slot_checked(bt: Slice<u64>, num_phys_blocks: usize, block_size: usize, seq_len: usize, token_pos: usize) -> usize
+  requires block_size == 1 || block_size == 8 || block_size == 16 || block_size == 32 || block_size == 64 || block_size == 128 || block_size == 256
+  requires num_phys_blocks <= 1000000000 && bt.len <= 1000000000
+  ensures result <= num_phys_blocks * block_size
+{
+  if token_pos >= seq_len || seq_len > bt.len * block_size { return num_phys_blocks * block_size }
+  if kv_verify_block_table(bt, num_phys_blocks) == 0 { return num_phys_blocks * block_size }
+  kv_translate_slot(bt, num_phys_blocks, block_size, seq_len, token_pos)
+} proof { omega }
+
+// ============================================================================
+// 2. Verified Symmetric Cross-Tenant Isolation & Refcount-to-Table Consistency
+// ============================================================================
+
+// Witness-producing search: returns `j < bt.len` with `bt[j] == blk`, or `bt.len` if absent.
+fn kv_find_block_in_table(blk: u64, bt: Slice<u64>) -> usize
+  ensures result <= bt.len
+  ensures (result < bt.len) => (bt[result] == blk)
+  ensures (result == bt.len) => (forall j in 0..bt.len: blk != bt[j])
+{
+  let mut j: usize = 0
+  while j < bt.len
+    invariant j <= bt.len
+    invariant forall b in 0..j: blk != bt[b]
+    decreases bt.len - j
+  {
+    if blk == bt[j] { return j }
+    j = j + 1
+  }
+  bt.len
+} proof { omega }
+
+// Exact count of entries in `bt` referencing physical block `blk`.
+pub fn kv_count_table_refs(bt: Slice<u64>, blk: u64) -> usize
+  requires bt.len <= 1000000000
+  ensures result == kv_count_in_table(bt, blk)
+  ensures result <= bt.len
+{
+  let mut i: usize = 0
+  let mut c: usize = 0
+  while i < bt.len
+    invariant i <= bt.len && c <= i && c == kv_count_in_table(bt[0..i], blk)
+    decreases bt.len - i
+  {
+    if bt[i] == blk { c = c + 1 }
+    i = i + 1
+  }
+  c
+} proof { omega }
+
+// Soundness + completeness: verifies `refcounts[b] == kv_count_in_table(bt_a, b) + kv_count_in_table(bt_b, b)`
+// for every physical block `b in 0..refcounts.len` (exact table-to-refcount accounting).
+pub fn kv_verify_refcounts_match_tables(bt_a: Slice<u64>, bt_b: Slice<u64>, refcounts: Slice<u64>) -> u64
+  requires bt_a.len <= 1000000000 && bt_b.len <= 1000000000
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall b in 0..refcounts.len: refcounts[b] == kv_count_in_table(bt_a, b) + kv_count_in_table(bt_b, b))
+  ensures (forall b in 0..refcounts.len: refcounts[b] == kv_count_in_table(bt_a, b) + kv_count_in_table(bt_b, b)) => (result == 1)
+{
+  let mut b: usize = 0
+  while b < refcounts.len
+    invariant b <= refcounts.len
+    invariant forall k in 0..b: refcounts[k] == kv_count_in_table(bt_a, k) + kv_count_in_table(bt_b, k)
+    decreases refcounts.len - b
+  {
+    let ca = kv_count_table_refs(bt_a, b as u64)
+    let cb = kv_count_table_refs(bt_b, b as u64)
+    if refcounts[b] != ((ca + cb) as u64) { return 0 }
+    b = b + 1
+  }
+  1
+} proof { omega }
+
+// Soundness + completeness: verifies no private slot `shared..priv_bt.len` of `priv_bt`
+// holds any block present anywhere in `other_bt` (shared or private).
+fn kv_verify_priv_disjoint(priv_bt: Slice<u64>, other_bt: Slice<u64>, shared: usize) -> u64
+  requires shared <= priv_bt.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall i in shared..priv_bt.len: forall j in 0..other_bt.len: priv_bt[i] != other_bt[j])
+  ensures (forall i in shared..priv_bt.len: forall j in 0..other_bt.len: priv_bt[i] != other_bt[j]) => (result == 1)
+{
+  let mut i: usize = shared
+  while i < priv_bt.len
+    invariant i >= shared && i <= priv_bt.len
+    invariant forall a in shared..i: forall b in 0..other_bt.len: priv_bt[a] != other_bt[b]
+    decreases priv_bt.len - i
+  {
+    if kv_find_block_in_table(priv_bt[i], other_bt) < other_bt.len { return 0 }
+    i = i + 1
+  }
+  1
+} proof { omega }
+
+// Soundness + completeness (`result == 1 <=> spec`) for SYMMETRIC two-tenant isolation:
+//   - All physical block IDs in `bt_a`, `bt_b` are `< refcounts.len`,
+//   - Shared prefix `0..shared_prefix_blocks` matches (`bt_a[k] == bt_b[k]`) with `refcounts >= 2`,
+//   - No private slot of A (`shared_prefix_blocks..bt_a.len`) holds any block of B (shared or private),
+//   - No private slot of B (`shared_prefix_blocks..bt_b.len`) holds any block of A (shared or private).
+pub fn kv_verify_tenant_isolation(bt_a: Slice<u64>, bt_b: Slice<u64>, shared_prefix_blocks: usize, refcounts: Slice<u64>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    shared_prefix_blocks <= bt_a.len && shared_prefix_blocks <= bt_b.len
+    && (forall k in 0..bt_a.len: bt_a[k] < refcounts.len) && (forall k in 0..bt_b.len: bt_b[k] < refcounts.len)
+    && (forall k in 0..shared_prefix_blocks: bt_a[k] == bt_b[k] && refcounts[bt_a[k]] >= 2)
+    && (forall i in shared_prefix_blocks..bt_a.len: forall j in 0..bt_b.len: bt_a[i] != bt_b[j])
+    && (forall j in shared_prefix_blocks..bt_b.len: forall i in 0..bt_a.len: bt_b[j] != bt_a[i])
+  )
+  ensures (
+    shared_prefix_blocks <= bt_a.len && shared_prefix_blocks <= bt_b.len
+    && (forall k in 0..bt_a.len: bt_a[k] < refcounts.len) && (forall k in 0..bt_b.len: bt_b[k] < refcounts.len)
+    && (forall k in 0..shared_prefix_blocks: bt_a[k] == bt_b[k] && refcounts[bt_a[k]] >= 2)
+    && (forall i in shared_prefix_blocks..bt_a.len: forall j in 0..bt_b.len: bt_a[i] != bt_b[j])
+    && (forall j in shared_prefix_blocks..bt_b.len: forall i in 0..bt_a.len: bt_b[j] != bt_a[i])
+  ) => (result == 1)
+{
+  if shared_prefix_blocks > bt_a.len || shared_prefix_blocks > bt_b.len { return 0 }
+  if kv_verify_block_table(bt_a, refcounts.len) == 0 { return 0 }
+  if kv_verify_block_table(bt_b, refcounts.len) == 0 { return 0 }
+  let mut k: usize = 0
+  while k < shared_prefix_blocks
+    invariant k <= shared_prefix_blocks && shared_prefix_blocks <= bt_a.len && shared_prefix_blocks <= bt_b.len
+    invariant forall p in 0..bt_a.len: bt_a[p] < refcounts.len
+    invariant forall p in 0..bt_b.len: bt_b[p] < refcounts.len
+    invariant forall p in 0..k: bt_a[p] == bt_b[p] && refcounts[bt_a[p]] >= 2
+    decreases shared_prefix_blocks - k
+  {
+    let ba = bt_a[k] as usize
+    if bt_a[k] != bt_b[k] { return 0 }
+    if refcounts[ba] < 2 { return 0 }
+    k = k + 1
+  }
+  if kv_verify_priv_disjoint(bt_a, bt_b, shared_prefix_blocks) == 0 { return 0 }
+  if kv_verify_priv_disjoint(bt_b, bt_a, shared_prefix_blocks) == 0 { return 0 }
+  1
+} proof { omega }
+
+// ============================================================================
+// 3. Verified Free-List, Refcount Conservation, Alloc, Fork, Release & COW
+// ============================================================================
+
+// Witness-producing duplicate search: returns `j in a+1..free_top` with duplicate, or `free_top`.
+fn kv_find_dup_after(free_stack: Slice<u64>, a: usize, free_top: usize) -> usize
+  requires a < free_top && free_top <= free_stack.len
+  ensures result >= a + 1 && result <= free_top
+  ensures (result < free_top) => (free_stack[a] == free_stack[result])
+  ensures (result == free_top) => (forall j in a + 1..free_top: free_stack[a] != free_stack[j])
+{
+  let va = free_stack[a]
+  let mut b: usize = a + 1
+  while b < free_top
+    invariant b >= a + 1 && b <= free_top && free_top <= free_stack.len && va == free_stack[a]
+    invariant forall j in a + 1..b: va != free_stack[j]
+    decreases free_top - b
+  {
+    if va == free_stack[b] { return b }
+    b = b + 1
+  }
+  free_top
+} proof { omega }
+
+// Soundness + completeness (`result == 1 <=> spec`) for free-stack integrity (no double-free).
+pub fn kv_verify_free_stack(free_stack: Slice<u64>, free_top: usize, refcounts: Slice<u64>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    free_top <= free_stack.len
+    && (forall i in 0..free_top: free_stack[i] < refcounts.len && refcounts[free_stack[i]] == 0)
+    && (forall i in 0..free_top: forall j in i + 1..free_top: free_stack[i] != free_stack[j])
+  )
+  ensures (
+    free_top <= free_stack.len
+    && (forall i in 0..free_top: free_stack[i] < refcounts.len && refcounts[free_stack[i]] == 0)
+    && (forall i in 0..free_top: forall j in i + 1..free_top: free_stack[i] != free_stack[j])
+  ) => (result == 1)
+{
+  if free_top > free_stack.len { return 0 }
+  let mut i: usize = 0
+  while i < free_top && i < free_stack.len
+    invariant i <= free_top && free_top <= free_stack.len
+    invariant forall k in 0..i: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+    decreases free_top - i
+  {
+    let b = free_stack[i] as usize
+    if b >= refcounts.len { return 0 }
+    if refcounts[b] != 0 { return 0 }
+    i = i + 1
+  }
+  let mut a: usize = 0
+  while a < free_top && a < free_stack.len
+    invariant a <= free_top && free_top <= free_stack.len
+    invariant forall k in 0..free_top: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+    invariant forall x in 0..a: forall y in x + 1..free_top: free_stack[x] != free_stack[y]
+    decreases free_top - a
+  {
+    if kv_find_dup_after(free_stack, a, free_top) < free_top { return 0 }
+    a = a + 1
+  }
+  1
+} proof { omega }
+
+// Pops one distinct free physical block (rc 0->1), preserving conservation & all other refcounts.
+pub fn kv_alloc_block(free_stack: Slice<u64>, inout free_top: usize, inout refcounts: Buf<u64>, inout active_blocks: usize) -> usize
+  requires free_top >= 1 && free_top <= free_stack.len && free_top + active_blocks == refcounts.len
+  requires forall k in 0..free_top: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+  requires forall i in 0..free_top: forall j in i + 1..free_top: free_stack[i] != free_stack[j]
+  ensures refcounts.len == old(refcounts).len && result < refcounts.len && result == free_stack[old(free_top) - 1]
+  ensures old(refcounts)[result] == 0 && refcounts[result] == 1
+  ensures free_top == old(free_top) - 1 && active_blocks == old(active_blocks) + 1 && free_top + active_blocks == refcounts.len
+  ensures forall k in 0..free_top: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+  ensures forall p in 0..refcounts.len: (p != result) => (refcounts[p] == old(refcounts)[p])
+{
+  let next_top = free_top - 1
+  let b = free_stack[next_top] as usize
+  refcounts[b] = 1
+  free_top = next_top
+  active_blocks = active_blocks + 1
+  b
+} proof { omega }
+
+// Forks a shared KV prefix block: increments refcount (`>= 2`, making COW mandatory).
+pub fn kv_fork_prefix_block(phys_blk: usize, inout refcounts: Buf<u64>)
+  requires phys_blk < refcounts.len && refcounts[phys_blk] >= 1 && refcounts[phys_blk] < 1000000
+  ensures refcounts.len == old(refcounts).len && refcounts[phys_blk] == old(refcounts)[phys_blk] + 1 && refcounts[phys_blk] >= 2
+  ensures forall p in 0..refcounts.len: (p != phys_blk) => (refcounts[p] == old(refcounts)[p])
+{
+  refcounts[phys_blk] = refcounts[phys_blk] + 1
+} proof { omega }
+
+fn kv_dec_shared_ref(phys_blk: usize, inout refcounts: Buf<u64>)
+  requires phys_blk < refcounts.len && refcounts[phys_blk] >= 2
+  ensures refcounts.len == old(refcounts).len && refcounts[phys_blk] == old(refcounts)[phys_blk] - 1 && refcounts[phys_blk] >= 1
+  ensures forall p in 0..refcounts.len: (p != phys_blk) => (refcounts[p] == old(refcounts)[p])
+{
+  refcounts[phys_blk] = refcounts[phys_blk] - 1
+} proof { omega }
+
+// Releases one reference to `phys_blk`; reclaims to `free_stack` iff refcount reaches 0.
+// Proves zero premature free, exact conservation, and no duplicate push onto `free_stack`.
+pub fn kv_release_block(phys_blk: usize, inout free_stack: Buf<u64>, inout free_top: usize, inout refcounts: Buf<u64>, inout active_blocks: usize) -> u64
+  requires phys_blk < refcounts.len && refcounts[phys_blk] >= 1 && free_top < free_stack.len
+  requires free_top + active_blocks == refcounts.len && active_blocks >= 1
+  requires forall k in 0..free_top: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+  requires forall k in 0..free_top: free_stack[k] != phys_blk
+  requires forall i in 0..free_top: forall j in i + 1..free_top: free_stack[i] != free_stack[j]
+  ensures (result == 0 || result == 1) && free_stack.len == old(free_stack).len && refcounts.len == old(refcounts).len
+  ensures refcounts[phys_blk] == old(refcounts)[phys_blk] - 1
+  ensures (result == 1) => (old(refcounts)[phys_blk] == 1 && refcounts[phys_blk] == 0 && free_top == old(free_top) + 1 && active_blocks == old(active_blocks) - 1 && free_stack[old(free_top)] == phys_blk)
+  ensures (old(refcounts)[phys_blk] == 1) => (result == 1)
+  ensures (result == 0) => (refcounts[phys_blk] >= 1 && free_top == old(free_top) && active_blocks == old(active_blocks))
+  ensures (refcounts[phys_blk] >= 1) => (result == 0)
+  ensures free_top + active_blocks == refcounts.len && free_top <= free_stack.len
+  ensures forall k in 0..free_top: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+  ensures forall i in 0..free_top: forall j in i + 1..free_top: free_stack[i] != free_stack[j]
+  ensures forall p in 0..refcounts.len: (p != phys_blk) => (refcounts[p] == old(refcounts)[p])
+{
+  let next_rc = refcounts[phys_blk] - 1
+  refcounts[phys_blk] = next_rc
+  if next_rc == 0 {
+    free_stack[free_top] = phys_blk as u64
+    free_top = free_top + 1
+    active_blocks = active_blocks - 1
+    return 1
+  }
+  0
+} proof { omega }
+
+// Copy-on-Write: in-place if `rc == 1`, else allocates fresh `new_blk != old_blk` (`rc=1`)
+// and decrements `refcounts[old_blk]` (still `>= 1` so other tenants remain untouched).
+pub fn kv_cow_block(old_blk: usize, free_stack: Slice<u64>, inout free_top: usize, inout refcounts: Buf<u64>, inout active_blocks: usize) -> usize
+  requires old_blk < refcounts.len && refcounts[old_blk] >= 1 && free_top <= free_stack.len
+  requires (refcounts[old_blk] >= 2) => (free_top >= 1)
+  requires free_top + active_blocks == refcounts.len
+  requires forall k in 0..free_top: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+  requires forall k in 0..free_top: free_stack[k] != old_blk
+  requires forall i in 0..free_top: forall j in i + 1..free_top: free_stack[i] != free_stack[j]
+  ensures refcounts.len == old(refcounts).len && result < refcounts.len && refcounts[result] == 1
+  ensures (old(refcounts)[old_blk] == 1) => (result == old_blk && free_top == old(free_top) && active_blocks == old(active_blocks) && refcounts[old_blk] == 1)
+  ensures (old(refcounts)[old_blk] >= 2) => (result != old_blk && old(refcounts)[result] == 0 && refcounts[old_blk] == old(refcounts)[old_blk] - 1 && refcounts[old_blk] >= 1 && free_top == old(free_top) - 1 && active_blocks == old(active_blocks) + 1)
+  ensures free_top + active_blocks == refcounts.len
+  ensures forall k in 0..free_top: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+  ensures forall p in 0..refcounts.len: (p != old_blk && p != result) => (refcounts[p] == old(refcounts)[p])
+{
+  if refcounts[old_blk] == 1 { return old_blk }
+  let new_blk = kv_alloc_block(free_stack, inout free_top, inout refcounts, inout active_blocks)
+  kv_dec_shared_ref(old_blk, inout refcounts)
+  new_blk
+} proof { omega }
+
+// ============================================================================
+// 4. Isolation-Preservation Theorems Across Alloc, Fork, COW, and Release
+// ============================================================================
+
+// Allocating a fresh block `new_blk` (`old_rc[new_blk] == 0`, so absent from both `bt_a` and `bt_b`)
+// into a private slot `slot >= shared` of tenant B preserves symmetric isolation.
+pub theorem kv_alloc_preserves_isolation(
+  bt_a: Slice<u64>, bt_b: Slice<u64>, shared: usize, refcounts: Slice<u64>, new_blk: usize
+)
+  requires shared <= bt_a.len && shared <= bt_b.len && new_blk < refcounts.len
+  requires forall k in 0..bt_a.len: bt_a[k] < refcounts.len && refcounts[bt_a[k]] >= 1
+  requires forall k in 0..bt_b.len: bt_b[k] < refcounts.len && refcounts[bt_b[k]] >= 1
+  requires refcounts[new_blk] == 0
+  requires forall k in 0..shared: bt_a[k] == bt_b[k] && refcounts[bt_a[k]] >= 2
+  requires forall i in shared..bt_a.len: forall j in 0..bt_b.len: bt_a[i] != bt_b[j]
+  requires forall j in shared..bt_b.len: forall i in 0..bt_a.len: bt_b[j] != bt_a[i]
+  ensures forall i in 0..bt_a.len: bt_a[i] != new_blk
+  ensures forall j in 0..bt_b.len: bt_b[j] != new_blk
+{ omega }
+
+// Forking shared prefix `0..shared` from tenant A to a newly spawned tenant B (`bt_b[k] == bt_a[k]`)
+// with pairwise-distinct prefix blocks and incremented refcounts `>= 2` establishes symmetric isolation.
+pub theorem kv_fork_preserves_isolation(
+  bt_a: Slice<u64>, bt_b: Slice<u64>, shared: usize, refcounts: Slice<u64>
+)
+  requires shared <= bt_a.len && bt_b.len == shared
+  requires forall k in 0..bt_a.len: bt_a[k] < refcounts.len
+  requires forall k in 0..shared: bt_b[k] == bt_a[k] && refcounts[bt_a[k]] >= 2
+  requires forall i in shared..bt_a.len: forall k in 0..shared: bt_a[i] != bt_a[k]
+  ensures forall k in 0..bt_b.len: bt_b[k] < refcounts.len
+  ensures forall i in shared..bt_a.len: forall j in 0..bt_b.len: bt_a[i] != bt_b[j]
+  ensures forall j in shared..bt_b.len: forall i in 0..bt_a.len: bt_b[j] != bt_a[i]
+{ omega }
+
+// Performing COW on shared prefix boundary slot `s = shared - 1` of tenant B with fresh `new_blk`
+// (`old_rc[new_blk] == 0`, `new_rc[bt_a[s]] >= 1`) shrinks the shared prefix to `s` while
+// preserving symmetric isolation (`bt_b_new[s] = new_blk` is disjoint from all of `bt_a`, and
+// tenant A's slot `s` is disjoint from all of `bt_b_new` provided prefix blocks were pairwise distinct).
+pub theorem kv_cow_preserves_isolation_disjoint_a(
+  bt_a: Slice<u64>, bt_b_old: Slice<u64>, bt_b_new: Slice<u64>,
+  shared: usize, rc_old: Slice<u64>, new_blk: usize
+)
+  requires shared >= 1 && shared <= bt_a.len && shared <= bt_b_old.len && bt_b_new.len == bt_b_old.len
+  requires new_blk < rc_old.len && rc_old[new_blk] == 0
+  requires forall k in 0..bt_a.len: bt_a[k] < rc_old.len && rc_old[bt_a[k]] >= 1
+  requires forall k in 0..shared: bt_a[k] == bt_b_old[k] && rc_old[bt_a[k]] >= 2
+  requires forall x in 0..shared: forall y in x + 1..shared: bt_a[x] != bt_a[y]
+  requires forall i in shared..bt_a.len: forall j in 0..bt_b_old.len: bt_a[i] != bt_b_old[j]
+  requires forall j in shared..bt_b_old.len: forall i in 0..bt_a.len: bt_b_old[j] != bt_a[i]
+  requires bt_b_new[shared - 1] == new_blk
+  requires forall j in 0..bt_b_old.len: (j != shared - 1) => (bt_b_new[j] == bt_b_old[j])
+  ensures forall i in (shared - 1)..bt_a.len: forall j in 0..bt_b_new.len: bt_a[i] != bt_b_new[j]
+{
+  intro i
+  intro j
+  by_cases j == shared - 1 {
+    omega
+  } else {
+    by_cases j < shared - 1 {
+      by_cases i == shared - 1 { omega } else { omega }
+    } else {
+      omega
+    }
+  }
+}
+
+pub theorem kv_cow_preserves_isolation_disjoint_b(
+  bt_a: Slice<u64>, bt_b_old: Slice<u64>, bt_b_new: Slice<u64>,
+  shared: usize, rc_old: Slice<u64>, new_blk: usize
+)
+  requires shared >= 1 && shared <= bt_a.len && shared <= bt_b_old.len && bt_b_new.len == bt_b_old.len
+  requires new_blk < rc_old.len && rc_old[new_blk] == 0
+  requires forall k in 0..bt_a.len: bt_a[k] < rc_old.len && rc_old[bt_a[k]] >= 1
+  requires forall j in shared..bt_b_old.len: forall i in 0..bt_a.len: bt_b_old[j] != bt_a[i]
+  requires bt_b_new[shared - 1] == new_blk
+  requires forall j in 0..bt_b_old.len: (j != shared - 1) => (bt_b_new[j] == bt_b_old[j])
+  ensures forall j in (shared - 1)..bt_b_new.len: forall i in 0..bt_a.len: bt_b_new[j] != bt_a[i]
+{
+  intro j
+  intro i
+  by_cases j == shared - 1 { omega } else { omega }
+}
+
+pub theorem kv_cow_preserves_isolation(
+  bt_a: Slice<u64>, bt_b_old: Slice<u64>, bt_b_new: Slice<u64>,
+  shared: usize, rc_old: Slice<u64>, rc_new: Slice<u64>, new_blk: usize
+)
+  requires shared >= 1 && shared <= bt_a.len && shared <= bt_b_old.len && bt_b_new.len == bt_b_old.len
+  requires rc_new.len == rc_old.len && new_blk < rc_old.len && rc_old[new_blk] == 0 && rc_new[new_blk] == 1
+  requires forall k in 0..bt_a.len: bt_a[k] < rc_old.len && rc_old[bt_a[k]] >= 1
+  requires forall k in 0..bt_b_old.len: bt_b_old[k] < rc_old.len && rc_old[bt_b_old[k]] >= 1
+  requires forall k in 0..shared: bt_a[k] == bt_b_old[k] && rc_old[bt_a[k]] >= 2
+  requires forall x in 0..shared: forall y in x + 1..shared: bt_a[x] != bt_a[y]
+  requires forall i in shared..bt_a.len: forall j in 0..bt_b_old.len: bt_a[i] != bt_b_old[j]
+  requires forall j in shared..bt_b_old.len: forall i in 0..bt_a.len: bt_b_old[j] != bt_a[i]
+  requires bt_b_new[shared - 1] == new_blk
+  requires forall j in 0..bt_b_old.len: (j != shared - 1) => (bt_b_new[j] == bt_b_old[j])
+  requires rc_new[bt_a[shared - 1]] == rc_old[bt_a[shared - 1]] - 1
+  requires forall p in 0..rc_old.len: (p != bt_a[shared - 1] && p != new_blk) => (rc_new[p] == rc_old[p])
+  ensures forall k in 0..bt_a.len: bt_a[k] < rc_new.len && rc_new[bt_a[k]] >= 1
+  ensures forall k in 0..bt_b_new.len: bt_b_new[k] < rc_new.len && rc_new[bt_b_new[k]] >= 1
+  ensures forall k in 0..(shared - 1): bt_a[k] == bt_b_new[k] && rc_new[bt_a[k]] >= 2
+  ensures forall i in (shared - 1)..bt_a.len: forall j in 0..bt_b_new.len: bt_a[i] != bt_b_new[j]
+  ensures forall j in (shared - 1)..bt_b_new.len: forall i in 0..bt_a.len: bt_b_new[j] != bt_a[i]
+{
+  use_lemma kv_cow_preserves_isolation_disjoint_a(bt_a, bt_b_old, bt_b_new, shared, rc_old, new_blk)
+  use_lemma kv_cow_preserves_isolation_disjoint_b(bt_a, bt_b_old, bt_b_new, shared, rc_old, new_blk)
+  omega
+}
+
+// Releasing any block held by tenant B (`slot >= shared`, or shared `slot < shared` with `rc >= 2`)
+// never frees or corrupts any block still owned by tenant A (`forall i in 0..bt_a.len: refcounts[bt_a[i]] >= 1`).
+pub fn kv_release_preserves_tenant_a(
+  bt_a: Slice<u64>, bt_b: Slice<u64>, shared: usize, release_slot: usize,
+  inout free_stack: Buf<u64>, inout free_top: usize, inout refcounts: Buf<u64>, inout active_blocks: usize
+) -> u64
+  requires shared <= bt_a.len && release_slot < bt_b.len && free_top < free_stack.len
+  requires free_top + active_blocks == refcounts.len && active_blocks >= 1
+  requires forall k in 0..bt_a.len: bt_a[k] < refcounts.len && refcounts[bt_a[k]] >= 1
+  requires forall k in 0..bt_b.len: bt_b[k] < refcounts.len && refcounts[bt_b[k]] >= 1
+  requires forall k in 0..shared: bt_a[k] == bt_b[k] && refcounts[bt_a[k]] >= 2
+  requires forall j in shared..bt_b.len: forall i in 0..bt_a.len: bt_b[j] != bt_a[i]
+  requires forall k in 0..free_top: free_stack[k] < refcounts.len && refcounts[free_stack[k]] == 0
+  requires forall i in 0..free_top: forall j in i + 1..free_top: free_stack[i] != free_stack[j]
+  ensures result == 0 || result == 1
+  ensures refcounts.len == old(refcounts).len && free_top + active_blocks == refcounts.len
+  ensures forall i in 0..bt_a.len: refcounts[bt_a[i]] >= 1
+  ensures (release_slot < shared) => (result == 0)
+{
+  let blk = bt_b[release_slot] as usize
+  use_lemma kv_active_not_in_free_stack(blk, free_stack, free_top, refcounts)
+  kv_release_block(blk, inout free_stack, inout free_top, inout refcounts, inout active_blocks)
+} proof { by_cases release_slot < shared { omega } else { omega } }
+
+// ============================================================================
+// 5. Verified Pool Metadata Checked Entrypoints (Sound & Complete)
+// ============================================================================
+
+pub struct KvPoolMeta { free_top: usize, active_blocks: usize, num_phys_blocks: usize }
+
+impl KvPoolMeta {
+  // Soundness + completeness: succeeds iff `free_top >= 1` and free stack is valid;
+  // states exact popped block, refcount 0->1, frame condition, and updated `free_top`/`active_blocks`.
+  pub fn alloc_checked(inout self, free_stack: Slice<u64>, inout refcounts: Buf<u64>) -> usize
+    requires self.num_phys_blocks == refcounts.len && self.free_top + self.active_blocks == self.num_phys_blocks
+    ensures refcounts.len == old(refcounts).len && self.num_phys_blocks == old(self.num_phys_blocks)
+    ensures self.free_top + self.active_blocks == self.num_phys_blocks && result <= refcounts.len
+    ensures (
+      old(self.free_top) >= 1 && old(self.free_top) <= free_stack.len
+      && (forall i in 0..old(self.free_top): free_stack[i] < old(refcounts).len && old(refcounts)[free_stack[i]] == 0)
+      && (forall i in 0..old(self.free_top): forall j in i + 1..old(self.free_top): free_stack[i] != free_stack[j])
+    ) => (
+      result < refcounts.len && result == free_stack[old(self.free_top) - 1]
+      && old(refcounts)[result] == 0 && refcounts[result] == 1
+      && self.free_top == old(self.free_top) - 1 && self.active_blocks == old(self.active_blocks) + 1
+      && (forall p in 0..refcounts.len: (p != result) => (refcounts[p] == old(refcounts)[p]))
+    )
+    ensures (result == refcounts.len) => (
+      self.free_top == old(self.free_top) && self.active_blocks == old(self.active_blocks)
+      && (forall p in 0..refcounts.len: refcounts[p] == old(refcounts)[p])
+    )
+  {
+    if self.free_top == 0 || self.free_top > free_stack.len { return refcounts.len }
+    if kv_verify_free_stack(free_stack, self.free_top, refcounts.as_slice()) == 0 { return refcounts.len }
+    let mut ft = self.free_top; let mut ab = self.active_blocks
+    let b = kv_alloc_block(free_stack, inout ft, inout refcounts, inout ab)
+    self.free_top = ft; self.active_blocks = ab; b
+  } proof { omega }
+
+  // Soundness + completeness: decrements refcount whenever `phys_blk` is active & free stack valid,
+  // reclaims iff `old(refcounts)[phys_blk] == 1`, and leaves state untouched on invalid call.
+  pub fn release_checked(inout self, phys_blk: usize, inout free_stack: Buf<u64>, inout refcounts: Buf<u64>) -> u64
+    requires self.num_phys_blocks == refcounts.len && self.free_top + self.active_blocks == self.num_phys_blocks
+    ensures free_stack.len == old(free_stack).len && refcounts.len == old(refcounts).len && self.num_phys_blocks == old(self.num_phys_blocks)
+    ensures self.free_top + self.active_blocks == self.num_phys_blocks && result <= 1
+    ensures (
+      phys_blk < old(refcounts).len && old(self.free_top) < old(free_stack).len && old(self.active_blocks) >= 1
+      && old(refcounts)[phys_blk] >= 1
+      && (forall i in 0..old(self.free_top): old(free_stack)[i] < old(refcounts).len && old(refcounts)[old(free_stack)[i]] == 0)
+      && (forall i in 0..old(self.free_top): forall j in i + 1..old(self.free_top): old(free_stack)[i] != old(free_stack)[j])
+    ) => (
+      refcounts[phys_blk] == old(refcounts)[phys_blk] - 1
+      && ((old(refcounts)[phys_blk] == 1) => (result == 1 && self.free_top == old(self.free_top) + 1 && self.active_blocks == old(self.active_blocks) - 1 && free_stack[old(self.free_top)] == phys_blk))
+      && ((old(refcounts)[phys_blk] >= 2) => (result == 0 && self.free_top == old(self.free_top) && self.active_blocks == old(self.active_blocks)))
+      && (forall p in 0..refcounts.len: (p != phys_blk) => (refcounts[p] == old(refcounts)[p]))
+    )
+  {
+    if phys_blk >= refcounts.len || self.free_top >= free_stack.len || self.active_blocks == 0 { return 0 }
+    if refcounts[phys_blk] == 0 { return 0 }
+    if kv_verify_free_stack(free_stack.as_slice(), self.free_top, refcounts.as_slice()) == 0 { return 0 }
+    use_lemma kv_active_not_in_free_stack(phys_blk, free_stack, self.free_top, refcounts)
+    let mut ft = self.free_top; let mut ab = self.active_blocks
+    let freed = kv_release_block(phys_blk, inout free_stack, inout ft, inout refcounts, inout ab)
+    self.free_top = ft; self.active_blocks = ab; freed
+  } proof { omega }
+
+  // Soundness + completeness: in-place when `rc == 1`, allocates fresh block when `rc >= 2`.
+  pub fn cow_checked(inout self, old_blk: usize, free_stack: Slice<u64>, inout refcounts: Buf<u64>) -> usize
+    requires self.num_phys_blocks == refcounts.len && self.free_top + self.active_blocks == self.num_phys_blocks
+    ensures refcounts.len == old(refcounts).len && self.num_phys_blocks == old(self.num_phys_blocks)
+    ensures self.free_top + self.active_blocks == self.num_phys_blocks && result <= refcounts.len
+    ensures (
+      old_blk < old(refcounts).len && old(self.free_top) <= free_stack.len && old(refcounts)[old_blk] >= 1
+      && ((old(refcounts)[old_blk] >= 2) => (old(self.free_top) >= 1))
+      && (forall i in 0..old(self.free_top): free_stack[i] < old(refcounts).len && old(refcounts)[free_stack[i]] == 0)
+      && (forall i in 0..old(self.free_top): forall j in i + 1..old(self.free_top): free_stack[i] != free_stack[j])
+    ) => (
+      result < refcounts.len && refcounts[result] == 1
+      && ((old(refcounts)[old_blk] == 1) => (result == old_blk && self.free_top == old(self.free_top) && self.active_blocks == old(self.active_blocks)))
+      && ((old(refcounts)[old_blk] >= 2) => (result != old_blk && refcounts[old_blk] == old(refcounts)[old_blk] - 1 && self.free_top == old(self.free_top) - 1 && self.active_blocks == old(self.active_blocks) + 1))
+    )
+  {
+    if old_blk >= refcounts.len || self.free_top > free_stack.len { return refcounts.len }
+    if refcounts[old_blk] == 0 { return refcounts.len }
+    if refcounts[old_blk] >= 2 && self.free_top == 0 { return refcounts.len }
+    if kv_verify_free_stack(free_stack, self.free_top, refcounts.as_slice()) == 0 { return refcounts.len }
+    use_lemma kv_active_not_in_free_stack(old_blk, free_stack, self.free_top, refcounts)
+    let mut ft = self.free_top; let mut ab = self.active_blocks
+    let b = kv_cow_block(old_blk, free_stack, inout ft, inout refcounts, inout ab)
+    self.free_top = ft; self.active_blocks = ab; b
+  } proof { omega }
+}
+
+// ============================================================================
+// 6. Runnable Multi-Tenant PagedAttention Lifecycle (ARM64 + WASM32 + x86-64)
+// ============================================================================
+
+pub fn kv_run_lifecycle_checksum() -> u64 {
+  provide { Alloc } {
+    let num_phys: usize = 8; let block_size: usize = 16
+    let mut free_stack = BufU64::new(); let mut refcounts = BufU64::new()
+    let mut k: u64 = 0
+    while k < 8 { free_stack.push(7 - k); refcounts.push(0); k = k + 1 }
+    let mut pool = KvPoolMeta { free_top: 8, active_blocks: 0, num_phys_blocks: 8 }
+    let fs_ok0 = kv_verify_free_stack(free_stack.as_slice(), pool.free_top, refcounts.as_slice())
+
+    // Tenant A allocates shared prefix (0, 1) + private (2); Tenant B forks prefix + allocates (3)
+    let p0 = pool.alloc_checked(free_stack.as_slice(), inout refcounts)
+    let p1 = pool.alloc_checked(free_stack.as_slice(), inout refcounts)
+    let a2 = pool.alloc_checked(free_stack.as_slice(), inout refcounts)
+    kv_fork_prefix_block(p0, inout refcounts); kv_fork_prefix_block(p1, inout refcounts)
+    let b2 = pool.alloc_checked(free_stack.as_slice(), inout refcounts)
+
+    let mut bt_a = BufU64::new(); bt_a.push(p0 as u64); bt_a.push(p1 as u64); bt_a.push(a2 as u64)
+    let mut bt_b = BufU64::new(); bt_b.push(p0 as u64); bt_b.push(p1 as u64); bt_b.push(b2 as u64)
+
+    let bt_ok = kv_verify_block_table(bt_a.as_slice(), num_phys)
+    let rc_match = kv_verify_refcounts_match_tables(bt_a.as_slice(), bt_b.as_slice(), refcounts.as_slice())
+    let iso_ok = kv_verify_tenant_isolation(bt_a.as_slice(), bt_b.as_slice(), 2, refcounts.as_slice())
+    let slot_a = kv_translate_slot_checked(bt_a.as_slice(), num_phys, block_size, 40, 35)
+    let slot_b = kv_translate_slot_checked(bt_b.as_slice(), num_phys, block_size, 42, 37)
+
+    // Asymmetric isolation regression: [0, 1] vs [0, 2, 0] with shared=1 MUST be rejected!
+    let mut asym_a = BufU64::new(); asym_a.push(0); asym_a.push(1)
+    let mut asym_b = BufU64::new(); asym_b.push(0); asym_b.push(2); asym_b.push(0)
+    let mut asym_rc = BufU64::new(); asym_rc.push(2); asym_rc.push(1); asym_rc.push(1)
+    let asym_rejected: u64 = if kv_verify_tenant_isolation(asym_a.as_slice(), asym_b.as_slice(), 1, asym_rc.as_slice()) == 0 { 1 } else { 0 }
+    asym_a.free(); asym_b.free(); asym_rc.free()
+
+    // COW on shared block p1 (rc 2 -> fresh block 4) and private block b2 (rc 1 -> in-place 3)
+    let cow_shared = pool.cow_checked(p1, free_stack.as_slice(), inout refcounts)
+    if 1 < bt_b.len { bt_b[1] = cow_shared as u64 }
+    let cow_priv = pool.cow_checked(b2, free_stack.as_slice(), inout refcounts)
+    let iso_after_cow = kv_verify_tenant_isolation(bt_a.as_slice(), bt_b.as_slice(), 1, refcounts.as_slice())
+    let rc_match_after_cow = kv_verify_refcounts_match_tables(bt_a.as_slice(), bt_b.as_slice(), refcounts.as_slice())
+    let bad_iso_rejected: u64 = if kv_verify_tenant_isolation(bt_a.as_slice(), bt_b.as_slice(), 2, refcounts.as_slice()) == 0 { 1 } else { 0 }
+    let bad_bt_rejected: u64 = if kv_verify_block_table(bt_a.as_slice(), 2) == 0 { 1 } else { 0 }
+
+    // Release Tenant B's blocks: p0 stays alive (rc 2->1 -> 0), cow_shared & b2 freed (1 each)
+    let rel_shared = pool.release_checked(p0, inout free_stack, inout refcounts)
+    let rel_cow = pool.release_checked(cow_shared, inout free_stack, inout refcounts)
+    let rel_b2 = pool.release_checked(b2, inout free_stack, inout refcounts)
+    let fs_ok1 = kv_verify_free_stack(free_stack.as_slice(), pool.free_top, refcounts.as_slice())
+
+    let status_sum: u64 = fs_ok0 + bt_ok + rc_match + iso_ok + asym_rejected + iso_after_cow + rc_match_after_cow + fs_ok1 + bad_iso_rejected + bad_bt_rejected
+    let rel_sum: u64 = rel_shared + rel_cow + rel_b2
+    let conserved: u64 = if pool.free_top + pool.active_blocks == num_phys { 1 } else { 0 }
+    let checksum: u64 = status_sum * 1000000000 + (slot_a as u64) * 10000000 + (slot_b as u64) * 100000
+      + (cow_shared as u64) * 10000 + (cow_priv as u64) * 1000 + rel_sum * 100 + (pool.free_top as u64) * 10 + conserved
+
+    bt_a.free(); bt_b.free(); free_stack.free(); refcounts.free()
+    checksum
+  }
+}
+
+// ============================================================================
+// 7. Arbitrary-N Multi-Tenant Invariant (Depth-1 Linear Layout + Pool)
+// ============================================================================
+
+lemma kv_count_step_match(bt: Slice<u64>, pos: usize, blk: u64)
+  requires pos < bt.len && bt[pos] == blk
+  ensures kv_count_in_table(bt[0..(pos + 1)], blk) == kv_count_in_table(bt[0..pos], blk) + 1
+{ omega }
+
+lemma kv_count_mono(bt: Slice<u64>, lo: usize, hi: usize, blk: u64)
+  requires lo <= hi && hi <= bt.len
+  ensures kv_count_in_table(bt[0..lo], blk) <= kv_count_in_table(bt[0..hi], blk)
+{
+  assert kv_count_in_table(bt[0..hi], blk) == kv_count_in_table(bt[0..lo], blk) + kv_count_in_table(bt[lo..hi], blk)
+  omega
+}
+
+lemma kv_count_two_indices_ge_two(bt: Slice<u64>, i1: usize, i2: usize, blk: u64)
+  requires i1 < i2 && i2 < bt.len && bt[i1] == blk && bt[i2] == blk
+  ensures kv_count_in_table(bt, blk) >= 2
+{
+  use_lemma kv_count_step_match(bt, i1, blk)
+  use_lemma kv_count_mono(bt, i1 + 1, i2, blk)
+  use_lemma kv_count_step_match(bt, i2, blk)
+  use_lemma kv_count_mono(bt, i2 + 1, bt.len, blk)
+  omega
+}
+
+lemma kv_count_one_unique(bt: Slice<u64>, i: usize, blk: u64)
+  requires i < bt.len && bt[i] == blk && kv_count_in_table(bt, blk) == 1
+  ensures forall j in 0..bt.len: (j != i) => (bt[j] != blk)
+{
+  intro j
+  by_cases j < i && bt[j] == blk {
+    use_lemma kv_count_two_indices_ge_two(bt, j, i, blk)
+    omega
+  } else {
+    by_cases j > i && bt[j] == blk {
+      use_lemma kv_count_two_indices_ge_two(bt, i, j, blk)
+      omega
+    } else {
+      omega
+    }
+  }
+}
+
+lemma kv_count_zero_absent(bt: Slice<u64>, blk: u64)
+  requires kv_count_in_table(bt, blk) == 0
+  ensures forall j in 0..bt.len: bt[j] != blk
+{
+  intro j
+  by_cases bt[j] == blk {
+    use_lemma kv_count_step_match(bt, j, blk)
+    use_lemma kv_count_mono(bt, j + 1, bt.len, blk)
+    omega
+  } else {
+    omega
+  }
+}
+
+lemma kv_offsets_step_mono(user_offsets: Slice<u64>, n_users: usize, u1: usize, d: usize)
+  requires n_users >= 1 && user_offsets.len == n_users + 1 && u1 < n_users && u1 + 1 + d < n_users
+  requires forall w in 0..n_users: user_offsets[w] <= user_offsets[w + 1]
+  ensures user_offsets[u1 + 1] <= user_offsets[u1 + 1 + d]
+{
+  induction d { omega } step { omega }
+}
+
+lemma kv_extend_prefix_eq(tables: Slice<u64>, src_base: usize, dst_base: usize, k: usize)
+  requires dst_base + k < tables.len && src_base + k < tables.len
+  requires forall j in 0..k: tables[dst_base + j] == tables[src_base + j]
+  requires tables[dst_base + k] == tables[src_base + k]
+  ensures forall j in 0..(k + 1): tables[dst_base + j] == tables[src_base + j]
+{ intro j; by_cases j < k { omega } else { omega } }
+
+lemma kv_slot_user_eq(slot_user: Slice<u64>, user_offsets: Slice<u64>, n_users: usize, u: usize, flat: usize)
+  requires n_users >= 1 && user_offsets.len == n_users + 1 && u < n_users && flat < slot_user.len
+  requires user_offsets[u] <= flat && flat < user_offsets[u + 1]
+  requires slot_user[flat] < n_users && user_offsets[slot_user[flat]] <= flat && flat < user_offsets[slot_user[flat] + 1]
+  requires forall w in 0..n_users: user_offsets[w] <= user_offsets[w + 1]
+  ensures slot_user[flat] == u
+{
+  by_cases slot_user[flat] < u {
+    use_lemma kv_offsets_step_mono(user_offsets, n_users, slot_user[flat] as usize, u - ((slot_user[flat] as usize) + 1))
+    omega
+  } else {
+    by_cases u < slot_user[flat] {
+      use_lemma kv_offsets_step_mono(user_offsets, n_users, u, (slot_user[flat] as usize) - (u + 1))
+      omega
+    } else {
+      omega
+    }
+  }
+}
+
+// Layer 2 (Depth-1 linear user-segment layout invariant):
+// Arbitrary `n_users in 1..=1000000` tenants partitioned into disjoint flat ranges
+// `[user_offsets[u], user_offsets[u + 1])`, with per-user `shared_lens[u] <= user_lens[u]`
+// and flat classification `slot_kind[idx]` (0 = inactive, 1 = shared prefix, 2 = private).
+pub spec fn kv_slot_layout_inv(
+  slot_kind: Slice<u64>, slot_user: Slice<u64>, user_offsets: Slice<u64>,
+  user_lens: Slice<u64>, shared_lens: Slice<u64>, n_users: usize
+) -> bool {
+  n_users >= 1 && n_users <= 1000000 && slot_kind.len <= 100000000
+  && slot_user.len == slot_kind.len
+  && user_offsets.len == n_users + 1 && user_lens.len == n_users && shared_lens.len == n_users
+  && user_offsets[0] == 0 && user_offsets[n_users] == slot_kind.len
+  && (forall u in 0..n_users:
+        user_offsets[u] <= user_offsets[u + 1] && user_offsets[u + 1] <= slot_kind.len
+        && user_lens[u] <= slot_kind.len && shared_lens[u] <= user_lens[u]
+        && user_offsets[u] + user_lens[u] <= user_offsets[u + 1])
+  && (forall idx in 0..slot_kind.len:
+        slot_user[idx] < n_users
+        && user_offsets[slot_user[idx]] <= idx && idx < user_offsets[slot_user[idx] + 1]
+        && ((idx < user_offsets[slot_user[idx]] + shared_lens[slot_user[idx]]) => (slot_kind[idx] == 1))
+        && ((idx >= user_offsets[slot_user[idx]] + shared_lens[slot_user[idx]]
+             && idx < user_offsets[slot_user[idx]] + user_lens[slot_user[idx]]) => (slot_kind[idx] == 2))
+        && ((idx >= user_offsets[slot_user[idx]] + user_lens[slot_user[idx]]) => (slot_kind[idx] == 0)))
+}
+
+// Layer 1 (Depth-1 linear physical pool, exclusive ownership, & exact refcount invariant):
+// - Inactive slots (`slot_kind[idx] == 0`) hold sentinel `num_blocks`
+// - Shared slots (`slot_kind[idx] == 1`) reference blocks with `owner[b] == slot_kind.len` and `rc[b] >= 1`
+// - Private slots (`slot_kind[idx] == 2`) reference blocks with `owner[b] == idx` and `rc[b] == 1`
+// - Free blocks (`rc[b] == 0`) have `owner[b] == slot_kind.len + 1`
+// - Exact per-block refcount conservation: `forall b in 0..num_blocks: rc[b] == kv_count_in_table(tables, b)`
+pub spec fn kv_pool_inv(
+  tables: Slice<u64>, slot_kind: Slice<u64>, rc: Slice<u64>, owner: Slice<u64>,
+  num_blocks: usize
+) -> bool {
+  slot_kind.len <= 100000000 && num_blocks <= 1000000
+  && tables.len == slot_kind.len
+  && rc.len == num_blocks && owner.len == num_blocks
+  && (forall idx in 0..slot_kind.len:
+        slot_kind[idx] <= 2
+        && ((slot_kind[idx] == 0) => (tables[idx] == num_blocks))
+        && ((slot_kind[idx] == 1) => (tables[idx] < num_blocks && owner[tables[idx]] == slot_kind.len))
+        && ((slot_kind[idx] == 2) => (tables[idx] < num_blocks && owner[tables[idx]] == idx)))
+  && (forall b in 0..num_blocks:
+        ((rc[b] == 0) => (owner[b] == slot_kind.len + 1))
+        && ((rc[b] >= 1) => (owner[b] <= slot_kind.len))
+        && ((owner[b] < slot_kind.len) => (rc[b] == 1))
+        && ((owner[b] == slot_kind.len) => (rc[b] >= 1))
+        && (rc[b] == kv_count_in_table(tables, b)))
+}
+
+spec fn kv_pool_inv_except(
+  tables: Slice<u64>, slot_kind: Slice<u64>, rc: Slice<u64>, owner: Slice<u64>,
+  num_blocks: usize, skip: usize
+) -> bool {
+  slot_kind.len <= 100000000 && num_blocks <= 1000000
+  && tables.len == slot_kind.len
+  && rc.len == num_blocks && owner.len == num_blocks
+  && (forall idx in 0..slot_kind.len:
+        slot_kind[idx] <= 2
+        && ((idx != skip) => (
+          ((slot_kind[idx] == 0) => (tables[idx] == num_blocks))
+          && ((slot_kind[idx] == 1) => (tables[idx] < num_blocks && owner[tables[idx]] == slot_kind.len))
+          && ((slot_kind[idx] == 2) => (tables[idx] < num_blocks && owner[tables[idx]] == idx))
+        )))
+  && (forall b in 0..num_blocks:
+        ((rc[b] == 0) => (owner[b] == slot_kind.len + 1))
+        && ((rc[b] >= 1) => (owner[b] <= slot_kind.len))
+        && ((owner[b] < slot_kind.len) => (rc[b] == 1))
+        && ((owner[b] == slot_kind.len) => (rc[b] >= 1))
+        && (rc[b] == kv_count_in_table(tables, b)))
+}
+
+// Combined Multi-Tenant Isolation, Ownership, and Exact Refcount Invariant for ANY `n_users >= 1`!
+pub spec fn kv_multi_inv(
+  tables: Slice<u64>, slot_kind: Slice<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, user_lens: Slice<u64>, shared_lens: Slice<u64>,
+  rc: Slice<u64>, owner: Slice<u64>,
+  n_users: usize, num_blocks: usize
+) -> bool {
+  kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  && kv_pool_inv(tables, slot_kind, rc, owner, num_blocks)
+}
+
+// Extraction Theorem: `kv_multi_inv` implies full symmetric cross-tenant isolation across
+// ALL pairs of `n_users` users, intra-tenant private uniqueness, exclusive `rc == 1`
+// private ownership, and free-block disjointness from all active slots!
+pub theorem kv_multi_inv_implies_isolation(
+  tables: Slice<u64>, slot_kind: Slice<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, user_lens: Slice<u64>, shared_lens: Slice<u64>,
+  rc: Slice<u64>, owner: Slice<u64>,
+  n_users: usize, num_blocks: usize
+)
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, n_users, num_blocks)
+  ensures forall s1 in 0..tables.len: forall s2 in 0..tables.len:
+    (slot_user[s1] != slot_user[s2]
+     && s1 >= user_offsets[slot_user[s1]] + shared_lens[slot_user[s1]]
+     && s1 < user_offsets[slot_user[s1]] + user_lens[slot_user[s1]]
+     && s2 < user_offsets[slot_user[s2]] + user_lens[slot_user[s2]])
+    => (tables[s1] != tables[s2])
+  ensures forall s1 in 0..tables.len: forall s2 in 0..tables.len:
+    (s1 != s2
+     && s1 >= user_offsets[slot_user[s1]] + shared_lens[slot_user[s1]]
+     && s1 < user_offsets[slot_user[s1]] + user_lens[slot_user[s1]]
+     && s2 < user_offsets[slot_user[s2]] + user_lens[slot_user[s2]])
+    => (tables[s1] != tables[s2])
+  ensures forall s in 0..tables.len:
+    (s >= user_offsets[slot_user[s]] + shared_lens[slot_user[s]]
+     && s < user_offsets[slot_user[s]] + user_lens[slot_user[s]])
+    => (rc[tables[s]] == 1)
+  ensures forall b in 0..num_blocks: forall s in 0..tables.len:
+    (rc[b] == 0 && s < user_offsets[slot_user[s]] + user_lens[slot_user[s]])
+    => (tables[s] != b)
+{ omega }
+
+// ============================================================================
+// 8. Atomic Table, Metadata, Layout & Pool Primitives
+// ============================================================================
+
+fn kv_d1_write_add(inout tables: Buf<u64>, flat: usize, new_b: usize, num_blocks: usize)
+  requires flat < tables.len && new_b < num_blocks && num_blocks <= 1000000 && tables[flat] == num_blocks
+  ensures tables.len == old(tables).len && tables[flat] == new_b
+  ensures forall idx in 0..tables.len: (idx != flat) => (tables[idx] == old(tables)[idx])
+  ensures kv_count_in_table(tables, new_b as u64) == kv_count_in_table(old(tables), new_b as u64) + 1
+  ensures forall b in 0..num_blocks: (b != new_b) => (kv_count_in_table(tables, b) == kv_count_in_table(old(tables), b))
+{ tables[flat] = new_b as u64 } proof { omega }
+
+fn kv_d1_write_clear(inout tables: Buf<u64>, flat: usize, old_b: usize, num_blocks: usize)
+  requires flat < tables.len && old_b < num_blocks && num_blocks <= 1000000
+  requires tables[flat] == old_b && kv_count_in_table(tables, old_b as u64) >= 1
+  ensures tables.len == old(tables).len && tables[flat] == num_blocks
+  ensures forall idx in 0..tables.len: (idx != flat) => (tables[idx] == old(tables)[idx])
+  ensures kv_count_in_table(tables, old_b as u64) + 1 == kv_count_in_table(old(tables), old_b as u64)
+  ensures forall b in 0..num_blocks: (b != old_b) => (kv_count_in_table(tables, b) == kv_count_in_table(old(tables), b))
+{ tables[flat] = num_blocks as u64 } proof { omega }
+
+fn kv_d1_write_replace(inout tables: Buf<u64>, flat: usize, old_b: usize, new_b: usize, num_blocks: usize)
+  requires flat < tables.len && old_b < num_blocks && new_b < num_blocks && old_b != new_b && num_blocks <= 1000000
+  requires tables[flat] == old_b && kv_count_in_table(tables, old_b as u64) >= 1
+  ensures tables.len == old(tables).len && tables[flat] == new_b
+  ensures forall idx in 0..tables.len: (idx != flat) => (tables[idx] == old(tables)[idx])
+  ensures kv_count_in_table(tables, old_b as u64) + 1 == kv_count_in_table(old(tables), old_b as u64)
+  ensures kv_count_in_table(tables, new_b as u64) == kv_count_in_table(old(tables), new_b as u64) + 1
+  ensures forall b in 0..num_blocks: (b != old_b && b != new_b) => (kv_count_in_table(tables, b) == kv_count_in_table(old(tables), b))
+{ tables[flat] = new_b as u64 } proof { omega }
+
+fn kv_d1_set_pair(inout a: Buf<u64>, inout b: Buf<u64>, i: usize, va: u64, vb: u64)
+  requires i < a.len && b.len == a.len
+  ensures a.len == old(a).len && b.len == old(b).len && a[i] == va && b[i] == vb
+  ensures forall k in 0..a.len: (k != i) => (a[k] == old(a)[k] && b[k] == old(b)[k])
+{ a[i] = va; b[i] = vb } proof { omega }
+
+fn kv_d1_set_two_pairs(
+  inout a: Buf<u64>, inout b: Buf<u64>,
+  i1: usize, va1: u64, vb1: u64,
+  i2: usize, va2: u64, vb2: u64
+)
+  requires i1 < a.len && i2 < a.len && i1 != i2 && b.len == a.len
+  ensures a.len == old(a).len && b.len == old(b).len
+  ensures a[i1] == va1 && b[i1] == vb1 && a[i2] == va2 && b[i2] == vb2
+  ensures forall k in 0..a.len: (k != i1 && k != i2) => (a[k] == old(a)[k] && b[k] == old(b)[k])
+{
+  a[i1] = va1; b[i1] = vb1
+  a[i2] = va2; b[i2] = vb2
+} proof { omega }
+
+fn kv_d1_set_u64(inout a: Buf<u64>, i: usize, v: u64)
+  requires i < a.len
+  ensures a.len == old(a).len && a[i] == v
+  ensures forall k in 0..a.len: (k != i) => (a[k] == old(a)[k])
+{ a[i] = v } proof { omega }
+
+// --- Layer 2 layout primitives (Depth-1 linear, ZERO tables/rc/owner/RangeCount) ---
+
+fn kv_layout_alloc(
+  u: usize,
+  inout slot_kind: Buf<u64>, slot_user: Slice<u64>, user_offsets: Slice<u64>,
+  inout user_lens: Buf<u64>, shared_lens: Slice<u64>, n_users: usize
+)
+  requires kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  ensures kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  ensures (u < n_users && user_offsets[u] + old(user_lens)[u] < user_offsets[u + 1]) => (
+    user_lens[u] == old(user_lens)[u] + 1
+    && slot_kind[user_offsets[u] + old(user_lens)[u]] == 2
+    && (forall w in 0..n_users: (w != u) => (user_lens[w] == old(user_lens)[w]))
+    && (forall idx in 0..slot_kind.len: (idx != user_offsets[u] + old(user_lens)[u]) => (slot_kind[idx] == old(slot_kind)[idx]))
+  )
+{
+  if u < n_users {
+    let base = user_offsets[u] as usize
+    let cur = user_lens[u] as usize
+    if base + cur < (user_offsets[u + 1] as usize) {
+      let flat = base + cur
+      use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+      kv_d1_set_u64(inout slot_kind, flat, 2)
+      kv_d1_set_u64(inout user_lens, u, (cur + 1) as u64)
+    }
+  }
+} proof { omega }
+
+fn kv_layout_release(
+  u: usize,
+  inout slot_kind: Buf<u64>, slot_user: Slice<u64>, user_offsets: Slice<u64>,
+  inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>, n_users: usize
+)
+  requires kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  ensures kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  ensures (u < n_users && old(user_lens)[u] >= 1) => (
+    user_lens[u] + 1 == old(user_lens)[u]
+    && slot_kind[user_offsets[u] + user_lens[u]] == 0
+    && (forall w in 0..n_users: (w != u) => (user_lens[w] == old(user_lens)[w] && shared_lens[w] == old(shared_lens)[w]))
+    && (forall idx in 0..slot_kind.len: (idx != user_offsets[u] + user_lens[u]) => (slot_kind[idx] == old(slot_kind)[idx]))
+  )
+{
+  if u < n_users {
+    let cur = user_lens[u] as usize
+    if cur >= 1 {
+      let new_len = cur - 1
+      let flat = (user_offsets[u] as usize) + new_len
+      let sh = shared_lens[u] as usize
+      let new_sh = if sh > new_len { new_len } else { sh }
+      use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+      kv_d1_set_u64(inout slot_kind, flat, 0)
+      kv_d1_set_pair(inout user_lens, inout shared_lens, u, new_len as u64, new_sh as u64)
+    }
+  }
+} proof { omega }
+
+fn kv_layout_promote(
+  u: usize,
+  inout slot_kind: Buf<u64>, slot_user: Slice<u64>, user_offsets: Slice<u64>,
+  user_lens: Slice<u64>, inout shared_lens: Buf<u64>, n_users: usize
+)
+  requires kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  ensures kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  ensures (u < n_users && old(shared_lens)[u] < user_lens[u]) => (
+    shared_lens[u] == old(shared_lens)[u] + 1
+    && slot_kind[user_offsets[u] + old(shared_lens)[u]] == 1
+    && (forall w in 0..n_users: (w != u) => (shared_lens[w] == old(shared_lens)[w]))
+    && (forall idx in 0..slot_kind.len: (idx != user_offsets[u] + old(shared_lens)[u]) => (slot_kind[idx] == old(slot_kind)[idx]))
+  )
+{
+  if u < n_users {
+    let sh = shared_lens[u] as usize
+    if sh < (user_lens[u] as usize) {
+      let flat = (user_offsets[u] as usize) + sh
+      use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+      kv_d1_set_u64(inout slot_kind, flat, 1)
+      kv_d1_set_u64(inout shared_lens, u, (sh + 1) as u64)
+    }
+  }
+} proof { omega }
+
+fn kv_layout_fork_copy(
+  dst_u: usize,
+  inout slot_kind: Buf<u64>, slot_user: Slice<u64>, user_offsets: Slice<u64>,
+  inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>, n_users: usize
+)
+  requires kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  requires dst_u < n_users && shared_lens[dst_u] == user_lens[dst_u] && user_offsets[dst_u] + user_lens[dst_u] < user_offsets[dst_u + 1]
+  ensures kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  ensures user_lens[dst_u] == old(user_lens)[dst_u] + 1
+  ensures shared_lens[dst_u] == old(shared_lens)[dst_u] + 1
+  ensures slot_kind[user_offsets[dst_u] + old(user_lens)[dst_u]] == 1
+  ensures forall w in 0..n_users: (w != dst_u) => (user_lens[w] == old(user_lens)[w] && shared_lens[w] == old(shared_lens)[w])
+  ensures forall idx in 0..slot_kind.len: (idx != user_offsets[dst_u] + old(user_lens)[dst_u]) => (slot_kind[idx] == old(slot_kind)[idx])
+{
+  let cur = user_lens[dst_u] as usize
+  let base = user_offsets[dst_u] as usize
+  let flat = base + cur
+  use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, dst_u, flat)
+  kv_d1_set_u64(inout slot_kind, flat, 1)
+  kv_d1_set_pair(inout user_lens, inout shared_lens, dst_u, (cur + 1) as u64, (cur + 1) as u64)
+} proof { omega }
+
+fn kv_layout_cow(
+  u: usize,
+  inout slot_kind: Buf<u64>, slot_user: Slice<u64>, user_offsets: Slice<u64>,
+  user_lens: Slice<u64>, inout shared_lens: Buf<u64>, n_users: usize
+)
+  requires kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  ensures kv_slot_layout_inv(slot_kind, slot_user, user_offsets, user_lens, shared_lens, n_users)
+  ensures (u < n_users && old(shared_lens)[u] >= 1) => (
+    shared_lens[u] + 1 == old(shared_lens)[u]
+    && slot_kind[user_offsets[u] + shared_lens[u]] == 2
+    && (forall w in 0..n_users: (w != u) => (shared_lens[w] == old(shared_lens)[w]))
+    && (forall idx in 0..slot_kind.len: (idx != user_offsets[u] + shared_lens[u]) => (slot_kind[idx] == old(slot_kind)[idx]))
+  )
+{
+  if u < n_users {
+    let sh = shared_lens[u] as usize
+    if sh >= 1 {
+      let new_sh = sh - 1
+      let flat = (user_offsets[u] as usize) + new_sh
+      use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+      kv_d1_set_u64(inout slot_kind, flat, 2)
+      kv_d1_set_u64(inout shared_lens, u, new_sh as u64)
+    }
+  }
+} proof { omega }
+
+// --- Layer 1 pool commit primitives (Depth-1 linear, NEVER mutate slot_kind) ---
+
+fn kv_pool_commit_alloc(
+  flat: usize, new_b: usize,
+  inout tables: Buf<u64>, slot_kind: Slice<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>,
+  num_blocks: usize
+)
+  requires kv_pool_inv_except(tables, slot_kind, rc, owner, num_blocks, flat)
+  ensures (flat < slot_kind.len && slot_kind[flat] == 2 && old(tables)[flat] == num_blocks && new_b < num_blocks && old(rc)[new_b] == 0) => (
+    kv_pool_inv(tables, slot_kind, rc, owner, num_blocks)
+    && tables[flat] == new_b && rc[new_b] == 1 && owner[new_b] == flat
+  )
+{
+  let total = tables.len
+  if flat < total && new_b < num_blocks {
+    if slot_kind[flat] == 2 && tables[flat] == (num_blocks as u64) && rc[new_b] == 0 {
+      assert owner[new_b] == total + 1
+      kv_d1_write_add(inout tables, flat, new_b, num_blocks)
+      kv_d1_set_pair(inout rc, inout owner, new_b, 1, flat as u64)
+    }
+  }
+} proof { omega }
+
+fn kv_pool_commit_release(
+  flat: usize, old_b: usize,
+  inout tables: Buf<u64>, slot_kind: Slice<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>,
+  num_blocks: usize
+) -> u64
+  requires kv_pool_inv_except(tables, slot_kind, rc, owner, num_blocks, flat)
+  ensures result == 0 || result == 1
+  ensures (flat < slot_kind.len && slot_kind[flat] == 0 && old_b < num_blocks && old(tables)[flat] == old_b && old(rc)[old_b] >= 1) => (
+    kv_pool_inv(tables, slot_kind, rc, owner, num_blocks)
+    && tables[flat] == num_blocks && rc[old_b] + 1 == old(rc)[old_b]
+    && ((result == 1) => (rc[old_b] == 0 && owner[old_b] == slot_kind.len + 1))
+    && ((result == 0) => (rc[old_b] >= 1 && owner[old_b] == slot_kind.len))
+  )
+{
+  let total = tables.len
+  let mut freed: u64 = 0
+  if flat < total && old_b < num_blocks {
+    if slot_kind[flat] == 0 && tables[flat] == (old_b as u64) && rc[old_b] >= 1 {
+      let new_rc = rc[old_b] - 1
+      assert (new_rc >= 1) => (owner[old_b] == total)
+      kv_d1_write_clear(inout tables, flat, old_b, num_blocks)
+      if new_rc == 0 {
+        use_lemma kv_count_zero_absent(tables, old_b as u64)
+        kv_d1_set_pair(inout rc, inout owner, old_b, 0, (total + 1) as u64)
+        freed = 1
+      } else {
+        kv_d1_set_pair(inout rc, inout owner, old_b, new_rc, total as u64)
+      }
+    }
+  }
+  freed
+} proof { omega }
+
+fn kv_pool_commit_promote(
+  flat: usize, blk: usize,
+  tables: Slice<u64>, slot_kind: Slice<u64>,
+  rc: Slice<u64>, inout owner: Buf<u64>,
+  num_blocks: usize
+)
+  requires kv_pool_inv_except(tables, slot_kind, rc, owner, num_blocks, flat)
+  ensures (flat < slot_kind.len && slot_kind[flat] == 1 && blk < num_blocks && tables[flat] == blk && old(owner)[blk] == flat) => (
+    kv_pool_inv(tables, slot_kind, rc, owner, num_blocks)
+    && owner[blk] == slot_kind.len
+  )
+{
+  let total = tables.len
+  if flat < total && blk < num_blocks {
+    if slot_kind[flat] == 1 && tables[flat] == (blk as u64) && owner[blk] == (flat as u64) {
+      assert rc[blk] == 1
+      kv_d1_set_u64(inout owner, blk, total as u64)
+    }
+  }
+} proof { omega }
+
+fn kv_pool_commit_share_copy_lt(
+  dst_flat: usize, blk: usize, src_base: usize, dst_base: usize, k: usize, prefix_len: usize,
+  inout tables: Buf<u64>, slot_kind: Slice<u64>,
+  inout rc: Buf<u64>, owner: Slice<u64>,
+  num_blocks: usize
+)
+  requires kv_pool_inv_except(tables, slot_kind, rc, owner, num_blocks, dst_flat)
+  requires dst_flat == dst_base + k && k < prefix_len && dst_flat < slot_kind.len && src_base + prefix_len <= dst_base && slot_kind[dst_flat] == 1
+  requires tables[dst_flat] == num_blocks && blk < num_blocks && blk == tables[src_base + k] && owner[blk] == slot_kind.len
+  ensures kv_pool_inv(tables, slot_kind, rc, owner, num_blocks)
+  ensures tables.len == old(tables).len && rc.len == old(rc).len
+  ensures tables[dst_flat] == blk && rc[blk] == old(rc)[blk] + 1 && rc[blk] >= 2
+  ensures tables[dst_base + k] == tables[src_base + k]
+  ensures forall idx in 0..dst_base: tables[idx] == old(tables)[idx]
+  ensures forall idx in (dst_base + k + 1)..tables.len: tables[idx] == old(tables)[idx]
+  ensures forall j in 0..k: tables[dst_base + j] == old(tables)[dst_base + j]
+  ensures forall j in 0..prefix_len: tables[src_base + j] == old(tables)[src_base + j]
+{
+  let total = tables.len
+  assert rc[blk] >= 1 && rc[blk] <= total
+  let new_rc = rc[blk] + 1
+  kv_d1_write_add(inout tables, dst_flat, blk, num_blocks)
+  kv_d1_set_u64(inout rc, blk, new_rc)
+} proof { omega }
+
+fn kv_pool_commit_share_copy_gt(
+  dst_flat: usize, blk: usize, src_base: usize, dst_base: usize, k: usize, prefix_len: usize,
+  inout tables: Buf<u64>, slot_kind: Slice<u64>,
+  inout rc: Buf<u64>, owner: Slice<u64>,
+  num_blocks: usize
+)
+  requires kv_pool_inv_except(tables, slot_kind, rc, owner, num_blocks, dst_flat)
+  requires dst_flat == dst_base + k && k < prefix_len && dst_base + prefix_len <= src_base && src_base + prefix_len <= slot_kind.len && slot_kind[dst_flat] == 1
+  requires tables[dst_flat] == num_blocks && blk < num_blocks && blk == tables[src_base + k] && owner[blk] == slot_kind.len
+  ensures kv_pool_inv(tables, slot_kind, rc, owner, num_blocks)
+  ensures tables.len == old(tables).len && rc.len == old(rc).len
+  ensures tables[dst_flat] == blk && rc[blk] == old(rc)[blk] + 1 && rc[blk] >= 2
+  ensures tables[dst_base + k] == tables[src_base + k]
+  ensures forall idx in 0..dst_base: tables[idx] == old(tables)[idx]
+  ensures forall idx in (dst_base + k + 1)..tables.len: tables[idx] == old(tables)[idx]
+  ensures forall j in 0..k: tables[dst_base + j] == old(tables)[dst_base + j]
+  ensures forall j in 0..prefix_len: tables[src_base + j] == old(tables)[src_base + j]
+{
+  let total = tables.len
+  assert rc[blk] >= 1 && rc[blk] <= total
+  let new_rc = rc[blk] + 1
+  kv_d1_write_add(inout tables, dst_flat, blk, num_blocks)
+  kv_d1_set_u64(inout rc, blk, new_rc)
+} proof { omega }
+
+fn kv_pool_commit_cow_inplace(
+  flat: usize, old_b: usize,
+  tables: Slice<u64>, slot_kind: Slice<u64>,
+  rc: Slice<u64>, inout owner: Buf<u64>,
+  num_blocks: usize
+)
+  requires kv_pool_inv_except(tables, slot_kind, rc, owner, num_blocks, flat)
+  ensures (flat < slot_kind.len && slot_kind[flat] == 2 && old_b < num_blocks && tables[flat] == old_b && rc[old_b] == 1) => (
+    kv_pool_inv(tables, slot_kind, rc, owner, num_blocks)
+    && owner[old_b] == flat
+  )
+{
+  let total = tables.len
+  if flat < total && old_b < num_blocks {
+    if slot_kind[flat] == 2 && tables[flat] == (old_b as u64) && rc[old_b] == 1 {
+      use_lemma kv_count_one_unique(tables, flat, old_b as u64)
+      kv_d1_set_u64(inout owner, old_b, flat as u64)
+    }
+  }
+} proof { omega }
+
+fn kv_pool_commit_cow_copy(
+  flat: usize, old_b: usize, new_b: usize,
+  inout tables: Buf<u64>, slot_kind: Slice<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>,
+  num_blocks: usize
+)
+  requires kv_pool_inv_except(tables, slot_kind, rc, owner, num_blocks, flat)
+  ensures (flat < slot_kind.len && slot_kind[flat] == 2 && old_b < num_blocks && new_b < num_blocks && old(tables)[flat] == old_b && old(rc)[old_b] >= 2 && old(owner)[old_b] == slot_kind.len && old(rc)[new_b] == 0) => (
+    kv_pool_inv(tables, slot_kind, rc, owner, num_blocks)
+    && tables[flat] == new_b && rc[new_b] == 1 && owner[new_b] == flat
+    && rc[old_b] + 1 == old(rc)[old_b] && rc[old_b] >= 1 && owner[old_b] == slot_kind.len
+  )
+{
+  let total = tables.len
+  if flat < total && old_b < num_blocks && new_b < num_blocks {
+    if slot_kind[flat] == 2 && tables[flat] == (old_b as u64) && rc[old_b] >= 2 && owner[old_b] == (total as u64) && rc[new_b] == 0 {
+      assert owner[new_b] == total + 1 && old_b != new_b
+      let dec_rc = rc[old_b] - 1
+      kv_d1_write_replace(inout tables, flat, old_b, new_b, num_blocks)
+      kv_d1_set_two_pairs(inout rc, inout owner, old_b, dec_rc, total as u64, new_b, 1, flat as u64)
+    }
+  }
+} proof { omega }
+
+// ============================================================================
+// 9. Verified Multi-Tenant Operations (Init, FindFree, Alloc, Release, Fork, COW)
+// ============================================================================
+
+// 9.1 Verified Initialization of an empty N-user KV-cache pool (uniform `stride` slots/user)
+fn kv_multi_init_offsets(
+  inout user_offsets: Buf<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  n_users: usize, stride: usize
+)
+  requires n_users >= 1 && n_users <= 10000 && stride <= 10000
+  requires user_offsets.len == n_users + 1 && user_lens.len == n_users && shared_lens.len == n_users
+  ensures user_offsets.len == n_users + 1 && user_lens.len == n_users && shared_lens.len == n_users
+  ensures user_offsets[0] == 0 && user_offsets[n_users] == n_users * stride
+  ensures forall w in 0..n_users:
+    user_offsets[w] <= user_offsets[w + 1] && user_offsets[w + 1] == user_offsets[w] + stride
+    && user_offsets[w + 1] <= n_users * stride && user_lens[w] == 0 && shared_lens[w] == 0
+{
+  let total = n_users * stride
+  user_offsets[0] = 0
+  let mut u0: usize = 0
+  let mut off0: usize = 0
+  while u0 < n_users
+    invariant u0 <= n_users && n_users >= 1 && n_users <= 10000 && stride <= 10000
+    invariant total == n_users * stride && off0 == u0 * stride && off0 <= total
+    invariant user_offsets.len == n_users + 1 && user_lens.len == n_users && shared_lens.len == n_users
+    invariant user_offsets[0] == 0 && user_offsets[u0] == off0
+    invariant forall w in 0..u0:
+      user_offsets[w] <= user_offsets[w + 1] && user_offsets[w + 1] == user_offsets[w] + stride
+      && user_offsets[w + 1] <= off0 && user_lens[w] == 0 && shared_lens[w] == 0
+    decreases n_users - u0
+  {
+    let nxt = off0 + stride
+    assert nxt <= total
+    user_offsets[u0 + 1] = nxt as u64
+    user_lens[u0] = 0
+    shared_lens[u0] = 0
+    off0 = nxt
+    u0 = u0 + 1
+  }
+} proof { omega }
+
+fn kv_multi_init_tables_zero(
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, num_blocks: usize
+)
+  requires tables.len <= 100000000 && num_blocks <= 1000000 && slot_kind.len == tables.len
+  ensures tables.len == old(tables).len && slot_kind.len == tables.len
+  ensures forall idx in 0..tables.len: tables[idx] == num_blocks && slot_kind[idx] == 0
+  ensures forall b in 0..num_blocks: kv_count_in_table(tables, b) == 0
+{
+  let total = tables.len
+  let mut idx: usize = 0
+  while idx < total
+    invariant idx <= total && total <= 100000000 && num_blocks <= 1000000
+    invariant tables.len == total && slot_kind.len == total && total == old(tables).len
+    invariant forall k in 0..idx: tables[k] == num_blocks && slot_kind[k] == 0
+    invariant forall b in 0..num_blocks: kv_count_in_table(tables[0..idx], b) == 0
+    decreases total - idx
+  {
+    tables[idx] = num_blocks as u64
+    slot_kind[idx] = 0
+    idx = idx + 1
+  }
+} proof { omega }
+
+fn kv_multi_init_slot_user_step(
+  u: usize, idx: usize, user_offsets: Slice<u64>, inout slot_user: Buf<u64>, n_users: usize
+)
+  requires n_users >= 1 && n_users <= 1000000 && slot_user.len <= 100000000
+  requires user_offsets.len == n_users + 1 && u < n_users && idx < slot_user.len
+  requires user_offsets[u] <= idx && idx < user_offsets[u + 1]
+  requires forall k in 0..idx: slot_user[k] < n_users && user_offsets[slot_user[k]] <= k && k < user_offsets[slot_user[k] + 1]
+  ensures slot_user.len == old(slot_user).len
+  ensures forall k in 0..(idx + 1): slot_user[k] < n_users && user_offsets[slot_user[k]] <= k && k < user_offsets[slot_user[k] + 1]
+{
+  kv_d1_set_u64(inout slot_user, idx, u as u64)
+} proof { omega }
+
+fn kv_multi_init_slot_user(
+  user_offsets: Slice<u64>, inout slot_user: Buf<u64>, n_users: usize
+)
+  requires n_users >= 1 && n_users <= 1000000 && slot_user.len <= 100000000
+  requires user_offsets.len == n_users + 1 && user_offsets[0] == 0 && user_offsets[n_users] == slot_user.len
+  requires forall w in 0..n_users: user_offsets[w] <= user_offsets[w + 1] && user_offsets[w + 1] <= slot_user.len
+  ensures slot_user.len == old(slot_user).len
+  ensures forall k in 0..slot_user.len: slot_user[k] < n_users && user_offsets[slot_user[k]] <= k && k < user_offsets[slot_user[k] + 1]
+{
+  let total = slot_user.len
+  let mut u: usize = 0
+  let mut idx: usize = 0
+  while u < n_users
+    invariant u <= n_users && idx <= total && n_users >= 1 && n_users <= 1000000 && total <= 100000000
+    invariant slot_user.len == total && total == old(slot_user).len
+    invariant user_offsets.len == n_users + 1 && user_offsets[0] == 0 && user_offsets[n_users] == total
+    invariant forall w in 0..n_users: user_offsets[w] <= user_offsets[w + 1] && user_offsets[w + 1] <= total
+    invariant idx == user_offsets[u]
+    invariant forall k in 0..idx: slot_user[k] < n_users && user_offsets[slot_user[k]] <= k && k < user_offsets[slot_user[k] + 1]
+    decreases n_users - u
+  {
+    let hi = user_offsets[u + 1] as usize
+    while idx < hi
+      invariant u < n_users && idx <= hi && hi == user_offsets[u + 1] && hi <= total && user_offsets[u] <= idx
+      invariant slot_user.len == total && total == old(slot_user).len
+      invariant user_offsets.len == n_users + 1 && n_users >= 1 && n_users <= 1000000 && total <= 100000000
+      invariant forall w in 0..n_users: user_offsets[w] <= user_offsets[w + 1] && user_offsets[w + 1] <= total
+      invariant forall k in 0..idx: slot_user[k] < n_users && user_offsets[slot_user[k]] <= k && k < user_offsets[slot_user[k] + 1]
+      decreases hi - idx
+    {
+      kv_multi_init_slot_user_step(u, idx, user_offsets, inout slot_user, n_users)
+      idx = idx + 1
+    }
+    u = u + 1
+  }
+} proof { omega }
+
+fn kv_multi_init_blocks(inout rc: Buf<u64>, inout owner: Buf<u64>, total: usize, num_blocks: usize)
+  requires rc.len == num_blocks && owner.len == num_blocks && total <= 100000000
+  ensures rc.len == num_blocks && owner.len == num_blocks
+  ensures forall k in 0..num_blocks: rc[k] == 0 && owner[k] == total + 1
+{
+  let mut b: usize = 0
+  while b < num_blocks
+    invariant b <= num_blocks && rc.len == num_blocks && owner.len == num_blocks
+    invariant forall k in 0..b: rc[k] == 0 && owner[k] == total + 1
+    decreases num_blocks - b
+  {
+    rc[b] = 0
+    owner[b] = (total + 1) as u64
+    b = b + 1
+  }
+} proof { omega }
+
+pub fn kv_multi_init(
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, inout slot_user: Buf<u64>,
+  inout user_offsets: Buf<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>,
+  n_users: usize, stride: usize, num_blocks: usize
+)
+  requires n_users >= 1 && n_users <= 10000 && stride <= 10000 && num_blocks <= 1000000
+  requires tables.len == n_users * stride && slot_kind.len == n_users * stride && slot_user.len == n_users * stride
+  requires user_offsets.len == n_users + 1 && user_lens.len == n_users && shared_lens.len == n_users
+  requires rc.len == num_blocks && owner.len == num_blocks
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, n_users, num_blocks)
+  ensures forall u in 0..n_users: user_lens[u] == 0 && shared_lens[u] == 0 && user_offsets[u + 1] == user_offsets[u] + stride
+  ensures forall b in 0..num_blocks: rc[b] == 0
+{
+  let total = n_users * stride
+  kv_multi_init_offsets(inout user_offsets, inout user_lens, inout shared_lens, n_users, stride)
+  kv_multi_init_tables_zero(inout tables, inout slot_kind, num_blocks)
+  kv_multi_init_slot_user(user_offsets.as_slice(), inout slot_user, n_users)
+  kv_multi_init_blocks(inout rc, inout owner, total, num_blocks)
+} proof { omega }
+
+// 9.2 Sound & Complete Free-Block Search
+pub fn kv_multi_find_free(rc: Slice<u64>, num_blocks: usize) -> usize
+  requires rc.len == num_blocks
+  ensures result <= num_blocks
+  ensures (result < num_blocks) => (rc[result] == 0)
+  ensures (result == num_blocks) => (forall b in 0..num_blocks: rc[b] >= 1)
+{
+  let mut b: usize = 0
+  while b < num_blocks
+    invariant b <= num_blocks && rc.len == num_blocks
+    invariant forall k in 0..b: rc[k] >= 1
+    decreases num_blocks - b
+  {
+    if rc[b] == 0 { return b }
+    b = b + 1
+  }
+  num_blocks
+} proof { omega }
+
+// 9.3 Verified Multi-Tenant Alloc
+pub fn kv_multi_alloc(
+  u: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, inout user_lens: Buf<u64>, shared_lens: Slice<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>
+) -> usize
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len && result <= rc.len
+  ensures (result < rc.len) => (
+    u < user_lens.len && user_offsets[u] + old(user_lens)[u] < user_offsets[u + 1]
+    && user_lens[u] == old(user_lens)[u] + 1
+    && tables[user_offsets[u] + old(user_lens)[u]] == result
+    && old(rc)[result] == 0 && rc[result] == 1
+    && (forall w in 0..user_lens.len: (w != u) => (user_lens[w] == old(user_lens)[w]))
+  )
+  ensures (u < user_lens.len && user_offsets[u] + old(user_lens)[u] < user_offsets[u + 1] && result == rc.len) => (
+    forall b in 0..rc.len: old(rc)[b] >= 1
+  )
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  let mut out: usize = num_blocks
+  if u < n_users {
+    let base = user_offsets[u] as usize
+    let cur = user_lens[u] as usize
+    if base + cur < (user_offsets[u + 1] as usize) {
+      let new_b = kv_multi_find_free(rc.as_slice(), num_blocks)
+      if new_b < num_blocks {
+        let flat = base + cur
+        use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+        assert slot_kind[flat] == 0 && tables[flat] == num_blocks
+        kv_layout_alloc(u, inout slot_kind, slot_user, user_offsets, inout user_lens, shared_lens, n_users)
+        kv_pool_commit_alloc(flat, new_b, inout tables, slot_kind.as_slice(), inout rc, inout owner, num_blocks)
+        out = new_b
+      }
+    }
+  }
+  out
+} proof { omega }
+
+// 9.4 Verified Multi-Tenant Release Last Slot
+pub fn kv_multi_release_last(
+  u: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>
+) -> u64
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len
+  ensures result == 0 || result == 1
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  let mut freed: u64 = 0
+  if u < n_users {
+    let cur = user_lens[u] as usize
+    if cur >= 1 {
+      let flat = (user_offsets[u] as usize) + (cur - 1)
+      use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+      let old_b = tables[flat] as usize
+      assert old_b < num_blocks && rc[old_b] >= 1
+      kv_layout_release(u, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, n_users)
+      freed = kv_pool_commit_release(flat, old_b, inout tables, slot_kind.as_slice(), inout rc, inout owner, num_blocks)
+    }
+  }
+  freed
+} proof { omega }
+
+// 9.5 Verified Multi-Tenant Fork Prefix
+fn kv_multi_promote_one(
+  u: usize,
+  tables: Slice<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, user_lens: Slice<u64>, inout shared_lens: Buf<u64>,
+  rc: Slice<u64>, inout owner: Buf<u64>
+)
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures (u < user_lens.len && old(shared_lens)[u] < user_lens[u]) => (
+    shared_lens[u] == old(shared_lens)[u] + 1
+    && (forall w in 0..user_lens.len: (w != u) => (shared_lens[w] == old(shared_lens)[w]))
+  )
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  if u < n_users {
+    let sh = shared_lens[u] as usize
+    if sh < (user_lens[u] as usize) {
+      let flat = (user_offsets[u] as usize) + sh
+      use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+      let blk = tables[flat] as usize
+      assert blk < num_blocks && owner[blk] == flat
+      kv_layout_promote(u, inout slot_kind, slot_user, user_offsets, user_lens, inout shared_lens, n_users)
+      kv_pool_commit_promote(flat, blk, tables, slot_kind.as_slice(), rc, inout owner, num_blocks)
+    }
+  }
+} proof { omega }
+
+fn kv_multi_fork_copy_one_lt(
+  src_u: usize, dst_u: usize, src_base: usize, dst_base: usize, k: usize, prefix_len: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, owner: Slice<u64>
+)
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  requires src_u < user_lens.len && dst_u < user_lens.len && src_u != dst_u
+  requires k < prefix_len && prefix_len <= shared_lens[src_u] && k == user_lens[dst_u] && k == shared_lens[dst_u]
+  requires src_base == user_offsets[src_u] && dst_base == user_offsets[dst_u]
+  requires src_base + prefix_len <= dst_base && dst_base + prefix_len <= user_offsets[dst_u + 1]
+  ensures forall j in 0..k: tables[dst_base + j] == old(tables)[dst_base + j]
+  ensures forall j in 0..prefix_len: tables[src_base + j] == old(tables)[src_base + j]
+  ensures tables[dst_base + k] == tables[src_base + k]
+  ensures forall idx in 0..dst_base: tables[idx] == old(tables)[idx]
+  ensures forall idx in (dst_base + k + 1)..tables.len: tables[idx] == old(tables)[idx]
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len && tables.len == old(tables).len
+  ensures user_lens[dst_u] == k + 1 && shared_lens[dst_u] == k + 1
+  ensures user_lens[src_u] == old(user_lens)[src_u] && shared_lens[src_u] == old(shared_lens)[src_u]
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  let src_flat = src_base + k
+  let dst_flat = (user_offsets[dst_u] as usize) + k
+  use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, src_u, src_flat)
+  use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, dst_u, dst_flat)
+  let blk = tables[src_flat] as usize
+  assert blk < num_blocks && owner[blk] == slot_kind.len && tables[dst_flat] == num_blocks
+  kv_layout_fork_copy(dst_u, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, n_users)
+  kv_pool_commit_share_copy_lt(dst_flat, blk, src_base, dst_base, k, prefix_len, inout tables, slot_kind.as_slice(), inout rc, owner, num_blocks)
+} proof { omega }
+
+fn kv_multi_fork_copy_one_gt(
+  src_u: usize, dst_u: usize, src_base: usize, dst_base: usize, k: usize, prefix_len: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, owner: Slice<u64>
+)
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  requires src_u < user_lens.len && dst_u < user_lens.len && src_u != dst_u
+  requires k < prefix_len && prefix_len <= shared_lens[src_u] && k == user_lens[dst_u] && k == shared_lens[dst_u]
+  requires src_base == user_offsets[src_u] && dst_base == user_offsets[dst_u]
+  requires dst_base + prefix_len <= user_offsets[dst_u + 1] && dst_base + prefix_len <= src_base && src_base + prefix_len <= tables.len
+  ensures forall j in 0..k: tables[dst_base + j] == old(tables)[dst_base + j]
+  ensures forall j in 0..prefix_len: tables[src_base + j] == old(tables)[src_base + j]
+  ensures tables[dst_base + k] == tables[src_base + k]
+  ensures forall idx in 0..dst_base: tables[idx] == old(tables)[idx]
+  ensures forall idx in (dst_base + k + 1)..tables.len: tables[idx] == old(tables)[idx]
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len && tables.len == old(tables).len
+  ensures user_lens[dst_u] == k + 1 && shared_lens[dst_u] == k + 1
+  ensures user_lens[src_u] == old(user_lens)[src_u] && shared_lens[src_u] == old(shared_lens)[src_u]
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  let src_flat = src_base + k
+  let dst_flat = (user_offsets[dst_u] as usize) + k
+  use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, src_u, src_flat)
+  use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, dst_u, dst_flat)
+  let blk = tables[src_flat] as usize
+  assert blk < num_blocks && owner[blk] == slot_kind.len && tables[dst_flat] == num_blocks
+  kv_layout_fork_copy(dst_u, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, n_users)
+  kv_pool_commit_share_copy_gt(dst_flat, blk, src_base, dst_base, k, prefix_len, inout tables, slot_kind.as_slice(), inout rc, owner, num_blocks)
+} proof { omega }
+
+fn kv_multi_promote_prefix(
+  src_u: usize, prefix_len: usize,
+  tables: Slice<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, user_lens: Slice<u64>, inout shared_lens: Buf<u64>,
+  rc: Slice<u64>, inout owner: Buf<u64>
+)
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures (src_u < user_lens.len && prefix_len <= user_lens[src_u]) => (
+    shared_lens[src_u] >= prefix_len
+    && (forall w in 0..user_lens.len: (w != src_u) => (shared_lens[w] == old(shared_lens)[w]))
+  )
+{
+  let n_users = user_lens.len
+  if src_u < n_users {
+    if prefix_len <= (user_lens[src_u] as usize) {
+      while (shared_lens[src_u] as usize) < prefix_len
+        invariant prefix_len <= user_lens[src_u] && src_u < n_users && n_users == user_lens.len
+        invariant forall w in 0..user_lens.len: (w != src_u) => (shared_lens[w] == old(shared_lens)[w])
+        invariant kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+        decreases prefix_len - shared_lens[src_u]
+      {
+        kv_multi_promote_one(src_u, tables, inout slot_kind, slot_user, user_offsets, user_lens, inout shared_lens, rc, inout owner)
+      }
+    }
+  }
+} proof { omega }
+
+fn kv_multi_copy_prefix_lt(
+  src_u: usize, dst_u: usize, src_base: usize, dst_base: usize, prefix_len: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, owner: Slice<u64>
+)
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  requires src_u < user_lens.len && dst_u < user_lens.len && src_u != dst_u
+  requires src_base == user_offsets[src_u] && dst_base == user_offsets[dst_u]
+  requires user_lens[dst_u] == 0 && shared_lens[dst_u] == 0 && prefix_len <= shared_lens[src_u] && prefix_len <= user_lens[src_u]
+  requires src_base + prefix_len <= dst_base && dst_base + prefix_len <= user_offsets[dst_u + 1] && user_offsets[dst_u + 1] <= tables.len
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len && tables.len == old(tables).len
+  ensures prefix_len <= shared_lens[src_u] && user_lens[dst_u] == prefix_len && shared_lens[dst_u] == prefix_len
+  ensures forall j in 0..prefix_len: tables[dst_base + j] == old(tables)[src_base + j]
+  ensures forall idx in 0..dst_base: tables[idx] == old(tables)[idx]
+  ensures forall idx in (dst_base + prefix_len)..tables.len: tables[idx] == old(tables)[idx]
+{
+  let mut k: usize = 0
+  while k < prefix_len
+    invariant k <= prefix_len && prefix_len <= shared_lens[src_u] && prefix_len <= user_lens[src_u]
+    invariant user_lens.len == old(user_lens).len && rc.len == old(rc).len && tables.len == old(tables).len
+    invariant user_lens[dst_u] == k && shared_lens[dst_u] == k
+    invariant forall j in 0..k: tables[dst_base + j] == tables[src_base + j]
+    invariant forall j in 0..prefix_len: tables[src_base + j] == old(tables)[src_base + j]
+    invariant forall idx in 0..dst_base: tables[idx] == old(tables)[idx]
+    invariant forall idx in (dst_base + k)..tables.len: tables[idx] == old(tables)[idx]
+    invariant kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+    decreases prefix_len - k
+  {
+    kv_multi_fork_copy_one_lt(src_u, dst_u, src_base, dst_base, k, prefix_len, inout tables, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, inout rc, owner)
+    use_lemma kv_extend_prefix_eq(tables, src_base, dst_base, k)
+    k = k + 1
+  }
+} proof { omega }
+
+fn kv_multi_copy_prefix_gt(
+  src_u: usize, dst_u: usize, src_base: usize, dst_base: usize, prefix_len: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, owner: Slice<u64>
+)
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  requires src_u < user_lens.len && dst_u < user_lens.len && src_u != dst_u
+  requires src_base == user_offsets[src_u] && dst_base == user_offsets[dst_u]
+  requires user_lens[dst_u] == 0 && shared_lens[dst_u] == 0 && prefix_len <= shared_lens[src_u] && prefix_len <= user_lens[src_u]
+  requires dst_base + prefix_len <= user_offsets[dst_u + 1] && dst_base + prefix_len <= src_base && src_base + prefix_len <= tables.len
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len && tables.len == old(tables).len
+  ensures prefix_len <= shared_lens[src_u] && user_lens[dst_u] == prefix_len && shared_lens[dst_u] == prefix_len
+  ensures forall j in 0..prefix_len: tables[dst_base + j] == old(tables)[src_base + j]
+  ensures forall idx in 0..dst_base: tables[idx] == old(tables)[idx]
+  ensures forall idx in (dst_base + prefix_len)..tables.len: tables[idx] == old(tables)[idx]
+{
+  let mut k: usize = 0
+  while k < prefix_len
+    invariant k <= prefix_len && prefix_len <= shared_lens[src_u] && prefix_len <= user_lens[src_u]
+    invariant user_lens.len == old(user_lens).len && rc.len == old(rc).len && tables.len == old(tables).len
+    invariant user_lens[dst_u] == k && shared_lens[dst_u] == k
+    invariant forall j in 0..k: tables[dst_base + j] == tables[src_base + j]
+    invariant forall j in 0..prefix_len: tables[src_base + j] == old(tables)[src_base + j]
+    invariant forall idx in 0..dst_base: tables[idx] == old(tables)[idx]
+    invariant forall idx in (dst_base + k)..tables.len: tables[idx] == old(tables)[idx]
+    invariant kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+    decreases prefix_len - k
+  {
+    kv_multi_fork_copy_one_gt(src_u, dst_u, src_base, dst_base, k, prefix_len, inout tables, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, inout rc, owner)
+    use_lemma kv_extend_prefix_eq(tables, src_base, dst_base, k)
+    k = k + 1
+  }
+} proof { omega }
+
+fn kv_multi_copy_prefix(
+  src_u: usize, dst_u: usize, prefix_len: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, owner: Slice<u64>
+) -> u64
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len && tables.len == old(tables).len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    src_u < user_lens.len && dst_u < user_lens.len && src_u != dst_u && prefix_len <= shared_lens[src_u]
+    && user_lens[dst_u] == prefix_len && shared_lens[dst_u] == prefix_len
+    && (forall j in 0..prefix_len: tables[user_offsets[dst_u] + j] == old(tables)[user_offsets[src_u] + j])
+    && (forall idx in 0..user_offsets[dst_u]: tables[idx] == old(tables)[idx])
+    && (forall idx in (user_offsets[dst_u] + prefix_len)..tables.len: tables[idx] == old(tables)[idx])
+  )
+{
+  let n_users = user_lens.len
+  if src_u >= n_users || dst_u >= n_users || src_u == dst_u { return 0 }
+  if user_lens[dst_u] != 0 || prefix_len > (shared_lens[src_u] as usize) { return 0 }
+  let src_base = user_offsets[src_u] as usize
+  let dst_base = user_offsets[dst_u] as usize
+  let dst_cap = (user_offsets[dst_u + 1] as usize) - dst_base
+  if prefix_len > dst_cap { return 0 }
+  if src_u < dst_u {
+    use_lemma kv_offsets_step_mono(user_offsets, n_users, src_u, dst_u - (src_u + 1))
+    kv_multi_copy_prefix_lt(src_u, dst_u, src_base, dst_base, prefix_len, inout tables, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, inout rc, owner)
+  } else {
+    use_lemma kv_offsets_step_mono(user_offsets, n_users, dst_u, src_u - (dst_u + 1))
+    kv_multi_copy_prefix_gt(src_u, dst_u, src_base, dst_base, prefix_len, inout tables, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, inout rc, owner)
+  }
+  1
+} proof { omega }
+
+pub fn kv_multi_fork_prefix(
+  src_u: usize, dst_u: usize, prefix_len: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>
+) -> u64
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len && tables.len == old(tables).len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    src_u < user_lens.len && dst_u < user_lens.len && src_u != dst_u && prefix_len <= shared_lens[src_u]
+    && user_lens[dst_u] == prefix_len && shared_lens[dst_u] == prefix_len
+    && (forall j in 0..prefix_len: tables[user_offsets[dst_u] + j] == old(tables)[user_offsets[src_u] + j])
+    && (forall idx in 0..user_offsets[dst_u]: tables[idx] == old(tables)[idx])
+    && (forall idx in (user_offsets[dst_u] + prefix_len)..tables.len: tables[idx] == old(tables)[idx])
+  )
+{
+  let n_users = user_lens.len
+  if src_u >= n_users || dst_u >= n_users || src_u == dst_u { return 0 }
+  if user_lens[dst_u] != 0 || prefix_len > (user_lens[src_u] as usize) { return 0 }
+  let dst_cap = (user_offsets[dst_u + 1] as usize) - (user_offsets[dst_u] as usize)
+  if prefix_len > dst_cap { return 0 }
+  kv_multi_promote_prefix(src_u, prefix_len, tables.as_slice(), inout slot_kind, slot_user, user_offsets, user_lens.as_slice(), inout shared_lens, rc.as_slice(), inout owner)
+  kv_multi_copy_prefix(src_u, dst_u, prefix_len, inout tables, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, inout rc, owner.as_slice())
+} proof { omega }
+
+// 9.6 Verified Multi-Tenant Copy-on-Write (COW)
+fn kv_multi_cow_boundary_inplace(
+  u: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, user_lens: Slice<u64>, inout shared_lens: Buf<u64>,
+  rc: Slice<u64>, inout owner: Buf<u64>
+) -> u64
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures tables.len == old(tables).len && (forall idx in 0..tables.len: tables[idx] == old(tables)[idx])
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    u < user_lens.len && old(shared_lens)[u] >= 1 && shared_lens[u] + 1 == old(shared_lens)[u]
+    && rc[tables[user_offsets[u] + shared_lens[u]]] == 1
+    && (forall w in 0..user_lens.len: (w != u) => (shared_lens[w] == old(shared_lens)[w]))
+  )
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  let mut ok: u64 = 0
+  if u < n_users {
+    let sh = shared_lens[u] as usize
+    if sh >= 1 {
+      let flat = (user_offsets[u] as usize) + (sh - 1)
+      use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+      let old_b = tables[flat] as usize
+      if old_b < num_blocks && rc[old_b] == 1 {
+        kv_layout_cow(u, inout slot_kind, slot_user, user_offsets, user_lens, inout shared_lens, n_users)
+        kv_pool_commit_cow_inplace(flat, old_b, tables.as_slice(), slot_kind.as_slice(), rc, inout owner, num_blocks)
+        ok = 1
+      }
+    }
+  }
+  ok
+} proof { omega }
+
+fn kv_multi_cow_boundary_copy(
+  u: usize, new_b: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, user_lens: Slice<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>
+) -> u64
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures rc.len == old(rc).len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    u < user_lens.len && old(shared_lens)[u] >= 1 && shared_lens[u] + 1 == old(shared_lens)[u]
+    && rc[tables[user_offsets[u] + shared_lens[u]]] == 1
+    && (forall w in 0..user_lens.len: (w != u) => (shared_lens[w] == old(shared_lens)[w]))
+  )
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  let mut ok: u64 = 0
+  if u < n_users && new_b < num_blocks {
+    let sh = shared_lens[u] as usize
+    if sh >= 1 && rc[new_b] == 0 {
+      let flat = (user_offsets[u] as usize) + (sh - 1)
+      use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+      let old_b = tables[flat] as usize
+      if old_b < num_blocks && rc[old_b] >= 2 {
+        assert owner[old_b] == slot_kind.len
+        kv_layout_cow(u, inout slot_kind, slot_user, user_offsets, user_lens, inout shared_lens, n_users)
+        kv_pool_commit_cow_copy(flat, old_b, new_b, inout tables, slot_kind.as_slice(), inout rc, inout owner, num_blocks)
+        ok = 1
+      }
+    }
+  }
+  ok
+} proof { omega }
+
+pub fn kv_multi_cow_boundary(
+  u: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, user_lens: Slice<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>
+) -> u64
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures rc.len == old(rc).len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    u < user_lens.len && old(shared_lens)[u] >= 1 && shared_lens[u] + 1 == old(shared_lens)[u]
+    && rc[tables[user_offsets[u] + shared_lens[u]]] == 1
+    && (forall w in 0..user_lens.len: (w != u) => (shared_lens[w] == old(shared_lens)[w]))
+  )
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  if u >= n_users { return 0 }
+  let sh = shared_lens[u] as usize
+  if sh == 0 { return 0 }
+  let flat = (user_offsets[u] as usize) + (sh - 1)
+  use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+  let old_b = tables[flat] as usize
+  if rc[old_b] == 1 {
+    return kv_multi_cow_boundary_inplace(u, inout tables, inout slot_kind, slot_user, user_offsets, user_lens, inout shared_lens, rc.as_slice(), inout owner)
+  }
+  let new_b = kv_multi_find_free(rc.as_slice(), num_blocks)
+  if new_b >= num_blocks { return 0 }
+  kv_multi_cow_boundary_copy(u, new_b, inout tables, inout slot_kind, slot_user, user_offsets, user_lens, inout shared_lens, inout rc, inout owner)
+} proof { omega }
+
+pub fn kv_multi_cow(
+  u: usize, slot: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, user_lens: Slice<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>
+) -> u64
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures rc.len == old(rc).len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    u < user_lens.len && slot < user_lens[u] && slot >= shared_lens[u]
+    && rc[tables[user_offsets[u] + slot]] == 1
+    && (forall w in 0..user_lens.len: (w != u) => (shared_lens[w] == old(shared_lens)[w]))
+  )
+{
+  let n_users = user_lens.len
+  if u >= n_users { return 0 }
+  if slot >= (user_lens[u] as usize) { return 0 }
+  while (shared_lens[u] as usize) > slot
+    invariant u < n_users && n_users == user_lens.len && slot < user_lens[u] && rc.len == old(rc).len
+    invariant forall w in 0..user_lens.len: (w != u) => (shared_lens[w] == old(shared_lens)[w])
+    invariant kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+    decreases shared_lens[u]
+  {
+    let step_ok = kv_multi_cow_boundary(u, inout tables, inout slot_kind, slot_user, user_offsets, user_lens, inout shared_lens, inout rc, inout owner)
+    if step_ok == 0 { return 0 }
+  }
+  let flat = (user_offsets[u] as usize) + slot
+  use_lemma kv_slot_user_eq(slot_user, user_offsets, n_users, u, flat)
+  1
+} proof { omega }
+
+// ============================================================================
+// 10. Arbitrary Operation Sequence Preservation Theorem
+// ============================================================================
+
+// Executes an arbitrary-length sequence of `n_ops` packed 4-tuple operations
+// `ops_quad[4*i .. 4*i + 4] = [op, arg_u, arg_v, arg_w]` across arbitrary `n_users`
+// tenants (`OP_ALLOC = 0`, `OP_RELEASE = 1`, `OP_FORK = 2`, `OP_COW = 3`), proving
+// `kv_multi_inv`, symmetric cross-tenant isolation, exclusive private `rc == 1`,
+// free-block disjointness, and exact refcount conservation are preserved for ALL sequences!
+pub fn kv_multi_exec_sequence(
+  ops_quad: Slice<u64>, n_ops: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, slot_user: Slice<u64>,
+  user_offsets: Slice<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>
+) -> usize
+  requires n_ops <= 100000000 && 4 * n_ops <= ops_quad.len
+  requires kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len && result <= n_ops
+  ensures forall s1 in 0..tables.len: forall s2 in 0..tables.len:
+    (slot_user[s1] != slot_user[s2]
+     && s1 >= user_offsets[slot_user[s1]] + shared_lens[slot_user[s1]]
+     && s1 < user_offsets[slot_user[s1]] + user_lens[slot_user[s1]]
+     && s2 < user_offsets[slot_user[s2]] + user_lens[slot_user[s2]])
+    => (tables[s1] != tables[s2])
+  ensures forall s1 in 0..tables.len: forall s2 in 0..tables.len:
+    (s1 != s2
+     && s1 >= user_offsets[slot_user[s1]] + shared_lens[slot_user[s1]]
+     && s1 < user_offsets[slot_user[s1]] + user_lens[slot_user[s1]]
+     && s2 < user_offsets[slot_user[s2]] + user_lens[slot_user[s2]])
+    => (tables[s1] != tables[s2])
+  ensures forall s in 0..tables.len:
+    (s >= user_offsets[slot_user[s]] + shared_lens[slot_user[s]]
+     && s < user_offsets[slot_user[s]] + user_lens[slot_user[s]])
+    => (rc[tables[s]] == 1)
+  ensures forall b in 0..rc.len: forall s in 0..tables.len:
+    (rc[b] == 0 && s < user_offsets[slot_user[s]] + user_lens[slot_user[s]])
+    => (tables[s] != b)
+{
+  let num_blocks = rc.len
+  let mut i: usize = 0
+  let mut ok_count: usize = 0
+  while i < n_ops
+    invariant i <= n_ops && ok_count <= i && n_ops <= 100000000 && 4 * n_ops <= ops_quad.len
+    invariant user_lens.len == old(user_lens).len && rc.len == old(rc).len && rc.len == num_blocks
+    invariant kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+    decreases n_ops - i
+  {
+    let base_op = 4 * i
+    let op = ops_quad[base_op]
+    let u = ops_quad[base_op + 1] as usize
+    let v = ops_quad[base_op + 2] as usize
+    let w = ops_quad[base_op + 3] as usize
+    if op == 0 {
+      let b = kv_multi_alloc(u, inout tables, inout slot_kind, slot_user, user_offsets, inout user_lens, shared_lens.as_slice(), inout rc, inout owner)
+      if b < num_blocks { ok_count = ok_count + 1 }
+    } else if op == 1 {
+      let _freed = kv_multi_release_last(u, inout tables, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, inout rc, inout owner)
+      ok_count = ok_count + 1
+    } else if op == 2 {
+      let f_ok = kv_multi_fork_prefix(u, v, w, inout tables, inout slot_kind, slot_user, user_offsets, inout user_lens, inout shared_lens, inout rc, inout owner)
+      if f_ok == 1 { ok_count = ok_count + 1 }
+    } else if op == 3 {
+      let c_ok = kv_multi_cow(u, w, inout tables, inout slot_kind, slot_user, user_offsets, user_lens.as_slice(), inout shared_lens, inout rc, inout owner)
+      if c_ok == 1 { ok_count = ok_count + 1 }
+    }
+    i = i + 1
+  }
+  use_lemma kv_multi_inv_implies_isolation(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ok_count
+} proof { omega }
+
+pub fn kv_multi_init_and_exec_sequence(
+  ops_quad: Slice<u64>, n_ops: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, inout slot_user: Buf<u64>,
+  inout user_offsets: Buf<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>,
+  stride: usize
+) -> usize
+  requires user_lens.len >= 1 && user_lens.len <= 10000 && stride <= 10000 && rc.len <= 1000000
+  requires n_ops <= 100000000 && 4 * n_ops <= ops_quad.len
+  requires tables.len == user_lens.len * stride && slot_kind.len == user_lens.len * stride && slot_user.len == user_lens.len * stride
+  requires user_offsets.len == user_lens.len + 1 && shared_lens.len == user_lens.len && owner.len == rc.len
+  ensures kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  ensures user_lens.len == old(user_lens).len && rc.len == old(rc).len && result <= n_ops
+  ensures forall s1 in 0..tables.len: forall s2 in 0..tables.len:
+    (slot_user[s1] != slot_user[s2]
+     && s1 >= user_offsets[slot_user[s1]] + shared_lens[slot_user[s1]]
+     && s1 < user_offsets[slot_user[s1]] + user_lens[slot_user[s1]]
+     && s2 < user_offsets[slot_user[s2]] + user_lens[slot_user[s2]])
+    => (tables[s1] != tables[s2])
+  ensures forall b in 0..rc.len: rc[b] == kv_count_in_table(tables, b)
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  kv_multi_init(inout tables, inout slot_kind, inout slot_user, inout user_offsets, inout user_lens, inout shared_lens, inout rc, inout owner, n_users, stride, num_blocks)
+  kv_multi_exec_sequence(ops_quad, n_ops, inout tables, inout slot_kind, slot_user.as_slice(), user_offsets.as_slice(), inout user_lens, inout shared_lens, inout rc, inout owner)
+} proof { omega }
+
+// Checked public entrypoint with NO preconditions: validates buffer sizes at runtime
+// and runs `kv_multi_init_and_exec_sequence`, guaranteeing `kv_multi_inv`, cross-tenant
+// isolation, and exact refcount conservation whenever dimensions are valid.
+pub fn kv_multi_init_and_exec_checked(
+  ops_quad: Slice<u64>, n_ops: usize,
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, inout slot_user: Buf<u64>,
+  inout user_offsets: Buf<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>,
+  stride: usize
+) -> usize
+  ensures (n_ops <= 100000000 && 4 * n_ops <= ops_quad.len
+           && user_lens.len >= 1 && user_lens.len <= 10000 && stride <= 10000 && rc.len <= 1000000
+           && tables.len == user_lens.len * stride && slot_kind.len == user_lens.len * stride && slot_user.len == user_lens.len * stride
+           && user_offsets.len == user_lens.len + 1 && shared_lens.len == user_lens.len && owner.len == rc.len) => (
+    result <= n_ops
+    && kv_multi_inv(tables, slot_kind, slot_user, user_offsets, user_lens, shared_lens, rc, owner, user_lens.len, rc.len)
+  )
+{
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  if n_ops > 100000000 { return 0 }
+  if 4 * n_ops > ops_quad.len { return n_ops + 1 }
+  if n_users < 1 || n_users > 10000 || stride > 10000 || num_blocks > 1000000 { return n_ops + 1 }
+  let total = n_users * stride
+  if tables.len != total || slot_kind.len != total || slot_user.len != total { return n_ops + 1 }
+  if user_offsets.len != n_users + 1 || shared_lens.len != n_users || owner.len != num_blocks { return n_ops + 1 }
+  kv_multi_init_and_exec_sequence(
+    ops_quad, n_ops,
+    inout tables, inout slot_kind, inout slot_user,
+    inout user_offsets, inout user_lens, inout shared_lens,
+    inout rc, inout owner, stride
+  )
+} proof { omega }
+
+// ============================================================================
+// 11. Multi-Tenant Runtime Exercise (1, 3, 5, and 16 Users — ARM64 + WASM32)
+// ============================================================================
+
+fn kv_multi_check_state_runtime(
+  inout tables: Buf<u64>, inout slot_kind: Buf<u64>, inout slot_user: Buf<u64>,
+  inout user_offsets: Buf<u64>, inout user_lens: Buf<u64>, inout shared_lens: Buf<u64>,
+  inout rc: Buf<u64>, inout owner: Buf<u64>
+) -> u64 {
+  let total = tables.len
+  let n_users = user_lens.len
+  let num_blocks = rc.len
+  if slot_kind.len != total || slot_user.len != total { return 0 }
+  if user_offsets.len != n_users + 1 || shared_lens.len != n_users || owner.len != num_blocks { return 0 }
+  if user_offsets.len == 0 || n_users >= user_offsets.len { return 0 }
+  if user_offsets[0] != 0 || (user_offsets[n_users] as usize) != total { return 0 }
+
+  let mut u: usize = 0
+  while u < n_users {
+    if u + 2 > user_offsets.len || u >= user_lens.len || u >= shared_lens.len { return 0 }
+    let base = user_offsets[u] as usize
+    let lim = user_offsets[u + 1] as usize
+    let ul = user_lens[u] as usize
+    let sl = shared_lens[u] as usize
+    if base > lim || lim > total || sl > ul || base + ul > lim { return 0 }
+    u = u + 1
+  }
+
+  let mut idx: usize = 0
+  while idx < total {
+    if idx >= slot_user.len || idx >= slot_kind.len || idx >= tables.len { return 0 }
+    let su = slot_user[idx] as usize
+    if su >= n_users || su + 2 > user_offsets.len || su >= user_lens.len || su >= shared_lens.len { return 0 }
+    let base = user_offsets[su] as usize
+    let lim = user_offsets[su + 1] as usize
+    let sl = shared_lens[su] as usize
+    let ul = user_lens[su] as usize
+    if idx < base || idx >= lim { return 0 }
+    let k = slot_kind[idx]
+    if idx < base + sl {
+      if k != 1 { return 0 }
+      let b = tables[idx] as usize
+      if b >= num_blocks || b >= owner.len || b >= rc.len { return 0 }
+      if (owner[b] as usize) != total || rc[b] < 1 { return 0 }
+    } else if idx < base + ul {
+      if k != 2 { return 0 }
+      let b = tables[idx] as usize
+      if b >= num_blocks || b >= owner.len || b >= rc.len { return 0 }
+      if (owner[b] as usize) != idx || rc[b] != 1 { return 0 }
+    } else {
+      if k != 0 || (tables[idx] as usize) != num_blocks { return 0 }
+    }
+    idx = idx + 1
+  }
+
+  // Pairwise cross-tenant & intra-tenant private isolation check
+  let mut s1: usize = 0
+  while s1 < total {
+    if s1 >= slot_kind.len || s1 >= tables.len { return 0 }
+    if slot_kind[s1] == 2 {
+      let mut s2: usize = 0
+      while s2 < total {
+        if s2 >= slot_kind.len || s2 >= tables.len { return 0 }
+        if s1 != s2 && slot_kind[s2] >= 1 && tables[s1] == tables[s2] { return 0 }
+        s2 = s2 + 1
+      }
+    }
+    s1 = s1 + 1
+  }
+
+  // Exact per-block refcount conservation & free-block disjointness check
+  let mut b: usize = 0
+  while b < num_blocks {
+    let mut exact: u64 = 0
+    let mut j: usize = 0
+    while j < total {
+      if j >= tables.len || j >= slot_kind.len { return 0 }
+      if (tables[j] as usize) == b {
+        if slot_kind[j] == 0 { return 0 }
+        exact = exact + 1
+      }
+      j = j + 1
+    }
+    if b >= rc.len || b >= owner.len { return 0 }
+    if rc[b] != exact { return 0 }
+    if rc[b] == 0 && (owner[b] as usize) != total + 1 { return 0 }
+    if rc[b] >= 1 && (owner[b] as usize) > total { return 0 }
+    b = b + 1
+  }
+  1
+}
+
+fn kv_multi_push_op(inout ops_quad: Buf<u64>, op: u64, u: u64, v: u64, w: u64) with { Alloc } {
+  ops_quad.push(op); ops_quad.push(u); ops_quad.push(v); ops_quad.push(w)
+}
+
+pub fn kv_multi_run_scenario(n_users: usize, stride: usize, num_blocks: usize) -> u64 {
+  if n_users < 1 || n_users > 1000 || stride < 1 || stride > 1000 || num_blocks > 10000 { return 0 }
+  provide { Alloc } {
+    let total = n_users * stride
+    let mut tables = BufU64::new(); let mut slot_kind = BufU64::new(); let mut slot_user = BufU64::new()
+    let mut k: usize = 0
+    while k < total { tables.push(0); slot_kind.push(0); slot_user.push(0); k = k + 1 }
+    let mut user_offsets = BufU64::new()
+    let mut u0: usize = 0
+    while u0 <= n_users { user_offsets.push(0); u0 = u0 + 1 }
+    let mut user_lens = BufU64::new(); let mut shared_lens = BufU64::new()
+    let mut u1: usize = 0
+    while u1 < n_users { user_lens.push(0); shared_lens.push(0); u1 = u1 + 1 }
+    let mut rc = BufU64::new(); let mut owner = BufU64::new()
+    let mut b0: usize = 0
+    while b0 < num_blocks { rc.push(0); owner.push(0); b0 = b0 + 1 }
+
+    let mut ops_quad = BufU64::new()
+    let mut n_ops: usize = 0
+    // User 0 allocates 3 blocks (system prompt prefix + private token)
+    kv_multi_push_op(inout ops_quad, 0, 0, 0, 0); n_ops = n_ops + 1
+    kv_multi_push_op(inout ops_quad, 0, 0, 0, 0); n_ops = n_ops + 1
+    kv_multi_push_op(inout ops_quad, 0, 0, 0, 0); n_ops = n_ops + 1
+    // Remaining users fork 2-block prefix from user 0 (or chained predecessor) and allocate private tail
+    let mut u: usize = 1
+    while u < n_users {
+      let src: u64 = if u % 2 == 1 { 0 } else { (u - 1) as u64 }
+      kv_multi_push_op(inout ops_quad, 2, src, u as u64, 2); n_ops = n_ops + 1
+      kv_multi_push_op(inout ops_quad, 0, u as u64, 0, 0); n_ops = n_ops + 1
+      u = u + 1
+    }
+    // Interleaved COW on shared prefix slots (both rc >= 2 copy and rc == 1 in-place), allocs, and releases
+    let mut w: usize = 0
+    while w < n_users {
+      if w % 2 == 0 {
+        kv_multi_push_op(inout ops_quad, 3, w as u64, 0, 1); n_ops = n_ops + 1
+      } else {
+        kv_multi_push_op(inout ops_quad, 3, w as u64, 0, 0); n_ops = n_ops + 1
+      }
+      kv_multi_push_op(inout ops_quad, 1, w as u64, 0, 0); n_ops = n_ops + 1
+      kv_multi_push_op(inout ops_quad, 0, w as u64, 0, 0); n_ops = n_ops + 1
+      w = w + 1
+    }
+    // Release user 0 down to empty and re-fork from last user (when n_users >= 2)
+    kv_multi_push_op(inout ops_quad, 1, 0, 0, 0); n_ops = n_ops + 1
+    kv_multi_push_op(inout ops_quad, 1, 0, 0, 0); n_ops = n_ops + 1
+    kv_multi_push_op(inout ops_quad, 1, 0, 0, 0); n_ops = n_ops + 1
+    if n_users >= 2 {
+      kv_multi_push_op(inout ops_quad, 2, (n_users - 1) as u64, 0, 1); n_ops = n_ops + 1
+      kv_multi_push_op(inout ops_quad, 3, 0, 0, 0); n_ops = n_ops + 1
+    }
+
+    // Verify isolation + exact refcounts at EVERY prefix length `0..=n_ops`!
+    let mut all_ok: u64 = 1
+    let mut final_count: usize = 0
+    let mut pfx: usize = 0
+    while pfx <= n_ops && all_ok == 1 {
+      let c = kv_multi_init_and_exec_checked(
+        ops_quad.as_slice(), pfx,
+        inout tables, inout slot_kind, inout slot_user,
+        inout user_offsets, inout user_lens, inout shared_lens,
+        inout rc, inout owner, stride
+      )
+      if c > pfx { all_ok = 0 }
+      final_count = c
+      if kv_multi_check_state_runtime(
+        inout tables, inout slot_kind, inout slot_user,
+        inout user_offsets, inout user_lens, inout shared_lens,
+        inout rc, inout owner
+      ) == 0 {
+        all_ok = 0
+      }
+      pfx = pfx + 1
+    }
+
+    let out: u64 = if all_ok == 1 && final_count > 0 { final_count as u64 } else { 0 }
+    tables.free(); slot_kind.free(); slot_user.free()
+    user_offsets.free(); user_lens.free(); shared_lens.free()
+    rc.free(); owner.free(); ops_quad.free()
+    out
+  }
+}
+
+pub fn kv_multi_verify_runtime_scenarios() -> u64 {
+  let c1 = kv_multi_run_scenario(1, 6, 8)
+  let c3 = kv_multi_run_scenario(3, 6, 16)
+  let c5 = kv_multi_run_scenario(5, 6, 24)
+  let c16 = kv_multi_run_scenario(16, 6, 64)
+  if c1 > 0 && c3 > 0 && c5 > 0 && c16 > 0 {
+    c1 * 1000000 + c3 * 10000 + c5 * 100 + c16
+  } else {
+    0
+  }
+}
+
+fn main() with { Fs } {
+  let multi_ok = kv_multi_verify_runtime_scenarios()
+  if multi_ok > 0 {
+    Fs.print_u64(kv_run_lifecycle_checksum())
+  } else {
+    Fs.print_u64(0)
+  }
+}

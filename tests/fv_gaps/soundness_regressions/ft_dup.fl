@@ -1,0 +1,1 @@
+theorem t(x: u8, x: u64) ensures x <= 255 { omega }

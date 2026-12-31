@@ -1,0 +1,2402 @@
+// packages/tokenizer/bpe.fl — High-performance Tiktoken `CoreBPE` + HuggingFace `ByteLevel`
+// `tokenizer.json` loader in pure Flint.
+//
+// Features:
+// - Official Rust `tiktoken` `CoreBPE` API & exact `_byte_pair_merge` algorithm
+//   (`core_bpe_new`, `core_bpe_new_o200k`, `core_bpe_set_mode`, `core_bpe_free`,
+//    `core_bpe_encode_ordinary`, `core_bpe_encode_ordinary_into`,
+//    `core_bpe_encode_count_and_fnv`, `core_bpe_encode_with_special`,
+//    `core_bpe_encode_single_token`, `core_bpe_encode_single_piece`,
+//    `core_bpe_byte_pair_split`, `core_bpe_decode_bytes`,
+//    `core_bpe_decode_single_token_bytes`)
+// - 100% backward-compatible `tok_*` API (`tok_new`, `tok_free`, `tok_encode`, `tok_decode`, etc.)
+// - Unboxed direct flat open-addressing hash tables (FNV-1a 64-bit, zero SipHash, zero boxing)
+// - O(1) direct `[256]u32` single-byte lookup table (zero hashing for 1-byte pieces)
+// - Single reusable BPE scratch buffer (`BpeScratch`) per encode call (zero per-word heap alloc)
+// - 256-bit special-token first-byte bitmap for O(1) skip during `encode_with_special`
+// - HuggingFace `ByteLevel` `tokenizer.json` loader (`tok_load_hf_json`)
+
+use "std/bytes.fl"
+use "std/vec.fl"
+use "std/hash.fl"
+use "std/base64.fl"
+use "std/json.fl"
+use "regex.fl"
+use "hf_json.fl"
+
+// ============================================================================
+// Constants & Low-Level Helpers
+// ============================================================================
+
+fn bpe_rank_max() -> u32 {
+  0xFFFFFFFF
+}
+
+fn bpe_pretok_cl100k() -> u32 { 0 }
+fn bpe_pretok_o200k() -> u32 { 1 }
+fn bpe_pretok_bytelevel() -> u32 { 2 }
+fn bpe_pretok_deepseek() -> u32 { 3 }
+
+fn bpe_fnv1a_slice(xs: Slice<u8>) -> u64 {
+  let mut h: u64 = 5381
+  let mut i: usize = 0
+  while i < xs.len {
+    let b: u64 = xs[i]
+    h = ((h << 5) + h) ^ b
+    i = i + 1
+  }
+  h = h ^ (h >> 33)
+  h = h * 0xff51afd7ed558ccd
+  (h ^ (h >> 33)) | 0xFF
+}
+
+fn tok_ht_short_tag(xs: Slice<u8>) -> u64 {
+  let mut acc: u64 = 0
+  let mut i: usize = 0
+  while i < xs.len {
+    let b: u64 = xs[i]
+    acc = (acc << 8) | b
+    i = i + 1
+  }
+  let plen: u64 = xs.len
+  let shifted = acc << 8
+  shifted | plen
+}
+
+fn tok_ht_mix64(x: u64) -> u64 {
+  let mut h = x ^ (x >> 33)
+  h = h * 0xff51afd7ed558ccd
+  h ^ (h >> 33)
+}
+
+fn bpe_dec_hash(tok_id: u32) -> u64 {
+  let k: u64 = tok_id
+  ((k + 1) * 0x9e3779b97f4a7c15) >> 32
+}
+
+// ============================================================================
+// Direct Unboxed `linear struct Tokenizer` (CoreBPE)
+// ============================================================================
+
+linear struct Tokenizer {
+  // Raw byte arena holding all vocab & special token byte strings
+  vocab: Buf<u8>,
+
+  // Flat entry table: 4 x u32 per entry -> [off, len, rank, id]
+  ent: Buf<u32>,
+  vocab_count: usize,
+
+  // O(1) direct single-byte token ID table: u32[256] (0xFFFFFFFF = absent)
+  single_byte_id: Buf<u32>,
+
+  // O(1) direct 2-byte pair rank table: u32[65536] indexed by (b0 << 8) | b1 (0xFFFFFFFF = absent)
+  pair_rank: Buf<u32>,
+
+  // O(1) 256-byte L1 ASCII character-class table for fast cl100k pre-tokenization
+  ascii_cls: Buf<u8>,
+
+  // Interleaved open-addressing encoder hash table (25% load factor, 2 x u64 per slot = 16 B):
+  //   ht_slots[slot*2 + 0] = hash | 1 (0 = empty)
+  //   ht_slots[slot*2 + 1] = (off_u24 << 40) | (len_u8 << 32) | rank_u32
+  //     (len_u8 == 0 is escape sentinel for off >= 16 MiB or len >= 256 -> falls back to `ent`)
+  ht_slots: Buf<u64>,
+  ht_vals: Buf<u32>,  // u32[ht_cap]: entry_idx (cold, used for HF / escape / token_to_id)
+  ht_len: usize,
+  ht_cap: usize,
+
+  // Direct flat open-addressing decoder hash table (tok_id -> entry_idx)
+  dec_keys: Buf<u64>,  // u64[dec_cap]: tok_id + 1 (0 = empty)
+  dec_vals: Buf<u32>,  // u32[dec_cap]: entry_idx
+  dec_len: usize,
+  dec_cap: usize,
+
+  // Registered special / added tokens
+  spec_bytes: Buf<u8>,
+  spec_ent: Buf<u32>,  // 3 x u32 per special: [off, len, id]
+  special_count: usize,
+  spec_mask0: u64,
+  spec_mask1: u64,
+  spec_mask2: u64,
+  spec_mask3: u64,
+
+  // Mode flags
+  pretok_mode: u32,  // 0 = cl100k, 1 = o200k, 2 = bytelevel (no regex), 3 = deepseek 3-stage Sequence
+  is_hf: u32,  // 0 = tiktoken, 1 = HuggingFace tokenizer.json
+  max_rank: u32,  // highest registered rank/id
+  ht_has_escape: u32,  // 1 if any vocab token has off >= 16 MiB or len >= 256
+}
+
+fn tok_new() -> Tokenizer with { Alloc } {
+  let mut sb = BufU32::zeros(256)
+  sb.fill(0xFFFFFFFF)
+  let mut pr = BufU32::zeros(65536)
+  pr.fill(0xFFFFFFFF)
+  let mut acls = BufU8::zeros(256)
+  tok_init_ascii_cls(inout acls)
+  let hts = BufU64::zeros(1024)
+  let htv = BufU32::zeros(512)
+  let dck = BufU64::zeros(512)
+  let dcv = BufU32::zeros(512)
+  Tokenizer {
+    vocab: BufU8::with_cap(1024),
+
+    ent: BufU32::with_cap(256 * 4),
+    vocab_count: 0,
+
+    single_byte_id: sb,
+    pair_rank: pr,
+    ascii_cls: acls,
+
+    ht_slots: hts,
+    ht_vals: htv,
+    ht_len: 0,
+    ht_cap: 512,
+
+    dec_keys: dck,
+    dec_vals: dcv,
+    dec_len: 0,
+    dec_cap: 512,
+
+    spec_bytes: BufU8::with_cap(64),
+    spec_ent: BufU32::with_cap(16 * 3),
+    special_count: 0,
+    spec_mask0: 0,
+    spec_mask1: 0,
+    spec_mask2: 0,
+    spec_mask3: 0,
+
+    pretok_mode: 0,
+    is_hf: 0,
+    max_rank: 0,
+    ht_has_escape: 0,
+  }
+}
+
+fn core_bpe_new() -> Tokenizer with { Alloc } {
+  tok_new()
+}
+
+fn core_bpe_new_o200k() -> Tokenizer with { Alloc } {
+  let mut t = tok_new()
+  t.pretok_mode = 1
+  t
+}
+
+fn core_bpe_new_deepseek() -> Tokenizer with { Alloc } {
+  let mut t = tok_new()
+  t.pretok_mode = 3
+  t
+}
+
+fn core_bpe_set_mode(inout t: Tokenizer, mode: u32) {
+  t.pretok_mode = mode
+}
+
+fn tok_free(move t: Tokenizer) with { Alloc } {
+  t.vocab.free()
+  t.ent.free()
+  t.single_byte_id.free()
+  t.pair_rank.free()
+  t.ascii_cls.free()
+  t.ht_slots.free()
+  t.ht_vals.free()
+  t.dec_keys.free()
+  t.dec_vals.free()
+  t.spec_bytes.free()
+  t.spec_ent.free()
+  consume(move t)
+}
+
+fn core_bpe_free(move t: Tokenizer) with { Alloc } {
+  tok_free(move t)
+}
+
+// ============================================================================
+// Internal Unboxed Table Operations
+// ============================================================================
+
+fn tok_vocab_append(inout t: Tokenizer, xs: Slice<u8>) -> usize with { Alloc } {
+  let off = t.vocab.len
+  if xs.len > 0 {
+    t.vocab.extend_slice(xs)
+  }
+  off
+}
+
+fn tok_ent_push(inout t: Tokenizer, off: u32, len: u32, rank: u32, id: u32) -> u32 with { Alloc } {
+  let idx: u32 = t.vocab_count
+  t.ent.push(off)
+  t.ent.push(len)
+  t.ent.push(rank)
+  t.ent.push(id)
+  t.vocab_count = t.vocab_count + 1
+  idx
+}
+
+fn tok_ht_pack_meta(off: usize, len: usize, rank: u32) -> u64 {
+  let r64: u64 = rank
+  if off < 16777216 && len > 0 && len < 256 {
+    let o64: u64 = off
+    let l64: u64 = len
+    return (o64 << 40) | (l64 << 32) | (r64 & 0xFFFFFFFF)
+  }
+  r64 & 0xFFFFFFFF
+}
+
+fn tok_ht_grow(inout t: Tokenizer) with { Alloc } {
+  let new_cap = t.ht_cap * 2
+  let mut ns = BufU64::zeros(new_cap * 2)
+  let mut nv = BufU32::zeros(new_cap)
+  if ns.len < 2 {
+    ns.free()
+    nv.free()
+    return
+  }
+  let mask = new_cap - 1
+  let old_cap = t.ht_cap
+  for i in 0..old_cap {
+    let si = i * 2
+    let si1 = si + 1
+    if si < t.ht_slots.len && si1 < t.ht_slots.len {
+      let sh = t.ht_slots[si]
+      if sh != 0 {
+        let meta = t.ht_slots[si1]
+        let mut val: u32 = 0
+        if i < t.ht_vals.len { val = t.ht_vals[i] }
+        let mut probe_h = sh
+        if (sh & 0xFF) < 8 {
+          probe_h = tok_ht_mix64(sh)
+        }
+        let mut slot: usize = probe_h & mask
+        while true {
+          let dst = slot * 2
+          if dst >= ns.len { break }
+          if ns[dst] == 0 {
+            ns[dst] = sh
+            let dst1 = dst + 1
+            if dst1 < ns.len { ns[dst1] = meta }
+            if slot < nv.len { nv[slot] = val }
+            break
+          }
+          slot = (slot + 1) & mask
+        }
+      }
+    }
+  }
+  t.ht_slots.free()
+  t.ht_vals.free()
+  t.ht_slots = ns
+  t.ht_vals = nv
+  t.ht_cap = new_cap
+}
+
+fn tok_ht_put(inout t: Tokenizer, off: usize, len: usize, rank: u32, entry_idx: u32) with { Alloc } {
+  if (t.ht_len + 1) * 4 >= t.ht_cap {
+    tok_ht_grow(inout t)
+  }
+  if t.ht_cap == 0 || t.ht_slots.len < 2 {
+    return
+  }
+  let key_sl = t.vocab.slice(off, off + len)
+  let meta = tok_ht_pack_meta(off, len, rank)
+  let mask = t.ht_cap - 1
+  if len >= 1 && len <= 7 {
+    let tag = tok_ht_short_tag(key_sl)
+    let mut slot: usize = tok_ht_mix64(tag) & mask
+    while true {
+      let s2 = slot * 2
+      let s21 = s2 + 1
+      if s2 >= t.ht_slots.len || s21 >= t.ht_slots.len {
+        return
+      }
+      let sh = t.ht_slots[s2]
+      if sh == 0 {
+        t.ht_slots[s2] = tag
+        t.ht_slots[s21] = meta
+        if slot < t.ht_vals.len { t.ht_vals[slot] = entry_idx }
+        t.ht_len = t.ht_len + 1
+        return
+      }
+      if sh == tag {
+        t.ht_slots[s21] = meta
+        if slot < t.ht_vals.len { t.ht_vals[slot] = entry_idx }
+        return
+      }
+      slot = (slot + 1) & mask
+    }
+  }
+  if off >= 16777216 || len == 0 || len >= 256 {
+    t.ht_has_escape = 1
+  }
+  let h = bpe_fnv1a_slice(key_sl)
+  let mut slot: usize = h & mask
+  while true {
+    let s2 = slot * 2
+    let s21 = s2 + 1
+    if s2 >= t.ht_slots.len || s21 >= t.ht_slots.len {
+      return
+    }
+    let sh = t.ht_slots[s2]
+    if sh == 0 {
+      t.ht_slots[s2] = h
+      t.ht_slots[s21] = meta
+      if slot < t.ht_vals.len { t.ht_vals[slot] = entry_idx }
+      t.ht_len = t.ht_len + 1
+      return
+    }
+    if sh == h {
+      if slot < t.ht_vals.len {
+        let cur_idx: usize = t.ht_vals[slot]
+        let base = cur_idx * 4
+        let b1 = base + 1
+        if base < t.ent.len && b1 < t.ent.len {
+          let clen: usize = t.ent[b1]
+          if clen == len {
+            let coff: usize = t.ent[base]
+            if slice_eq(t.vocab.slice(coff, coff + clen), key_sl) {
+              t.ht_slots[s21] = meta
+              t.ht_vals[slot] = entry_idx
+              return
+            }
+          }
+        }
+      }
+    }
+    slot = (slot + 1) & mask
+  }
+}
+
+// Pure zero-prologue leaf lookup for any 1..7 byte key packed into `tag = (bytes << 8) | len`.
+// ZERO `t.vocab` access, ZERO byte-compare loop, ZERO probe bounds checks, ZERO callee-saved spills!
+fn tok_ht_find_short(t: Tokenizer, tag: u64) -> u32 {
+  if t.ht_slots.len == 0 {
+    return 0xFFFFFFFF
+  }
+  let mut h = tag ^ (tag >> 33)
+  h = h * 0xff51afd7ed558ccd
+  h = h ^ (h >> 33)
+  let mask = t.ht_slots.len - 1
+  let mut s2: usize = (h << 1) & mask
+  while true {
+    let sh = t.ht_slots[s2]
+    if sh == 0 {
+      return 0xFFFFFFFF
+    }
+    if sh == tag {
+      let s21: usize = (s2 + 1) & mask
+      let r: u32 = t.ht_slots[s21] & 0xFFFFFFFF
+      return r
+    }
+    s2 = (s2 + 2) & mask
+  }
+  0xFFFFFFFF
+}
+
+// Pure zero-prologue leaf lookup for any 1..7 byte slice (packs tag inline + probes `ht_slots`).
+// Eliminates separate `tok_ht_short_tag` and `tok_ht_find_rank_fast` wrapper calls!
+fn tok_ht_find_short_slice(t: Tokenizer, piece: Slice<u8>) -> u32 {
+  if piece.len == 0 || t.ht_slots.len == 0 {
+    return 0xFFFFFFFF
+  }
+  let mut acc: u64 = 0
+  let i0: usize = 0
+  if i0 < piece.len {
+    acc = piece[i0]
+    let i1: usize = 1
+    if i1 < piece.len {
+      let b1: u64 = piece[i1]
+      acc = (acc << 8) | b1
+      let i2: usize = 2
+      if i2 < piece.len {
+        let b2: u64 = piece[i2]
+        acc = (acc << 8) | b2
+        let i3: usize = 3
+        if i3 < piece.len {
+          let b3: u64 = piece[i3]
+          acc = (acc << 8) | b3
+          let i4: usize = 4
+          if i4 < piece.len {
+            let b4: u64 = piece[i4]
+            acc = (acc << 8) | b4
+            let i5: usize = 5
+            if i5 < piece.len {
+              let b5: u64 = piece[i5]
+              acc = (acc << 8) | b5
+              let i6: usize = 6
+              if i6 < piece.len {
+                let b6: u64 = piece[i6]
+                acc = (acc << 8) | b6
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  let plen: u64 = piece.len
+  let tag: u64 = (acc << 8) | plen
+  let mut h = tag ^ (tag >> 33)
+  h = h * 0xff51afd7ed558ccd
+  h = h ^ (h >> 33)
+  let mask = t.ht_slots.len - 1
+  let mut s2: usize = (h << 1) & mask
+  while true {
+    let sh = t.ht_slots[s2]
+    if sh == 0 {
+      return 0xFFFFFFFF
+    }
+    if sh == tag {
+      let s21: usize = (s2 + 1) & mask
+      let r: u32 = t.ht_slots[s21] & 0xFFFFFFFF
+      return r
+    }
+    s2 = (s2 + 2) & mask
+  }
+  0xFFFFFFFF
+}
+
+// Fast leaf lookup for long keys (`piece.len >= 8`, `t.ht_has_escape == 0`) from single-cache-line `ht_slots`.
+fn tok_ht_find_rank_long(t: Tokenizer, piece: Slice<u8>) -> u32 {
+  if piece.len == 0 || t.ht_slots.len == 0 {
+    return 0xFFFFFFFF
+  }
+  let mut h: u64 = 5381
+  let mut i: usize = 0
+  while i < piece.len {
+    let b: u64 = piece[i]
+    h = ((h << 5) + h) ^ b
+    i = i + 1
+  }
+  h = h ^ (h >> 33)
+  h = h * 0xff51afd7ed558ccd
+  h = (h ^ (h >> 33)) | 0xFF
+  let mask = t.ht_slots.len - 1
+  let mut s2: usize = (h << 1) & mask
+  while true {
+    let sh = t.ht_slots[s2]
+    if sh == 0 {
+      return 0xFFFFFFFF
+    }
+    if sh == h {
+      let s21: usize = (s2 + 1) & mask
+      let meta = t.ht_slots[s21]
+      let elen: usize = (meta >> 32) & 0xFF
+      if elen == piece.len {
+        let eoff: usize = meta >> 40
+        let mut k: usize = 0
+        while k < piece.len {
+          let vi = eoff + k
+          if vi >= t.vocab.len {
+            break
+          }
+          if t.vocab[vi] != piece[k] {
+            break
+          }
+          k = k + 1
+        }
+        if k == piece.len {
+          let r: u32 = meta & 0xFFFFFFFF
+          return r
+        }
+      }
+    }
+    s2 = (s2 + 2) & mask
+  }
+  0xFFFFFFFF
+}
+
+// Fast lookup dispatching 1..7 byte pieces to zero-vocab `tok_ht_find_short` and 8+ to `tok_ht_find_rank_long`.
+fn tok_ht_find_rank_fast(t: Tokenizer, piece: Slice<u8>) -> u32 {
+  if piece.len == 0 {
+    return 0xFFFFFFFF
+  }
+  if piece.len <= 7 {
+    return tok_ht_find_short(t, tok_ht_short_tag(piece))
+  }
+  tok_ht_find_rank_long(t, piece)
+}
+
+// General wrapper supporting escape entries (`off >= 16 MiB` or `len >= 256`).
+fn tok_ht_find_rank(t: Tokenizer, piece: Slice<u8>) -> u32 {
+  if piece.len >= 1 && piece.len <= 7 {
+    return tok_ht_find_short(t, tok_ht_short_tag(piece))
+  }
+  if t.ht_has_escape == 0 {
+    return tok_ht_find_rank_long(t, piece)
+  }
+  let idx = tok_ht_find_entry(t, piece)
+  if idx == 0xFFFFFFFF {
+    return 0xFFFFFFFF
+  }
+  let idx_u: usize = idx
+  let r_idx = idx_u * 4 + 2
+  if r_idx < t.ent.len {
+    return t.ent[r_idx]
+  }
+  0xFFFFFFFF
+}
+
+fn tok_ht_find_slot(t: Tokenizer, piece: Slice<u8>) -> usize {
+  if piece.len == 0 || t.ht_cap == 0 || t.ht_slots.len < 2 {
+    return t.ht_cap
+  }
+  let mask = t.ht_cap - 1
+  if piece.len <= 7 {
+    let tag = tok_ht_short_tag(piece)
+    let mut slot: usize = tok_ht_mix64(tag) & mask
+    while true {
+      let s2 = slot * 2
+      if s2 >= t.ht_slots.len {
+        return t.ht_cap
+      }
+      let sh = t.ht_slots[s2]
+      if sh == 0 {
+        return t.ht_cap
+      }
+      if sh == tag {
+        return slot
+      }
+      slot = (slot + 1) & mask
+    }
+  }
+  let h = bpe_fnv1a_slice(piece)
+  let mut slot: usize = h & mask
+  while true {
+    let s2 = slot * 2
+    if s2 >= t.ht_slots.len {
+      return t.ht_cap
+    }
+    let sh = t.ht_slots[s2]
+    if sh == 0 {
+      return t.ht_cap
+    }
+    if sh == h {
+      if slot < t.ht_vals.len {
+        let idx: usize = t.ht_vals[slot]
+        let base = idx * 4
+        let b1 = base + 1
+        if base < t.ent.len && b1 < t.ent.len {
+          let elen: usize = t.ent[b1]
+          if elen == piece.len {
+            let eoff: usize = t.ent[base]
+            if slice_eq(t.vocab.slice(eoff, eoff + elen), piece) {
+              return slot
+            }
+          }
+        }
+      }
+    }
+    slot = (slot + 1) & mask
+  }
+  t.ht_cap
+}
+
+fn tok_ht_find_entry(t: Tokenizer, piece: Slice<u8>) -> u32 {
+  let slot = tok_ht_find_slot(t, piece)
+  if slot < t.ht_vals.len {
+    return t.ht_vals[slot]
+  }
+  0xFFFFFFFF
+}
+
+fn tok_dec_grow(inout t: Tokenizer) with { Alloc } {
+  let new_cap = t.dec_cap * 2
+  let mut nk = BufU64::zeros(new_cap)
+  let mut nv = BufU32::zeros(new_cap)
+  if nk.len == 0 {
+    nk.free()
+    nv.free()
+    return
+  }
+  let mask = nk.len - 1
+  for i in 0..t.dec_keys.len {
+    let k = t.dec_keys[i]
+    if k != 0 {
+      let mut val: u32 = 0
+      if i < t.dec_vals.len {
+        val = t.dec_vals[i]
+      }
+      let tid: u32 = k - 1
+      let mut slot: usize = bpe_dec_hash(tid) & mask
+      while nk[slot] != 0 {
+        slot = (slot + 1) & mask
+      }
+      nk[slot] = k
+      if slot < nv.len {
+        nv[slot] = val
+      }
+    }
+  }
+  t.dec_keys.free()
+  t.dec_vals.free()
+  t.dec_keys = nk
+  t.dec_vals = nv
+  t.dec_cap = new_cap
+}
+
+fn tok_dec_put(inout t: Tokenizer, tok_id: u32, entry_idx: u32) with { Alloc } {
+  if (t.dec_len + 1) * 10 >= t.dec_cap * 7 {
+    tok_dec_grow(inout t)
+  }
+  if t.dec_keys.len == 0 {
+    return
+  }
+  let key: u64 = tok_id
+  let key1 = key + 1
+  let mask = t.dec_keys.len - 1
+  let mut slot: usize = bpe_dec_hash(tok_id) & mask
+  while true {
+    let sk = t.dec_keys[slot]
+    if sk == 0 {
+      t.dec_keys[slot] = key1
+      if slot < t.dec_vals.len {
+        t.dec_vals[slot] = entry_idx
+      }
+      t.dec_len = t.dec_len + 1
+      return
+    }
+    if sk == key1 {
+      if slot < t.dec_vals.len {
+        t.dec_vals[slot] = entry_idx
+      }
+      return
+    }
+    slot = (slot + 1) & mask
+  }
+}
+
+fn tok_dec_find_entry(t: Tokenizer, tok_id: u32) -> u32 {
+  if t.dec_keys.len == 0 {
+    return 0xFFFFFFFF
+  }
+  let key: u64 = tok_id
+  let key1 = key + 1
+  let mask = t.dec_keys.len - 1
+  let mut slot: usize = bpe_dec_hash(tok_id) & mask
+  while true {
+    let sk = t.dec_keys[slot]
+    if sk == 0 {
+      return 0xFFFFFFFF
+    }
+    if sk == key1 {
+      if slot < t.dec_vals.len {
+        return t.dec_vals[slot]
+      }
+      return 0xFFFFFFFF
+    }
+    slot = (slot + 1) & mask
+  }
+  0xFFFFFFFF
+}
+
+fn tok_spec_mask_set(inout t: Tokenizer, b: u8) {
+  let bit: u64 = 1 << (b & 63)
+  let bucket = b >> 6
+  if bucket == 0 { t.spec_mask0 = t.spec_mask0 | bit }
+  else if bucket == 1 { t.spec_mask1 = t.spec_mask1 | bit }
+  else if bucket == 2 { t.spec_mask2 = t.spec_mask2 | bit }
+  else { t.spec_mask3 = t.spec_mask3 | bit }
+}
+
+fn tok_spec_mask_has(t: Tokenizer, b: u8) -> bool {
+  let bit: u64 = 1 << (b & 63)
+  let bucket = b >> 6
+  if bucket == 0 { return (t.spec_mask0 & bit) != 0 }
+  if bucket == 1 { return (t.spec_mask1 & bit) != 0 }
+  if bucket == 2 { return (t.spec_mask2 & bit) != 0 }
+  (t.spec_mask3 & bit) != 0
+}
+
+// ============================================================================
+// Vocab Registration & Lookups
+// ============================================================================
+
+fn tok_add_vocab_entry(inout t: Tokenizer, bytes: Slice<u8>, rank: u32, id: u32) with { Alloc } {
+  let off = tok_vocab_append(inout t, bytes)
+  let idx = tok_ent_push(inout t, off, bytes.len, rank, id)
+  if rank != 0xFFFFFFFF && rank > t.max_rank {
+    t.max_rank = rank
+  }
+  if id != 0xFFFFFFFF && id > t.max_rank {
+    t.max_rank = id
+  }
+  if bytes.len == 1 {
+    let b: usize = tok_slice_byte(bytes, 0)
+    if b < t.single_byte_id.len {
+      t.single_byte_id[b] = id
+    }
+  } else if bytes.len == 2 {
+    let b0: usize = tok_slice_byte(bytes, 0)
+    let b1: usize = tok_slice_byte(bytes, 1)
+    let pk = (b0 << 8) | b1
+    if pk < t.pair_rank.len {
+      t.pair_rank[pk] = rank
+    }
+  }
+  tok_ht_put(inout t, off, bytes.len, rank, idx)
+  tok_dec_put(inout t, id, idx)
+}
+
+fn tok_add_merge(inout t: Tokenizer, bytes: Slice<u8>, rank: u32) with { Alloc } {
+  tok_add_vocab_entry(inout t, bytes, rank, rank)
+}
+
+fn tok_add_special(inout t: Tokenizer, text: Slice<u8>, id: u32) with { Alloc } {
+  if text.len == 0 {
+    return
+  }
+  let soff: u32 = t.spec_bytes.len
+  t.spec_bytes.extend_slice(text)
+  t.spec_ent.push(soff)
+  t.spec_ent.push(text.len)
+  t.spec_ent.push(id)
+  t.special_count = t.special_count + 1
+  tok_spec_mask_set(inout t, tok_slice_byte(text, 0))
+
+  // Also register in decode table (`vocab` + `dec`), but NOT in BPE `ht`
+  let voff = tok_vocab_append(inout t, text)
+  let idx = tok_ent_push(inout t, voff, text.len, 0xFFFFFFFF, id)
+  tok_dec_put(inout t, id, idx)
+}
+
+fn tok_find_special_exact(t: Tokenizer, text: Slice<u8>) -> i64 {
+  if text.len == 0 || t.special_count == 0 {
+    return 0 - 1
+  }
+  if !tok_spec_mask_has(t, tok_slice_byte(text, 0)) {
+    return 0 - 1
+  }
+  let mut k: usize = 0
+  while k < t.special_count {
+    let sbase = k * 3
+    let sb1 = sbase + 1
+    let sb2 = sbase + 2
+    if sbase >= t.spec_ent.len || sb1 >= t.spec_ent.len || sb2 >= t.spec_ent.len {
+      break
+    }
+    let slen: usize = t.spec_ent[sb1]
+    if slen == text.len {
+      let soff: usize = t.spec_ent[sbase]
+      if slice_eq(t.spec_bytes.slice(soff, soff + slen), text) {
+        let sid: i64 = t.spec_ent[sb2]
+        return sid
+      }
+    }
+    k = k + 1
+  }
+  0 - 1
+}
+
+fn tok_lookup_rank(t: Tokenizer, piece: Slice<u8>) -> u64 {
+  let not_found: u64 = 0xFFFFFFFFFFFFFFFF
+  if piece.len == 0 {
+    return not_found
+  }
+  if piece.len == 1 {
+    let b0: usize = tok_slice_byte(piece, 0)
+    if b0 < t.single_byte_id.len {
+      let sid = t.single_byte_id[b0]
+      if sid != 0xFFFFFFFF {
+        let r: u64 = sid
+        return r
+      }
+    }
+    return not_found
+  }
+  let idx = tok_ht_find_entry(t, piece)
+  if idx == 0xFFFFFFFF {
+    return not_found
+  }
+  let idx_u: usize = idx
+  let r_idx = idx_u * 4 + 2
+  if r_idx >= t.ent.len {
+    return not_found
+  }
+  let r32 = t.ent[r_idx]
+  if r32 == 0xFFFFFFFF {
+    return not_found
+  }
+  let r: u64 = r32
+  r
+}
+
+// Look up a token ID by exact byte text (checks registered special tokens first, then BPE vocab).
+// Returns `0xFFFFFFFFFFFFFFFF` if absent.
+fn tok_token_to_id(t: Tokenizer, text: Slice<u8>) -> u64 {
+  let not_found: u64 = 0xFFFFFFFFFFFFFFFF
+  let sid = tok_find_special_exact(t, text)
+  if sid != (0 - 1) {
+    let r: u64 = sid
+    return r
+  }
+  if text.len == 0 {
+    return not_found
+  }
+  if text.len == 1 {
+    let b0: usize = tok_slice_byte(text, 0)
+    if b0 < t.single_byte_id.len {
+      let b_id = t.single_byte_id[b0]
+      if b_id != 0xFFFFFFFF {
+        let r: u64 = b_id
+        return r
+      }
+    }
+    return not_found
+  }
+  let idx = tok_ht_find_entry(t, text)
+  if idx == 0xFFFFFFFF {
+    return not_found
+  }
+  let idx_u: usize = idx
+  let id_idx = idx_u * 4 + 3
+  if id_idx >= t.ent.len {
+    return not_found
+  }
+  let id32 = t.ent[id_idx]
+  let r: u64 = id32
+  r
+}
+
+// Official tiktoken `CoreBPE::encode_single_token`: returns token ID or -1 if absent.
+fn core_bpe_encode_single_token(t: Tokenizer, bytes: Slice<u8>) -> i64 {
+  if bytes.len == 0 {
+    return 0 - 1
+  }
+  if bytes.len == 1 {
+    let b0: usize = tok_slice_byte(bytes, 0)
+    if b0 < t.single_byte_id.len {
+      let b_id = t.single_byte_id[b0]
+      if b_id != 0xFFFFFFFF {
+        let r: i64 = b_id
+        return r
+      }
+    }
+  } else {
+    let idx = tok_ht_find_entry(t, bytes)
+    if idx != 0xFFFFFFFF {
+      let idx_u: usize = idx
+      let id_idx = idx_u * 4 + 3
+      if id_idx < t.ent.len {
+        let id32 = t.ent[id_idx]
+        let r: i64 = id32
+        return r
+      }
+    }
+  }
+  tok_find_special_exact(t, bytes)
+}
+
+// Parse a `.tiktoken` vocab payload (`<base64_token> <decimal_rank>\n` per line).
+// Returns the number of merge entries loaded.
+fn tok_load_tiktoken(inout t: Tokenizer, data: Slice<u8>) -> usize with { Alloc } {
+  let mut loaded: usize = 0
+  let mut pos: usize = 0
+  while pos < data.len {
+    let line_start = pos
+    while pos < data.len && tok_slice_byte(data, pos) != b'\n' {
+      pos = pos + 1
+    }
+    let mut line_end = pos
+    if pos < data.len && tok_slice_byte(data, pos) == b'\n' {
+      pos = pos + 1
+    }
+    if line_end > line_start && tok_slice_byte(data, line_end - 1) == b'\r' {
+      line_end = line_end - 1
+    }
+    if line_end <= line_start {
+      continue
+    }
+
+    let mut sp = line_start
+    while sp < line_end && tok_slice_byte(data, sp) != b' ' {
+      sp = sp + 1
+    }
+    if sp == line_start || sp + 1 >= line_end {
+      continue
+    }
+
+    let b64_sl = tok_slice_sub(data, line_start, sp)
+    let mut rpos = sp + 1
+    while rpos < line_end && tok_slice_byte(data, rpos) == b' ' {
+      rpos = rpos + 1
+    }
+    let r_start = rpos
+    let mut rank_acc: u64 = 0
+    while rpos < line_end {
+      let ch = tok_slice_byte(data, rpos)
+      if ch < b'0' || ch > b'9' {
+        break
+      }
+      rank_acc = rank_acc * 10 + (ch - b'0')
+      rpos = rpos + 1
+    }
+    if rpos == r_start {
+      continue
+    }
+
+    let decoded = base64_decode(b64_sl)
+    tok_add_merge(inout t, bytes_as_slice(decoded), rank_acc)
+    bytes_free(move decoded)
+    loaded = loaded + 1
+  }
+  loaded
+}
+
+// Register all 256 raw single-byte tokens at ranks 0..255 (handy for tests & custom vocabs).
+fn tok_add_all_single_bytes(inout t: Tokenizer) with { Alloc } {
+  let mut tmp = BufU8::zeros(1)
+  for b in 0..256 {
+    if 0 < tmp.len {
+      tmp[0] = b
+    }
+    tok_add_merge(inout t, tmp.as_slice(), b)
+  }
+  tmp.free()
+}
+
+// ============================================================================
+// Reusable BPE Scratch Buffer & Exact Tiktoken `_byte_pair_merge`
+// ============================================================================
+
+linear struct BpeScratch {
+  pos: Buf<u32>,  // u32[cap]: part start offsets (general fallback path)
+  rank: Buf<u32>,  // u32[cap]: merge rank (general fallback path)
+  tok: Buf<u32>,  // u32[cap]: token ID (general fallback path)
+  pr: Buf<u64>,  // u64[cap]: packed (rank_u26 << 38) | (pos_u12 << 26) | tok_u26 (fast path!)
+}
+
+fn bpe_scratch_new(cap: usize) -> BpeScratch with { Alloc } {
+  let mut c: usize = 64
+  while c < cap { c = c * 2 }
+  BpeScratch {
+    pos: BufU32::zeros(c),
+    rank: BufU32::zeros(c),
+    tok: BufU32::zeros(c),
+    pr: BufU64::zeros(c),
+  }
+}
+
+fn bpe_scratch_ensure(inout sc: BpeScratch, need: usize) with { Alloc } {
+  if need <= sc.pos.len && need <= sc.rank.len && need <= sc.tok.len && need <= sc.pr.len {
+    return
+  }
+  let mut nc = sc.pr.len
+  if nc < 64 { nc = 64 }
+  while nc < need { nc = nc * 2 }
+  sc.pos.resize(nc, 0)
+  sc.rank.resize(nc, 0)
+  sc.tok.resize(nc, 0)
+  sc.pr.resize(nc, 0)
+}
+
+fn bpe_scratch_free(move sc: BpeScratch) with { Alloc } {
+  sc.pos.free()
+  sc.rank.free()
+  sc.tok.free()
+  sc.pr.free()
+  consume(move sc)
+}
+
+fn tok_lookup_pair_rank(t: Tokenizer, piece: Slice<u8>) -> u32 {
+  if piece.len == 2 {
+    let b0: usize = tok_slice_byte(piece, 0)
+    let b1: usize = tok_slice_byte(piece, 1)
+    let pk = (b0 << 8) | b1
+    if pk < t.pair_rank.len {
+      return t.pair_rank[pk]
+    }
+    return 0xFFFFFFFF
+  }
+  tok_ht_find_rank(t, piece)
+}
+
+fn tok_lookup_piece_id(t: Tokenizer, piece: Slice<u8>) -> u32 {
+  if piece.len == 1 {
+    let b: usize = tok_slice_byte(piece, 0)
+    if b < t.single_byte_id.len {
+      return t.single_byte_id[b]
+    }
+    return 0xFFFFFFFF
+  }
+  if t.is_hf == 0 {
+    if piece.len == 2 {
+      let b0: usize = tok_slice_byte(piece, 0)
+      let b1: usize = tok_slice_byte(piece, 1)
+      let pk = (b0 << 8) | b1
+      if pk < t.pair_rank.len {
+        return t.pair_rank[pk]
+      }
+      return 0xFFFFFFFF
+    }
+    return tok_ht_find_rank(t, piece)
+  }
+  let idx = tok_ht_find_entry(t, piece)
+  if idx == 0xFFFFFFFF {
+    return 0xFFFFFFFF
+  }
+  let idx_u: usize = idx
+  let id_idx = idx_u * 4 + 3
+  if id_idx < t.ent.len {
+    return t.ent[id_idx]
+  }
+  0xFFFFFFFF
+}
+
+// Exact official tiktoken `_byte_pair_merge` on `piece` (`piece.len >= 2`).
+// Writes merged boundary offsets into `sc.pos[0 .. parts_len]` (and token IDs into `sc.tok[0 .. parts_len - 1]`
+// when `t.is_hf == 0`) and returns `parts_len`.
+fn bpe_merge_into_scratch(
+  t: Tokenizer,
+  piece: Slice<u8>,
+  inout sc: BpeScratch,
+) -> usize with { Alloc } {
+  let n = piece.len
+  if n < 2 {
+    return n
+  }
+  bpe_scratch_ensure(inout sc, n + 2)
+  let rmax: u32 = 0xFFFFFFFF
+  let mut min_rank: u32 = rmax
+  let mut min_idx: usize = 0
+
+  let nm1 = n - 1
+  let mut b0: usize = tok_slice_byte(piece, 0)
+  let mut i: usize = 0
+  let mut ip1: usize = 1
+  while ip1 < piece.len {
+    let b1: usize = piece[ip1]
+    let pk = (b0 << 8) | b1
+    let mut r: u32 = rmax
+    if pk < t.pair_rank.len {
+      r = t.pair_rank[pk]
+    }
+    if r < min_rank {
+      min_rank = r
+      min_idx = i
+    }
+    if i < sc.pos.len { sc.pos[i] = i }
+    if i < sc.rank.len { sc.rank[i] = r }
+    if i < sc.tok.len && b0 < t.single_byte_id.len {
+      sc.tok[i] = t.single_byte_id[b0]
+    }
+    b0 = b1
+    i = ip1
+    ip1 = ip1 + 1
+  }
+  if nm1 < sc.pos.len { sc.pos[nm1] = nm1 }
+  if nm1 < sc.rank.len { sc.rank[nm1] = rmax }
+  if nm1 < sc.tok.len && b0 < t.single_byte_id.len {
+    sc.tok[nm1] = t.single_byte_id[b0]
+  }
+  if n < sc.pos.len { sc.pos[n] = n }
+  if n < sc.rank.len { sc.rank[n] = rmax }
+
+  let mut parts_len = n + 1
+  while min_rank != rmax {
+    let idx = min_idx
+    if idx < sc.tok.len {
+      sc.tok[idx] = min_rank
+    }
+    // Update rank[idx - 1] and rank[idx] BEFORE removing parts[idx + 1] (matches tiktoken.rs)
+    if idx > 0 {
+      let im1 = idx - 1
+      if idx + 2 < parts_len {
+        let mut s1: usize = 0
+        let mut e1: usize = 0
+        let ip2 = idx + 2
+        if im1 < sc.pos.len { s1 = sc.pos[im1] }
+        if ip2 < sc.pos.len { e1 = sc.pos[ip2] }
+        let mut r1: u32 = rmax
+        if s1 < e1 && e1 <= n {
+          r1 = tok_ht_find_rank(t, piece[s1..e1])
+        }
+        if im1 < sc.rank.len { sc.rank[im1] = r1 }
+      } else {
+        if im1 < sc.rank.len { sc.rank[im1] = rmax }
+      }
+    }
+
+    if idx + 3 < parts_len {
+      let mut s0: usize = 0
+      let mut e0: usize = 0
+      let ip3 = idx + 3
+      if idx < sc.pos.len { s0 = sc.pos[idx] }
+      if ip3 < sc.pos.len { e0 = sc.pos[ip3] }
+      let mut r0: u32 = rmax
+      if s0 < e0 && e0 <= n {
+        r0 = tok_ht_find_rank(t, piece[s0..e0])
+      }
+      if idx < sc.rank.len { sc.rank[idx] = r0 }
+    } else {
+      if idx < sc.rank.len { sc.rank[idx] = rmax }
+    }
+
+    // Remove parts[idx + 1]
+    let new_len = parts_len - 1
+    let mut j = idx + 1
+    while j < new_len {
+      let j1 = j + 1
+      if j < sc.pos.len && j1 < sc.pos.len {
+        sc.pos[j] = sc.pos[j1]
+      }
+      if j < sc.rank.len && j1 < sc.rank.len {
+        sc.rank[j] = sc.rank[j1]
+      }
+      if j < sc.tok.len && j1 < sc.tok.len {
+        sc.tok[j] = sc.tok[j1]
+      }
+      j = j + 1
+    }
+    parts_len = new_len
+
+    // Find next minimum rank (strict `<` for leftmost tie-break)
+    min_rank = rmax
+    min_idx = 0
+    if parts_len > 2 {
+      let pair_count = parts_len - 2
+      let mut k: usize = 0
+      while k < pair_count && k < sc.rank.len {
+        let rk = sc.rank[k]
+        if rk < min_rank {
+          min_rank = rk
+          min_idx = k
+        }
+        k = k + 1
+      }
+    }
+  }
+  parts_len
+}
+
+fn bpe_encode_piece_scratch(
+  t: Tokenizer,
+  piece: Slice<u8>,
+  inout sc: BpeScratch,
+  inout out: VecU32,
+) with { Alloc } {
+  let n = piece.len
+  if n == 0 {
+    return
+  }
+  // O(1) zero-hash fast path for 1-byte piece
+  if n == 1 {
+    let b: usize = piece[0]
+    if b < t.single_byte_id.len {
+      let sid = t.single_byte_id[b]
+      if sid != 0xFFFFFFFF {
+        vec32_push(inout out, sid)
+      }
+    }
+    return
+  }
+
+  // O(1) zero-hash fast path for 2-byte piece (tiktoken)
+  if piece.len == 2 && t.is_hf == 0 {
+    let b0: usize = tok_slice_byte(piece, 0)
+    let b1: usize = tok_slice_byte(piece, 1)
+    let pk = (b0 << 8) | b1
+    if pk < t.pair_rank.len {
+      let pr = t.pair_rank[pk]
+      if pr != 0xFFFFFFFF {
+        vec32_push(inout out, pr)
+        return
+      }
+    }
+    if b0 < t.single_byte_id.len {
+      let s0 = t.single_byte_id[b0]
+      if s0 != 0xFFFFFFFF { vec32_push(inout out, s0) }
+    }
+    if b1 < t.single_byte_id.len {
+      let s1 = t.single_byte_id[b1]
+      if s1 != 0xFFFFFFFF { vec32_push(inout out, s1) }
+    }
+    return
+  }
+
+  // O(1) whole-piece fast path (matches tiktoken `encode_ordinary`)
+  if t.is_hf == 0 {
+    let whole_rank = tok_ht_find_rank(t, piece)
+    if whole_rank != 0xFFFFFFFF {
+      vec32_push(inout out, whole_rank)
+      return
+    }
+  } else {
+    let whole_idx = tok_ht_find_entry(t, piece)
+    if whole_idx != 0xFFFFFFFF {
+      let idx_u: usize = whole_idx
+      let r_idx = idx_u * 4 + 2
+      let id_idx = idx_u * 4 + 3
+      if r_idx < t.ent.len && id_idx < t.ent.len {
+        let erank = t.ent[r_idx]
+        let eid = t.ent[id_idx]
+        if erank != 0xFFFFFFFF {
+          vec32_push(inout out, eid)
+          return
+        }
+      }
+    }
+  }
+
+  let parts_len = bpe_merge_into_scratch(t, piece, inout sc)
+  if t.is_hf == 0 {
+    let mut p: usize = 0
+    while p + 1 < parts_len && p < sc.tok.len {
+      let tid = sc.tok[p]
+      if tid != 0xFFFFFFFF {
+        vec32_push(inout out, tid)
+      }
+      p = p + 1
+    }
+    return
+  }
+  let mut p: usize = 0
+  while p + 1 < parts_len {
+    let p1 = p + 1
+    let mut s: usize = 0
+    let mut e: usize = 0
+    if p < sc.pos.len { s = sc.pos[p] }
+    if p1 < sc.pos.len { e = sc.pos[p1] }
+    let tid = tok_lookup_piece_id(t, tok_slice_sub(piece, s, e))
+    if tid != 0xFFFFFFFF {
+      vec32_push(inout out, tid)
+    }
+    p = p + 1
+  }
+}
+
+fn bpe_merge_piece(t: Tokenizer, piece: Slice<u8>, inout out: VecU32) with { Alloc } {
+  let mut sc = bpe_scratch_new(piece.len + 4)
+  bpe_encode_piece_scratch(t, piece, inout sc, inout out)
+  bpe_scratch_free(move sc)
+}
+
+// Official tiktoken `CoreBPE::encode_single_piece`
+fn core_bpe_encode_single_piece(t: Tokenizer, piece: Slice<u8>) -> VecU32 with { Alloc } {
+  let mut out = vec32_with_cap(piece.len + 4)
+  bpe_merge_piece(t, piece, inout out)
+  out
+}
+
+// Official tiktoken `byte_pair_split`: returns flat (start, end) byte-offset pairs of merged tokens.
+fn core_bpe_byte_pair_split(t: Tokenizer, piece: Slice<u8>) -> VecU32 with { Alloc } {
+  let n = piece.len
+  let mut out = vec32_with_cap(n * 2 + 4)
+  if n == 0 {
+    return out
+  }
+  if n == 1 {
+    vec32_push(inout out, 0)
+    vec32_push(inout out, 1)
+    return out
+  }
+  let mut sc = bpe_scratch_new(n + 2)
+  let parts_len = bpe_merge_into_scratch(t, piece, inout sc)
+  let mut p: usize = 0
+  while p + 1 < parts_len {
+    let p1 = p + 1
+    let mut s: u32 = 0
+    let mut e: u32 = 0
+    if p < sc.pos.len { s = sc.pos[p] }
+    if p1 < sc.pos.len { e = sc.pos[p1] }
+    vec32_push(inout out, s)
+    vec32_push(inout out, e)
+    p = p + 1
+  }
+  bpe_scratch_free(move sc)
+  out
+}
+
+// ============================================================================
+// CoreBPE Encode (Ordinary, Bulk Benchmark, Special) & Decode
+// ============================================================================
+
+fn bpe_next_span(mode: u32, text: Slice<u8>, pos: usize) -> usize {
+  if mode == 2 {
+    return text.len
+  }
+  if mode == 1 {
+    return pretokenize_o200k_next(text, pos)
+  }
+  pretokenize_cl100k_next(text, pos)
+}
+
+// Emit final merged sub-tokens from `sc.pr[0..parts_len]` into `out_buf`.
+// Kept separate from `bpe_merge_emit_packed` so `single_byte_id` and `pair_rank` don't cause register spills in the merge loop!
+fn bpe_emit_merged_pr(
+  t: Tokenizer,
+  piece: Slice<u8>,
+  sc: BpeScratch,
+  parts_len: usize,
+  inout out_buf: Buf<u32>,
+) with { Alloc } {
+  if sc.pr.len == 0 || t.single_byte_id.len == 0 || t.pair_rank.len == 0 {
+    return
+  }
+  let pr_mask = sc.pr.len - 1
+  let sb_mask = t.single_byte_id.len - 1
+  let pair_mask = t.pair_rank.len - 1
+  let n = piece.len
+  let mut p: usize = 0
+  let mut s: usize = 0
+  let out_n = parts_len - 1
+  while p < out_n {
+    let p1 = p + 1
+    let e: usize = sc.pr[p1 & pr_mask] & 0xFFFFFFFF
+    let slen = e - s
+    if slen == 1 {
+      if s < piece.len {
+        let b: usize = piece[s]
+        let tid = t.single_byte_id[b & sb_mask]
+        if tid != 0xFFFFFFFF { out_buf.push(tid) }
+      }
+    } else if slen == 2 {
+      let s_p1 = s + 1
+      if s < piece.len && s_p1 < piece.len {
+        let b0x: usize = piece[s]
+        let b1x: usize = piece[s_p1]
+        let pkx = ((b0x << 8) | b1x) & pair_mask
+        let tid = t.pair_rank[pkx]
+        if tid != 0xFFFFFFFF { out_buf.push(tid) }
+      }
+    } else if s < e && e <= n {
+      let sub = piece[s..e]
+      let mut tid: u32 = 0xFFFFFFFF
+      if slen <= 7 {
+        tid = tok_ht_find_short_slice(t, sub)
+      } else {
+        tid = tok_ht_find_rank_long(t, sub)
+      }
+      if tid != 0xFFFFFFFF { out_buf.push(tid) }
+    }
+    s = e
+    p = p1
+  }
+}
+
+// Fast single-Buf<u64> BPE merge + emit for tiktoken (`is_hf == 0`, `ht_has_escape == 0`, `piece.len >= 4`).
+// Packs `(rank_u32 << 32) | pos_u32` directly; uses power-of-2 static masks for `pair_rank` and `sc.pr`.
+fn bpe_merge_emit_packed(
+  t: Tokenizer,
+  piece: Slice<u8>,
+  inout sc: BpeScratch,
+  inout out_buf: Buf<u32>,
+) with { Alloc } {
+  let n = piece.len
+  if n + 2 > sc.pr.len {
+    bpe_scratch_ensure(inout sc, n + 2)
+  }
+  if sc.pr.len == 0 || t.pair_rank.len == 0 {
+    return
+  }
+  let pr_mask = sc.pr.len - 1
+  let pair_mask = t.pair_rank.len - 1
+  let rmax: u64 = 0xFFFFFFFF
+  let mut min_rank: u64 = rmax
+  let mut min_idx: usize = 0
+
+  let mut b0: usize = tok_slice_byte(piece, 0)
+  let mut i: usize = 0
+  let mut ip1: usize = 1
+  while ip1 < piece.len {
+    let b1: usize = piece[ip1]
+    let pk = ((b0 << 8) | b1) & pair_mask
+    let r: u64 = t.pair_rank[pk]
+    if r < min_rank {
+      min_rank = r
+      min_idx = i
+    }
+    let pos_u64: u64 = i
+    sc.pr[i & pr_mask] = (r << 32) | pos_u64
+    b0 = b1
+    i = ip1
+    ip1 = ip1 + 1
+  }
+  // If ZERO adjacent pairs merge, emit all single-byte IDs directly!
+  if min_rank == rmax {
+    if t.single_byte_id.len > 0 {
+      let sb_mask = t.single_byte_id.len - 1
+      let mut p: usize = 0
+      while p < piece.len {
+        let bx: usize = piece[p]
+        let s32 = t.single_byte_id[bx & sb_mask]
+        if s32 != 0xFFFFFFFF { out_buf.push(s32) }
+        p = p + 1
+      }
+    }
+    return
+  }
+
+  let nm1 = n - 1
+  let nm1_u64: u64 = nm1
+  sc.pr[nm1 & pr_mask] = (rmax << 32) | nm1_u64
+  let n_u64: u64 = n
+  sc.pr[n & pr_mask] = (rmax << 32) | n_u64
+
+  let mut parts_len = n + 1
+  while min_rank != rmax {
+    let idx = min_idx
+
+    // Update rank[idx - 1]
+    if idx > 0 {
+      let im1 = idx - 1
+      let vm1 = sc.pr[im1 & pr_mask]
+      let s1: usize = vm1 & 0xFFFFFFFF
+      let mut r1: u64 = rmax
+      let ip2 = idx + 2
+      if ip2 < parts_len {
+        let e1: usize = sc.pr[ip2 & pr_mask] & 0xFFFFFFFF
+        if s1 < e1 && e1 <= n {
+          let sub = piece[s1..e1]
+          if e1 - s1 <= 7 {
+            r1 = tok_ht_find_short_slice(t, sub)
+          } else {
+            r1 = tok_ht_find_rank_long(t, sub)
+          }
+        }
+      }
+      sc.pr[im1 & pr_mask] = (r1 << 32) | (vm1 & 0xFFFFFFFF)
+    }
+
+    // Update rank[idx]
+    let v0 = sc.pr[idx & pr_mask]
+    let s0: usize = v0 & 0xFFFFFFFF
+    let mut r0: u64 = rmax
+    let ip3 = idx + 3
+    if ip3 < parts_len {
+      let e0: usize = sc.pr[ip3 & pr_mask] & 0xFFFFFFFF
+      if s0 < e0 && e0 <= n {
+        let sub = piece[s0..e0]
+        if e0 - s0 <= 7 {
+          r0 = tok_ht_find_short_slice(t, sub)
+        } else {
+          r0 = tok_ht_find_rank_long(t, sub)
+        }
+      }
+    }
+    sc.pr[idx & pr_mask] = (r0 << 32) | (v0 & 0xFFFFFFFF)
+
+    // Single-array shift-remove of parts[idx + 1] (zero bounds checks!)
+    let new_len = parts_len - 1
+    let mut j = idx + 1
+    while j < new_len {
+      let j1 = j + 1
+      sc.pr[j & pr_mask] = sc.pr[j1 & pr_mask]
+      j = j1
+    }
+    parts_len = new_len
+
+    // Find next minimum rank (strict `<` for leftmost tie-break, zero bounds checks!)
+    min_rank = rmax
+    min_idx = 0
+    if parts_len > 2 {
+      let pair_count = parts_len - 2
+      let mut k: usize = 0
+      while k < pair_count {
+        let rk = sc.pr[k & pr_mask] >> 32
+        if rk < min_rank {
+          min_rank = rk
+          min_idx = k
+        }
+        k = k + 1
+      }
+    }
+  }
+
+  bpe_emit_merged_pr(t, piece, sc, parts_len, inout out_buf)
+}
+
+// Dedicated fast loop for cl100k_base tiktoken encoding (`pretok_mode == 0 && is_hf == 0 && ht_has_escape == 0`).
+fn core_bpe_encode_cl100k_fast(
+  t: Tokenizer,
+  text: Slice<u8>,
+  inout sc: BpeScratch,
+  inout out_buf: Buf<u32>,
+) with { Alloc } {
+  if t.single_byte_id.len == 0 || t.pair_rank.len == 0 {
+    return
+  }
+  let sb_mask = t.single_byte_id.len - 1
+  let pair_mask = t.pair_rank.len - 1
+  let mut pos: usize = 0
+  let tlen = text.len
+  while pos < tlen {
+    let mut end = pretokenize_cl100k_ascii_tbl(text, pos, t.ascii_cls.as_slice())
+    if end == 0 {
+      end = pretokenize_cl100k_utf8_slow(text, pos)
+    }
+    if end <= tlen && pos < end {
+      let n = end - pos
+      if n == 1 {
+        let b: usize = text[pos]
+        let sid = t.single_byte_id[b & sb_mask]
+        if sid != 0xFFFFFFFF {
+          out_buf.push(sid)
+        }
+      } else if n == 2 {
+        let b0: usize = text[pos]
+        let p1 = pos + 1
+        let mut b1: usize = 0
+        if p1 < text.len { b1 = text[p1] }
+        let pr = t.pair_rank[((b0 << 8) | b1) & pair_mask]
+        if pr != 0xFFFFFFFF {
+          out_buf.push(pr)
+        } else {
+          let s0 = t.single_byte_id[b0 & sb_mask]
+          if s0 != 0xFFFFFFFF { out_buf.push(s0) }
+          let s1 = t.single_byte_id[b1 & sb_mask]
+          if s1 != 0xFFFFFFFF { out_buf.push(s1) }
+        }
+      } else if n == 3 {
+        let b0: usize = text[pos]
+        let p1 = pos + 1
+        let p2 = pos + 2
+        let mut b1: usize = 0
+        let mut b2: usize = 0
+        if p1 < text.len { b1 = text[p1] }
+        if p2 < text.len { b2 = text[p2] }
+        let b0_u: u64 = b0
+        let b1_u: u64 = b1
+        let b2_u: u64 = b2
+        let tag3: u64 = (b0_u << 24) | (b1_u << 16) | (b2_u << 8) | 3
+        let whole_rank = tok_ht_find_short(t, tag3)
+        if whole_rank != 0xFFFFFFFF {
+          out_buf.push(whole_rank)
+        } else {
+          // Exact O(1) BPE for 3-byte whole-miss: only 2 pairs (b0,b1) and (b1,b2) can merge!
+          let r0 = t.pair_rank[((b0 << 8) | b1) & pair_mask]
+          let r1 = t.pair_rank[((b1 << 8) | b2) & pair_mask]
+          if r0 == 0xFFFFFFFF && r1 == 0xFFFFFFFF {
+            let s0 = t.single_byte_id[b0 & sb_mask]
+            if s0 != 0xFFFFFFFF { out_buf.push(s0) }
+            let s1 = t.single_byte_id[b1 & sb_mask]
+            if s1 != 0xFFFFFFFF { out_buf.push(s1) }
+            let s2 = t.single_byte_id[b2 & sb_mask]
+            if s2 != 0xFFFFFFFF { out_buf.push(s2) }
+          } else if r0 <= r1 {
+            out_buf.push(r0)
+            let s2 = t.single_byte_id[b2 & sb_mask]
+            if s2 != 0xFFFFFFFF { out_buf.push(s2) }
+          } else {
+            let s0 = t.single_byte_id[b0 & sb_mask]
+            if s0 != 0xFFFFFFFF { out_buf.push(s0) }
+            out_buf.push(r1)
+          }
+        }
+      } else {
+        let piece = text[pos..end]
+        let mut whole_rank: u32 = 0xFFFFFFFF
+        if n <= 7 {
+          whole_rank = tok_ht_find_short_slice(t, piece)
+        } else {
+          whole_rank = tok_ht_find_rank_long(t, piece)
+        }
+        if whole_rank != 0xFFFFFFFF {
+          out_buf.push(whole_rank)
+        } else {
+          bpe_merge_emit_packed(t, piece, inout sc, inout out_buf)
+        }
+      }
+    }
+    pos = end
+  }
+}
+
+fn core_bpe_encode_ordinary_into_scratch(
+  t: Tokenizer,
+  text: Slice<u8>,
+  inout sc: BpeScratch,
+  inout out: VecU32,
+) with { Alloc } {
+  if text.len == 0 {
+    return
+  }
+  if t.pretok_mode == 2 {
+    bpe_encode_piece_scratch(t, text, inout sc, inout out)
+    return
+  }
+  if t.pretok_mode == 3 {
+    let spans = pretokenize_deepseek(text)
+    let mut si: usize = 0
+    while si + 1 < spans.len {
+      let s: usize = vec32_get(spans, si)
+      let e: usize = vec32_get(spans, si + 1)
+      bpe_encode_piece_scratch(t, tok_slice_sub(text, s, e), inout sc, inout out)
+      si = si + 2
+    }
+    vec32_free(move spans)
+    return
+  }
+  if t.pretok_mode == 0 && t.is_hf == 0 && t.ht_has_escape == 0 {
+    core_bpe_encode_cl100k_fast(t, text, inout sc, inout out.buf)
+    out.len = out.buf.len
+    return
+  }
+  let mut pos: usize = 0
+  while pos < text.len {
+    let end = bpe_next_span(t.pretok_mode, text, pos)
+    bpe_encode_piece_scratch(t, tok_slice_sub(text, pos, end), inout sc, inout out)
+    pos = end
+  }
+}
+
+fn core_bpe_encode_ordinary_into(t: Tokenizer, text: Slice<u8>, inout out: VecU32) with { Alloc } {
+  if text.len == 0 {
+    return
+  }
+  let mut sc = bpe_scratch_new(256)
+  core_bpe_encode_ordinary_into_scratch(t, text, inout sc, inout out)
+  bpe_scratch_free(move sc)
+}
+
+fn tok_encode_ordinary_into(t: Tokenizer, text: Slice<u8>, inout out: VecU32) with { Alloc } {
+  core_bpe_encode_ordinary_into(t, text, inout out)
+}
+
+fn core_bpe_encode_ordinary(t: Tokenizer, text: Slice<u8>) -> VecU32 with { Alloc } {
+  let mut out = vec32_with_cap(text.len / 2 + 16)
+  core_bpe_encode_ordinary_into(t, text, inout out)
+  out
+}
+
+fn tok_encode(t: Tokenizer, text: Slice<u8>) -> VecU32 with { Alloc } {
+  core_bpe_encode_ordinary(t, text)
+}
+
+// Fast zero-output-allocation bulk encode checksum for benchmarks:
+// returns `(token_count << 32) | (fnv1a_32_of_ids & 0xFFFFFFFF)`.
+fn core_bpe_encode_count_and_fnv(t: Tokenizer, text: Slice<u8>) -> u64 with { Alloc } {
+  if text.len == 0 {
+    return 0x84222325
+  }
+  let mut sc = bpe_scratch_new(256)
+  let mut h: u64 = 0xcbf29ce484222325
+  let mut count: u64 = 0
+  if t.pretok_mode == 3 {
+    let spans = pretokenize_deepseek(text)
+    let mut si: usize = 0
+    while si + 1 < spans.len {
+      let sp_s: usize = vec32_get(spans, si)
+      let sp_e: usize = vec32_get(spans, si + 1)
+      let piece = tok_slice_sub(text, sp_s, sp_e)
+      let whole_idx = tok_ht_find_entry(t, piece)
+      let mut handled = false
+      if whole_idx != 0xFFFFFFFF {
+        let idx_u: usize = whole_idx
+        let r_idx = idx_u * 4 + 2
+        let id_idx = idx_u * 4 + 3
+        if r_idx < t.ent.len && id_idx < t.ent.len {
+          let erank = t.ent[r_idx]
+          let eid = t.ent[id_idx]
+          if t.is_hf == 0 || erank != 0xFFFFFFFF {
+            let v: u64 = eid
+            h = (h ^ v) * 0x100000001b3
+            count = count + 1
+            handled = true
+          }
+        }
+      }
+      if !handled {
+        let parts_len = bpe_merge_into_scratch(t, piece, inout sc)
+        let mut p: usize = 0
+        while p + 1 < parts_len {
+          let p1 = p + 1
+          let mut s: usize = 0
+          let mut e: usize = 0
+          if p < sc.pos.len { s = sc.pos[p] }
+          if p1 < sc.pos.len { e = sc.pos[p1] }
+          let tid = tok_lookup_piece_id(t, tok_slice_sub(piece, s, e))
+          if tid != 0xFFFFFFFF {
+            let v: u64 = tid
+            h = (h ^ v) * 0x100000001b3
+            count = count + 1
+          }
+          p = p + 1
+        }
+      }
+      si = si + 2
+    }
+    vec32_free(move spans)
+    bpe_scratch_free(move sc)
+    return (count << 32) | (h & 0xFFFFFFFF)
+  }
+  let mut pos: usize = 0
+  while pos < text.len {
+    let end = bpe_next_span(t.pretok_mode, text, pos)
+    let n = end - pos
+    if n == 1 {
+      let b: usize = text[pos]
+      if b < t.single_byte_id.len {
+        let sid = t.single_byte_id[b]
+        if sid != 0xFFFFFFFF {
+          let v: u64 = sid
+          h = (h ^ v) * 0x100000001b3
+          count = count + 1
+        }
+      }
+    } else {
+      let piece = tok_slice_sub(text, pos, end)
+      let whole_idx = tok_ht_find_entry(t, piece)
+      let mut handled = false
+      if whole_idx != 0xFFFFFFFF {
+        let idx_u: usize = whole_idx
+        let r_idx = idx_u * 4 + 2
+        let id_idx = idx_u * 4 + 3
+        if r_idx < t.ent.len && id_idx < t.ent.len {
+          let erank = t.ent[r_idx]
+          let eid = t.ent[id_idx]
+          if t.is_hf == 0 || erank != 0xFFFFFFFF {
+            let v: u64 = eid
+            h = (h ^ v) * 0x100000001b3
+            count = count + 1
+            handled = true
+          }
+        }
+      }
+      if !handled {
+        let parts_len = bpe_merge_into_scratch(t, piece, inout sc)
+        let mut p: usize = 0
+        while p + 1 < parts_len {
+          let p1 = p + 1
+          let mut s: usize = 0
+          let mut e: usize = 0
+          if p < sc.pos.len { s = sc.pos[p] }
+          if p1 < sc.pos.len { e = sc.pos[p1] }
+          let tid = tok_lookup_piece_id(t, tok_slice_sub(piece, s, e))
+          if tid != 0xFFFFFFFF {
+            let v: u64 = tid
+            h = (h ^ v) * 0x100000001b3
+            count = count + 1
+          }
+          p = p + 1
+        }
+      }
+    }
+    pos = end
+  }
+  bpe_scratch_free(move sc)
+  (count << 32) | (h & 0xFFFFFFFF)
+}
+
+struct SpecialHit {
+  matched: bool,
+  len: usize,
+  id: u32,
+}
+
+fn tok_match_special_at(t: Tokenizer, text: Slice<u8>, pos: usize) -> SpecialHit {
+  if pos >= text.len {
+    return SpecialHit { matched: false, len: 0, id: 0 }
+  }
+  let b0 = text[pos]
+  if !tok_spec_mask_has(t, b0) {
+    return SpecialHit { matched: false, len: 0, id: 0 }
+  }
+  let mut best_len: usize = 0
+  let mut best_id: u32 = 0
+  let rem = text.len - pos
+  let mut k: usize = 0
+  while k < t.special_count {
+    let sbase = k * 3
+    let sb1 = sbase + 1
+    let sb2 = sbase + 2
+    if sbase >= t.spec_ent.len || sb1 >= t.spec_ent.len || sb2 >= t.spec_ent.len {
+      break
+    }
+    let slen: usize = t.spec_ent[sb1]
+    if slen > best_len && slen <= rem {
+      let soff: usize = t.spec_ent[sbase]
+      if slice_eq(t.spec_bytes.slice(soff, soff + slen), tok_slice_sub(text, pos, pos + slen)) {
+        best_len = slen
+        best_id = t.spec_ent[sb2]
+      }
+    }
+    k = k + 1
+  }
+  SpecialHit { matched: best_len > 0, len: best_len, id: best_id }
+}
+
+fn core_bpe_encode_with_special(t: Tokenizer, text: Slice<u8>) -> VecU32 with { Alloc } {
+  if t.special_count == 0 {
+    return core_bpe_encode_ordinary(t, text)
+  }
+  let mut out = vec32_with_cap(text.len / 3 + 16)
+  let mut sc = bpe_scratch_new(256)
+  let mut seg_start: usize = 0
+  let mut pos: usize = 0
+  while pos < text.len {
+    if tok_spec_mask_has(t, text[pos]) {
+      let hit = tok_match_special_at(t, text, pos)
+      if hit.matched {
+        if pos > seg_start {
+          core_bpe_encode_ordinary_into_scratch(t, tok_slice_sub(text, seg_start, pos), inout sc, inout out)
+        }
+        vec32_push(inout out, hit.id)
+        pos = pos + hit.len
+        seg_start = pos
+        continue
+      }
+    }
+    pos = pos + 1
+  }
+  if seg_start < text.len {
+    core_bpe_encode_ordinary_into_scratch(t, tok_slice_sub(text, seg_start, text.len), inout sc, inout out)
+  }
+  bpe_scratch_free(move sc)
+  out
+}
+
+fn tok_encode_with_special(t: Tokenizer, text: Slice<u8>) -> VecU32 with { Alloc } {
+  core_bpe_encode_with_special(t, text)
+}
+
+// Official tiktoken `CoreBPE::decode_single_token_bytes`: zero-copy slice into vocab arena (or "").
+fn core_bpe_decode_single_token_bytes(t: Tokenizer, tok_id: u32) -> Slice<u8> {
+  let idx = tok_dec_find_entry(t, tok_id)
+  if idx == 0xFFFFFFFF {
+    return ""
+  }
+  let idx_u: usize = idx
+  let base = idx_u * 4
+  let b1 = base + 1
+  if base >= t.ent.len || b1 >= t.ent.len {
+    return ""
+  }
+  let off: usize = t.ent[base]
+  let len: usize = t.ent[b1]
+  if len == 0 || off + len > t.vocab.len {
+    return ""
+  }
+  t.vocab.slice(off, off + len)
+}
+
+// Official tiktoken `CoreBPE::decode_bytes`
+fn core_bpe_decode_bytes(t: Tokenizer, tokens: VecU32) -> Bytes with { Alloc } {
+  let mut out = bytes_with_cap(tokens.len * 4 + 16)
+  for i in 0..tokens.len {
+    let tid = vec32_get(tokens, i)
+    let piece = core_bpe_decode_single_token_bytes(t, tid)
+    if piece.len > 0 {
+      bytes_extend(inout out, piece)
+    }
+  }
+  out
+}
+
+fn tok_decode(t: Tokenizer, ids: VecU32) -> Bytes with { Alloc } {
+  core_bpe_decode_bytes(t, ids)
+}
+
+// ============================================================================
+// HuggingFace `ByteLevel` `tokenizer.json` Loader (`tok_load_hf_json`)
+// ============================================================================
+
+fn hf_parse_added_tokens(inout t: Tokenizer, json: Slice<u8>, arr_pos: usize) -> bool with { Alloc } {
+  let mut i = json_skip_ws(json, arr_pos)
+  if i >= json.len || tok_slice_byte(json, i) != b'[' {
+    return false
+  }
+  i = json_skip_ws(json, i + 1)
+  let mut key_buf = bytes_with_cap(32)
+  let mut content_buf = bytes_with_cap(64)
+  while i < json.len && tok_slice_byte(json, i) != b']' {
+    if tok_slice_byte(json, i) == b'{' {
+      let mut j = json_skip_ws(json, i + 1)
+      let mut has_id = false
+      let mut tok_id: u64 = 0
+      let mut has_content = false
+      bytes_clear(inout content_buf)
+      while j < json.len && tok_slice_byte(json, j) != b'}' {
+        if tok_slice_byte(json, j) != b'"' {
+          j = hf_skip_value(json, j)
+        } else {
+          let qe = json_scan_string_end(json, j)
+          if qe >= json.len { break }
+          bytes_clear(inout key_buf)
+          let _u = hf_unescape_json_string(json, j, qe, inout key_buf)
+          let ks = bytes_as_slice(key_buf)
+          j = json_skip_ws(json, qe + 1)
+          if j < json.len && tok_slice_byte(json, j) == b':' {
+            j = json_skip_ws(json, j + 1)
+          }
+          if slice_eq(ks, "id") {
+            let num = json_parse_u64(json, j)
+            if num.ok {
+              has_id = true
+              tok_id = num.val
+              j = num.next_pos
+            } else {
+              j = hf_skip_value(json, j)
+            }
+          } else if slice_eq(ks, "content") && j < json.len && tok_slice_byte(json, j) == b'"' {
+            let cqe = json_scan_string_end(json, j)
+            if cqe >= json.len { break }
+            bytes_clear(inout content_buf)
+            if hf_unescape_json_string(json, j, cqe, inout content_buf) {
+              has_content = true
+            }
+            j = cqe + 1
+          } else {
+            j = hf_skip_value(json, j)
+          }
+        }
+        j = json_skip_ws(json, j)
+        if j < json.len && tok_slice_byte(json, j) == b',' {
+          j = json_skip_ws(json, j + 1)
+        }
+      }
+      if has_id && has_content && content_buf.len > 0 {
+        let tid32: u32 = tok_id
+        tok_add_special(inout t, bytes_as_slice(content_buf), tid32)
+      }
+      if j < json.len && tok_slice_byte(json, j) == b'}' {
+        i = j + 1
+      } else {
+        break
+      }
+    } else {
+      i = hf_skip_value(json, i)
+    }
+    i = json_skip_ws(json, i)
+    if i < json.len && tok_slice_byte(json, i) == b',' {
+      i = json_skip_ws(json, i + 1)
+    }
+  }
+  bytes_free(move key_buf)
+  bytes_free(move content_buf)
+  true
+}
+
+fn hf_parse_pre_tokenizer(inout t: Tokenizer, json: Slice<u8>, obj_pos: usize) with { Alloc } {
+  let mut i = json_skip_ws(json, obj_pos)
+  if i >= json.len || tok_slice_byte(json, i) != b'{' {
+    return
+  }
+  i = json_skip_ws(json, i + 1)
+  let mut key_buf = bytes_with_cap(32)
+  let mut val_buf = bytes_with_cap(32)
+  let mut is_bytelevel = false
+  let mut is_sequence = false
+  let mut has_use_regex = false
+  let mut use_regex = true
+  let mut pretoks_pos: usize = json.len
+  while i < json.len && tok_slice_byte(json, i) != b'}' {
+    if tok_slice_byte(json, i) != b'"' {
+      break
+    }
+    let qe = json_scan_string_end(json, i)
+    if qe >= json.len { break }
+    bytes_clear(inout key_buf)
+    let _u = hf_unescape_json_string(json, i, qe, inout key_buf)
+    let ks = bytes_as_slice(key_buf)
+    i = json_skip_ws(json, qe + 1)
+    if i < json.len && tok_slice_byte(json, i) == b':' {
+      i = json_skip_ws(json, i + 1)
+    }
+    if slice_eq(ks, "type") && i < json.len && tok_slice_byte(json, i) == b'"' {
+      let vqe = json_scan_string_end(json, i)
+      if vqe >= json.len { break }
+      bytes_clear(inout val_buf)
+      let _vu = hf_unescape_json_string(json, i, vqe, inout val_buf)
+      let vsl = bytes_as_slice(val_buf)
+      if slice_eq(vsl, "ByteLevel") {
+        is_bytelevel = true
+      } else if slice_eq(vsl, "Sequence") {
+        is_sequence = true
+      }
+      i = vqe + 1
+    } else if slice_eq(ks, "use_regex") {
+      if i + 5 <= json.len && slice_eq(tok_slice_sub(json, i, i + 5), "false") {
+        has_use_regex = true
+        use_regex = false
+        i = i + 5
+      } else if i + 4 <= json.len && slice_eq(tok_slice_sub(json, i, i + 4), "true") {
+        has_use_regex = true
+        use_regex = true
+        i = i + 4
+      } else {
+        i = hf_skip_value(json, i)
+      }
+    } else if slice_eq(ks, "pretokenizers") && i < json.len && tok_slice_byte(json, i) == b'[' {
+      pretoks_pos = i
+      i = hf_skip_value(json, i)
+    } else {
+      i = hf_skip_value(json, i)
+    }
+    i = json_skip_ws(json, i)
+    if i < json.len && tok_slice_byte(json, i) == b',' {
+      i = json_skip_ws(json, i + 1)
+    }
+  }
+  if is_bytelevel && has_use_regex && !use_regex {
+    t.pretok_mode = 2
+  } else if is_sequence && pretoks_pos < json.len {
+    // Inspect `Sequence.pretokenizers` for DeepSeek's 3-stage Split + ByteLevel pipeline.
+    let mut split_count: usize = 0
+    let mut has_digits_stage = false
+    let mut has_cjk_stage = false
+    let mut has_bytelevel_stage = false
+    let mut j = json_skip_ws(json, pretoks_pos + 1)
+    let mut sub_key = bytes_with_cap(32)
+    let mut sub_val = bytes_with_cap(256)
+    while j < json.len && tok_slice_byte(json, j) != b']' {
+      if tok_slice_byte(json, j) == b'{' {
+        let mut k = json_skip_ws(json, j + 1)
+        let mut stage_is_split = false
+        while k < json.len && tok_slice_byte(json, k) != b'}' {
+          if tok_slice_byte(json, k) != b'"' {
+            k = hf_skip_value(json, k)
+          } else {
+            let sqe = json_scan_string_end(json, k)
+            if sqe >= json.len { break }
+            bytes_clear(inout sub_key)
+            let _su = hf_unescape_json_string(json, k, sqe, inout sub_key)
+            let sks = bytes_as_slice(sub_key)
+            k = json_skip_ws(json, sqe + 1)
+            if k < json.len && tok_slice_byte(json, k) == b':' {
+              k = json_skip_ws(json, k + 1)
+            }
+            if slice_eq(sks, "type") && k < json.len && tok_slice_byte(json, k) == b'"' {
+              let tqe = json_scan_string_end(json, k)
+              if tqe >= json.len { break }
+              bytes_clear(inout sub_val)
+              let _tu = hf_unescape_json_string(json, k, tqe, inout sub_val)
+              let tv = bytes_as_slice(sub_val)
+              if slice_eq(tv, "Split") {
+                stage_is_split = true
+                split_count = split_count + 1
+              } else if slice_eq(tv, "ByteLevel") {
+                has_bytelevel_stage = true
+              }
+              k = tqe + 1
+            } else if slice_eq(sks, "pattern") && k < json.len && tok_slice_byte(json, k) == b'{' {
+              let pat_end = hf_skip_value(json, k)
+              let pat_sl = tok_slice_sub(json, k, pat_end)
+              let rpos = json_find_key_value(pat_sl, "Regex")
+              if rpos < pat_sl.len && tok_slice_byte(pat_sl, rpos) == b'"' {
+                let rqe = json_scan_string_end(pat_sl, rpos)
+                if rqe < pat_sl.len {
+                  bytes_clear(inout sub_val)
+                  let _ru = hf_unescape_json_string(pat_sl, rpos, rqe, inout sub_val)
+                  let rsl = bytes_as_slice(sub_val)
+                  if slice_eq(rsl, "\\p{N}{1,3}") {
+                    has_digits_stage = true
+                  } else if str_contains(rsl, "一") || str_contains(rsl, "぀") {
+                    has_cjk_stage = true
+                  }
+                }
+              }
+              k = pat_end
+            } else {
+              k = hf_skip_value(json, k)
+            }
+          }
+          k = json_skip_ws(json, k)
+          if k < json.len && tok_slice_byte(json, k) == b',' {
+            k = json_skip_ws(json, k + 1)
+          }
+        }
+        let _ = stage_is_split
+        if k < json.len && tok_slice_byte(json, k) == b'}' {
+          j = k + 1
+        } else {
+          break
+        }
+      } else {
+        j = hf_skip_value(json, j)
+      }
+      j = json_skip_ws(json, j)
+      if j < json.len && tok_slice_byte(json, j) == b',' {
+        j = json_skip_ws(json, j + 1)
+      }
+    }
+    bytes_free(move sub_key)
+    bytes_free(move sub_val)
+    if split_count >= 3 && has_digits_stage && has_cjk_stage {
+      t.pretok_mode = 3
+    } else if split_count == 0 && has_bytelevel_stage {
+      t.pretok_mode = 2
+    }
+  }
+  bytes_free(move key_buf)
+  bytes_free(move val_buf)
+}
+
+fn hf_parse_model_vocab(inout t: Tokenizer, json: Slice<u8>, obj_pos: usize) -> bool with { Alloc } {
+  let mut i = json_skip_ws(json, obj_pos)
+  if i >= json.len || tok_slice_byte(json, i) != b'{' {
+    return false
+  }
+  i = json_skip_ws(json, i + 1)
+  let mut key_utf8 = bytes_with_cap(64)
+  let mut raw_bytes = bytes_with_cap(64)
+  let mut count: usize = 0
+  while i < json.len && tok_slice_byte(json, i) != b'}' {
+    if tok_slice_byte(json, i) != b'"' {
+      bytes_free(move key_utf8)
+      bytes_free(move raw_bytes)
+      return false
+    }
+    let qe = json_scan_string_end(json, i)
+    if qe >= json.len {
+      bytes_free(move key_utf8)
+      bytes_free(move raw_bytes)
+      return false
+    }
+    bytes_clear(inout key_utf8)
+    if !hf_unescape_json_string(json, i, qe, inout key_utf8) {
+      bytes_free(move key_utf8)
+      bytes_free(move raw_bytes)
+      return false
+    }
+    i = json_skip_ws(json, qe + 1)
+    if i >= json.len || tok_slice_byte(json, i) != b':' {
+      bytes_free(move key_utf8)
+      bytes_free(move raw_bytes)
+      return false
+    }
+    let num = json_parse_u64(json, i + 1)
+    if !num.ok {
+      bytes_free(move key_utf8)
+      bytes_free(move raw_bytes)
+      return false
+    }
+    i = num.next_pos
+
+    let key_sl = bytes_as_slice(key_utf8)
+    // Skip entries already registered via `added_tokens`
+    if tok_find_special_exact(t, key_sl) == (0 - 1) {
+      bytes_clear(inout raw_bytes)
+      gpt2_decode_bytelevel(key_sl, inout raw_bytes)
+      let tid32: u32 = num.val
+      // Merge rank starts as RANK_MAX (assigned sequentially by `model.merges`)
+      tok_add_vocab_entry(inout t, bytes_as_slice(raw_bytes), 0xFFFFFFFF, tid32)
+      count = count + 1
+    }
+
+    i = json_skip_ws(json, i)
+    if i < json.len && tok_slice_byte(json, i) == b',' {
+      i = json_skip_ws(json, i + 1)
+    }
+  }
+  bytes_free(move key_utf8)
+  bytes_free(move raw_bytes)
+  count > 0
+}
+
+fn hf_apply_merge_rank(inout t: Tokenizer, merged_bytes: Slice<u8>, merge_rank: u32) with { Alloc } {
+  if merged_bytes.len == 0 {
+    return
+  }
+  if merge_rank != 0xFFFFFFFF && merge_rank > t.max_rank {
+    t.max_rank = merge_rank
+  }
+  if merged_bytes.len == 2 {
+    let b0: usize = tok_slice_byte(merged_bytes, 0)
+    let b1: usize = tok_slice_byte(merged_bytes, 1)
+    let pk = (b0 << 8) | b1
+    if pk < t.pair_rank.len {
+      t.pair_rank[pk] = merge_rank
+    }
+  }
+  let slot = tok_ht_find_slot(t, merged_bytes)
+  if slot < t.ht_vals.len {
+    let s21 = slot * 2 + 1
+    if s21 < t.ht_slots.len {
+      let old_meta = t.ht_slots[s21]
+      let r64: u64 = merge_rank
+      t.ht_slots[s21] = (old_meta & 0xFFFFFFFF00000000) | (r64 & 0xFFFFFFFF)
+    }
+    let idx_u: usize = t.ht_vals[slot]
+    let r_idx = idx_u * 4 + 2
+    if r_idx < t.ent.len {
+      t.ent[r_idx] = merge_rank
+    }
+  } else {
+    tok_add_vocab_entry(inout t, merged_bytes, merge_rank, merge_rank)
+  }
+}
+
+fn hf_parse_model_merges(inout t: Tokenizer, json: Slice<u8>, arr_pos: usize) with { Alloc } {
+  let mut i = json_skip_ws(json, arr_pos)
+  if i >= json.len || tok_slice_byte(json, i) != b'[' {
+    return
+  }
+  i = json_skip_ws(json, i + 1)
+  let mut str_buf = bytes_with_cap(64)
+  let mut merged_raw = bytes_with_cap(64)
+  let mut merge_rank: u32 = 0
+  while i < json.len && tok_slice_byte(json, i) != b']' {
+    let c = tok_slice_byte(json, i)
+    if c == b'"' {
+      // String merge format: "first second"
+      let qe = json_scan_string_end(json, i)
+      if qe >= json.len { break }
+      bytes_clear(inout str_buf)
+      let ok = hf_unescape_json_string(json, i, qe, inout str_buf)
+      i = qe + 1
+      if ok && str_buf.len > 0 {
+        let sl = bytes_as_slice(str_buf)
+        let sp = slice_find_byte(sl, b' ', 0)
+        if sp > 0 && sp + 1 < sl.len {
+          bytes_clear(inout merged_raw)
+          gpt2_decode_bytelevel(tok_slice_sub(sl, 0, sp), inout merged_raw)
+          gpt2_decode_bytelevel(tok_slice_sub(sl, sp + 1, sl.len), inout merged_raw)
+          hf_apply_merge_rank(inout t, bytes_as_slice(merged_raw), merge_rank)
+          merge_rank = merge_rank + 1
+        }
+      }
+    } else if c == b'[' {
+      // Array merge format: ["first", "second"]
+      let mut j = json_skip_ws(json, i + 1)
+      bytes_clear(inout merged_raw)
+      let mut got_parts: usize = 0
+      while j < json.len && tok_slice_byte(json, j) != b']' {
+        if tok_slice_byte(json, j) == b'"' {
+          let qe = json_scan_string_end(json, j)
+          if qe >= json.len { break }
+          bytes_clear(inout str_buf)
+          if hf_unescape_json_string(json, j, qe, inout str_buf) {
+            gpt2_decode_bytelevel(bytes_as_slice(str_buf), inout merged_raw)
+            got_parts = got_parts + 1
+          }
+          j = qe + 1
+        } else {
+          j = hf_skip_value(json, j)
+        }
+        j = json_skip_ws(json, j)
+        if j < json.len && tok_slice_byte(json, j) == b',' {
+          j = json_skip_ws(json, j + 1)
+        }
+      }
+      if got_parts == 2 && merged_raw.len > 0 {
+        hf_apply_merge_rank(inout t, bytes_as_slice(merged_raw), merge_rank)
+        merge_rank = merge_rank + 1
+      }
+      if j < json.len && tok_slice_byte(json, j) == b']' {
+        i = j + 1
+      } else {
+        break
+      }
+    } else {
+      i = hf_skip_value(json, i)
+    }
+    i = json_skip_ws(json, i)
+    if i < json.len && tok_slice_byte(json, i) == b',' {
+      i = json_skip_ws(json, i + 1)
+    }
+  }
+  bytes_free(move str_buf)
+  bytes_free(move merged_raw)
+}
+
+// Parse a HuggingFace `ByteLevel` `tokenizer.json` payload into `t`.
+// Loads `added_tokens`, `pre_tokenizer` (`use_regex` flag), `model.vocab` (decoding GPT-2
+// ByteLevel Unicode characters back to raw bytes), and `model.merges` (sequential merge ranks).
+fn tok_load_hf_json(inout t: Tokenizer, json: Slice<u8>) -> bool with { Alloc } {
+  let mut i = json_skip_ws(json, 0)
+  if i >= json.len || tok_slice_byte(json, i) != b'{' {
+    return false
+  }
+  i = json_skip_ws(json, i + 1)
+
+  let mut added_pos: usize = json.len
+  let mut pretok_pos: usize = json.len
+  let mut model_pos: usize = json.len
+  let mut key_buf = bytes_with_cap(32)
+
+  while i < json.len && tok_slice_byte(json, i) != b'}' {
+    if tok_slice_byte(json, i) != b'"' {
+      bytes_free(move key_buf)
+      return false
+    }
+    let qe = json_scan_string_end(json, i)
+    if qe >= json.len {
+      bytes_free(move key_buf)
+      return false
+    }
+    bytes_clear(inout key_buf)
+    let _u = hf_unescape_json_string(json, i, qe, inout key_buf)
+    let ks = bytes_as_slice(key_buf)
+    i = json_skip_ws(json, qe + 1)
+    if i >= json.len || tok_slice_byte(json, i) != b':' {
+      bytes_free(move key_buf)
+      return false
+    }
+    let val_pos = json_skip_ws(json, i + 1)
+    if slice_eq(ks, "added_tokens") {
+      added_pos = val_pos
+    } else if slice_eq(ks, "pre_tokenizer") {
+      pretok_pos = val_pos
+    } else if slice_eq(ks, "model") {
+      model_pos = val_pos
+    }
+    i = hf_skip_value(json, val_pos)
+    i = json_skip_ws(json, i)
+    if i < json.len && tok_slice_byte(json, i) == b',' {
+      i = json_skip_ws(json, i + 1)
+    }
+  }
+
+  if model_pos >= json.len || tok_slice_byte(json, model_pos) != b'{' {
+    bytes_free(move key_buf)
+    return false
+  }
+
+  // 1. Register `added_tokens` first so `model.vocab` can skip them cleanly
+  if added_pos < json.len && tok_slice_byte(json, added_pos) == b'[' {
+    let _ok_at = hf_parse_added_tokens(inout t, json, added_pos)
+  }
+
+  // 2. Inspect `pre_tokenizer` (`ByteLevel` with `use_regex: false` -> whole-segment mode)
+  if pretok_pos < json.len && tok_slice_byte(json, pretok_pos) == b'{' {
+    hf_parse_pre_tokenizer(inout t, json, pretok_pos)
+  }
+
+  // 3. Locate `model.vocab` and `model.merges` inside `model`
+  let mut vocab_pos: usize = json.len
+  let mut merges_pos: usize = json.len
+  let mut mi = json_skip_ws(json, model_pos + 1)
+  while mi < json.len && tok_slice_byte(json, mi) != b'}' {
+    if tok_slice_byte(json, mi) != b'"' {
+      bytes_free(move key_buf)
+      return false
+    }
+    let qe = json_scan_string_end(json, mi)
+    if qe >= json.len {
+      bytes_free(move key_buf)
+      return false
+    }
+    bytes_clear(inout key_buf)
+    let _u = hf_unescape_json_string(json, mi, qe, inout key_buf)
+    let ks = bytes_as_slice(key_buf)
+    mi = json_skip_ws(json, qe + 1)
+    if mi >= json.len || tok_slice_byte(json, mi) != b':' {
+      bytes_free(move key_buf)
+      return false
+    }
+    let vp = json_skip_ws(json, mi + 1)
+    if slice_eq(ks, "vocab") {
+      vocab_pos = vp
+    } else if slice_eq(ks, "merges") {
+      merges_pos = vp
+    }
+    mi = hf_skip_value(json, vp)
+    mi = json_skip_ws(json, mi)
+    if mi < json.len && tok_slice_byte(json, mi) == b',' {
+      mi = json_skip_ws(json, mi + 1)
+    }
+  }
+  bytes_free(move key_buf)
+
+  if vocab_pos >= json.len {
+    return false
+  }
+  t.is_hf = 1
+  if !hf_parse_model_vocab(inout t, json, vocab_pos) {
+    return false
+  }
+  if merges_pos < json.len && tok_slice_byte(json, merges_pos) == b'[' {
+    hf_parse_model_merges(inout t, json, merges_pos)
+  }
+  true
+}

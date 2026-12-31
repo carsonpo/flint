@@ -1,0 +1,8 @@
+fn stale() -> usize with { Alloc } {
+  let mut b = Buf<u8>::new()
+  let view = b.as_slice()
+  b.push(1)
+  let n = view.len
+  b.free()
+  n
+}

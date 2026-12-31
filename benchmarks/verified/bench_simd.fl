@@ -1,0 +1,42 @@
+// Time of each proven SIMD kernel on text that has no match, so each call reads all bytes.
+// Prints 6 numbers (ns per 1,000 calls) for each length: is_ascii, find_byte, find_any2, count_byte,
+// utf8_ascii (UTF-8 validation of ASCII text), utf8_mixed (the same for text with 2- and 3-byte characters).
+// A seventh number keeps the results in use.
+
+use "std/mem.fl"
+use "../../examples/verified_simd_kernels.fl"
+
+fn main() with { Alloc, Clock, Fs } {
+  let mut lens: [4]usize = [31, 256, 4096, 65536]
+  for li in 0..4 {
+    let n = lens[li]
+    let mut buf = BufU8::zeros(n)
+    for i in 0..buf.len { buf[i] = (97 + (i % 20)) as u8 }
+    // "caf" + U+00E9 + U+6F22 + U+5B57 + " ", again and again. ASCII fills the end.
+    let mut mixed = BufU8::zeros(n)
+    let unit: [12]u8 = [99, 97, 102, 0xC3, 0xA9, 0xE6, 0xBC, 0xA2, 0xE5, 0xAD, 0x97, 32]
+    let whole = n - n % 12
+    for i in 0..mixed.len { mixed[i] = if i < whole { unit[i % 12] } else { 97 } }
+    let reps: u64 = 400000000 / (n as u64 + 200) + 1
+    let mut sink: u64 = 0
+    for kernel in 0..6 {
+      let t0 = Clock.now_ns()
+      for r in 0..reps {
+        // Change one byte, so that the compiler cannot reuse the result.
+        if 0 < buf.len { buf[0] = (97 + (r & 1)) as u8 }
+        if 0 < mixed.len { mixed[0] = (97 + (r & 1)) as u8 }
+        if kernel == 0 { sink = sink + simd_is_ascii_movemask(buf.as_slice()) }
+        if kernel == 1 { sink = sink + simd_find_byte(buf.as_slice(), 34) as u64 }
+        if kernel == 2 { sink = sink + simd_find_any2(buf.as_slice(), 34, 92) as u64 }
+        if kernel == 3 { sink = sink + simd_count_byte(buf.as_slice(), 101) as u64 }
+        if kernel == 4 { sink = sink + simd_utf8_ascii_skip_validate(buf.as_slice()) as u64 }
+        if kernel == 5 { sink = sink + simd_utf8_ascii_skip_validate(mixed.as_slice()) as u64 }
+      }
+      let t1 = Clock.now_ns()
+      Fs.print_u64((t1 - t0) * 1000 / reps)
+    }
+    Fs.print_u64(sink)
+    buf.free()
+    mixed.free()
+  }
+}

@@ -1,0 +1,15 @@
+// Negative control: moving a borrowed parameter MUST fail with F220!
+
+linear struct Token {
+  id: u64,
+}
+
+@destructor
+fn drop_tok(move t: Token) {
+  let _ = t.id
+  consume(move t)
+}
+
+fn bad_borrow_move(tok: Token) {
+  drop_tok(move tok)
+}

@@ -1,0 +1,17 @@
+[package]
+name = "flint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+[dependencies]
+flint-core = { path = "../flint-core" }
+flint-syntax = { path = "../flint-syntax" }
+flint-check = { path = "../flint-check" }
+flint-proof = { path = "../flint-proof" }
+flint-ir = { path = "../flint-ir" }
+flint-arm64 = { path = "../flint-arm64" }
+flint-x86_64 = { path = "../flint-x86_64" }
+flint-wasm = { path = "../flint-wasm" }
+[lints]
+workspace = true

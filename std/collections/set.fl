@@ -1,0 +1,907 @@
+// std/collections/set.fl — Generic `Set<K>` (SipHash-1-3 DoS-safe), `FastSet<K>` (wyhash),
+// plus owned byte-arena `StrSet` and `FastStrSet` for `Slice<u8>` / `StrBuf.as_slice()`.
+// Separate control bytes (`0 = empty`, `1 = occupied`, `2 = tombstone`) allow ANY key including `0`.
+// Zero `Unsafe`, zero `@trusted`, works across ARM64, x86-64, and WASM32.
+
+fn set_pow2_cap(req: usize) -> usize {
+  let mut c: usize = 16
+  while c < req {
+    c = c * 2
+  }
+  c
+}
+
+fn set_str_key_eq(arena: Slice<u8>, off: usize, klen: usize, k: Slice<u8>) -> bool {
+  if klen != k.len {
+    return false
+  }
+  if off > arena.len || klen > arena.len - off {
+    return false
+  }
+  for i in 0..klen {
+    let ai = off + i
+    if ai >= arena.len || i >= k.len {
+      return false
+    }
+    if arena[ai] != k[i] {
+      return false
+    }
+  }
+  true
+}
+
+// ============================================================================
+// `Set<K>` — Keyed SipHash-1-3 DoS-resistant hash set
+// ============================================================================
+
+pub linear struct Set<K> {
+  ctrl: Buf<u8>,
+  keys: Buf<K>,
+  len: usize,
+  used: usize,
+  cap: usize,
+  k0: u64,
+  k1: u64,
+}
+
+impl<K> Set<K> {
+  pub fn with_keys(cap: usize, k0: u64, k1: u64) -> Set<K> with { Alloc } {
+    let c = set_pow2_cap(cap)
+    Set {
+      ctrl: Buf<u8>::zeros(c),
+      keys: Buf<K>::zeros(c),
+      len: 0,
+      used: 0,
+      cap: c,
+      k0: k0,
+      k1: k1,
+    }
+  }
+
+  pub fn with_cap(cap: usize) -> Set<K> with { Alloc } {
+    Set::<K>::with_keys(cap, 0x243f6a8885a308d3, 0x13198a2e03707344)
+  }
+
+  pub fn new() -> Set<K> with { Alloc } {
+    Set::<K>::with_cap(16)
+  }
+
+  pub fn len(self) -> usize {
+    self.len
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.len == 0
+  }
+
+  fn rehash(inout self, target_cap: usize) with { Alloc } {
+    let new_cap = set_pow2_cap(target_cap)
+    let mut new_ctrl = Buf<u8>::zeros(new_cap)
+    let mut new_keys = Buf<K>::zeros(new_cap)
+    if new_ctrl.len == 0 {
+      new_ctrl.free()
+      new_keys.free()
+      return
+    }
+    let mask = new_ctrl.len - 1
+    let mut new_len: usize = 0
+    for i in 0..self.ctrl.len {
+      if self.ctrl[i] == 1 && i < self.keys.len {
+        let k = self.keys[i]
+        let mut slot: usize = (sip_hash_of(k, self.k0, self.k1) as usize) & mask
+        let mut steps: usize = 0
+        while steps < new_ctrl.len {
+          if new_ctrl[slot] == 0 {
+            new_ctrl[slot] = 1
+            if slot < new_keys.len {
+              new_keys[slot] = k
+            }
+            new_len = new_len + 1
+            break
+          }
+          slot = (slot + 1) & mask
+          steps = steps + 1
+        }
+      }
+    }
+    self.ctrl.free()
+    self.keys.free()
+    self.ctrl = new_ctrl
+    self.keys = new_keys
+    self.len = new_len
+    self.used = new_len
+    self.cap = new_cap
+  }
+
+  pub fn insert(inout self, k: K) -> bool with { Alloc } {
+    if (self.used + 1) * 10 >= self.cap * 7 {
+      let cur_cap = self.cap
+      let next_cap = if self.len * 10 >= cur_cap * 5 { cur_cap * 2 } else { cur_cap }
+      self.rehash(next_cap)
+    }
+    if self.ctrl.len == 0 {
+      return false
+    }
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (sip_hash_of(k, self.k0, self.k1) as usize) & mask
+    let mut first_tomb: usize = n
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        let dst = if first_tomb < n { first_tomb } else { slot }
+        if dst < self.ctrl.len {
+          if self.ctrl[dst] == 0 {
+            self.used = self.used + 1
+          }
+          self.ctrl[dst] = 1
+        }
+        if dst < self.keys.len {
+          self.keys[dst] = k
+        }
+        self.len = self.len + 1
+        return true
+      }
+      if c == 1 {
+        if slot < self.keys.len && eq(self.keys[slot], k) {
+          return false
+        }
+      } else if first_tomb == n {
+        first_tomb = slot
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    if first_tomb < n && first_tomb < self.ctrl.len {
+      self.ctrl[first_tomb] = 1
+      if first_tomb < self.keys.len {
+        self.keys[first_tomb] = k
+      }
+      self.len = self.len + 1
+      return true
+    }
+    false
+  }
+
+  pub fn contains(self, k: K) -> bool {
+    if self.len == 0 || self.ctrl.len == 0 {
+      return false
+    }
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (sip_hash_of(k, self.k0, self.k1) as usize) & mask
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        return false
+      }
+      if c == 1 && slot < self.keys.len && eq(self.keys[slot], k) {
+        return true
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn remove(inout self, k: K) -> bool {
+    if self.len == 0 || self.ctrl.len == 0 {
+      return false
+    }
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (sip_hash_of(k, self.k0, self.k1) as usize) & mask
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        return false
+      }
+      if c == 1 && slot < self.keys.len && eq(self.keys[slot], k) {
+        self.ctrl[slot] = 2
+        self.len = self.len - 1
+        return true
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn clear(inout self) {
+    for i in 0..self.ctrl.len {
+      self.ctrl[i] = 0
+    }
+    self.len = 0
+    self.used = 0
+  }
+
+  pub fn to_buf(self) -> Buf<K> with { Alloc } {
+    let cap = if self.len > 0 { self.len } else { 8 }
+    let mut out = Buf<K>::with_cap(cap)
+    for i in 0..self.ctrl.len {
+      if self.ctrl[i] == 1 && i < self.keys.len {
+        out.push(self.keys[i])
+      }
+    }
+    out
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.ctrl.free()
+    self.keys.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.ctrl.free()
+    self.keys.free()
+    consume(move self)
+  }
+}
+
+// ============================================================================
+// `FastSet<K>` — Fast wyhash hash set for trusted internal data
+// ============================================================================
+
+pub linear struct FastSet<K> {
+  ctrl: Buf<u8>,
+  keys: Buf<K>,
+  len: usize,
+  used: usize,
+  cap: usize,
+}
+
+impl<K> FastSet<K> {
+  pub fn with_cap(cap: usize) -> FastSet<K> with { Alloc } {
+    let c = set_pow2_cap(cap)
+    FastSet {
+      ctrl: Buf<u8>::zeros(c),
+      keys: Buf<K>::zeros(c),
+      len: 0,
+      used: 0,
+      cap: c,
+    }
+  }
+
+  pub fn new() -> FastSet<K> with { Alloc } {
+    FastSet::<K>::with_cap(16)
+  }
+
+  pub fn len(self) -> usize {
+    self.len
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.len == 0
+  }
+
+  fn rehash(inout self, target_cap: usize) with { Alloc } {
+    let new_cap = set_pow2_cap(target_cap)
+    let mut new_ctrl = Buf<u8>::zeros(new_cap)
+    let mut new_keys = Buf<K>::zeros(new_cap)
+    if new_ctrl.len == 0 {
+      new_ctrl.free()
+      new_keys.free()
+      return
+    }
+    let mask = new_ctrl.len - 1
+    let mut new_len: usize = 0
+    for i in 0..self.ctrl.len {
+      if self.ctrl[i] == 1 && i < self.keys.len {
+        let k = self.keys[i]
+        let mut slot: usize = (fast_hash_of(k) as usize) & mask
+        let mut steps: usize = 0
+        while steps < new_ctrl.len {
+          if new_ctrl[slot] == 0 {
+            new_ctrl[slot] = 1
+            if slot < new_keys.len {
+              new_keys[slot] = k
+            }
+            new_len = new_len + 1
+            break
+          }
+          slot = (slot + 1) & mask
+          steps = steps + 1
+        }
+      }
+    }
+    self.ctrl.free()
+    self.keys.free()
+    self.ctrl = new_ctrl
+    self.keys = new_keys
+    self.len = new_len
+    self.used = new_len
+    self.cap = new_cap
+  }
+
+  pub fn insert(inout self, k: K) -> bool with { Alloc } {
+    if (self.used + 1) * 10 >= self.cap * 7 {
+      let cur_cap = self.cap
+      let next_cap = if self.len * 10 >= cur_cap * 5 { cur_cap * 2 } else { cur_cap }
+      self.rehash(next_cap)
+    }
+    if self.ctrl.len == 0 {
+      return false
+    }
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (fast_hash_of(k) as usize) & mask
+    let mut first_tomb: usize = n
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        let dst = if first_tomb < n { first_tomb } else { slot }
+        if dst < self.ctrl.len {
+          if self.ctrl[dst] == 0 {
+            self.used = self.used + 1
+          }
+          self.ctrl[dst] = 1
+        }
+        if dst < self.keys.len {
+          self.keys[dst] = k
+        }
+        self.len = self.len + 1
+        return true
+      }
+      if c == 1 {
+        if slot < self.keys.len && eq(self.keys[slot], k) {
+          return false
+        }
+      } else if first_tomb == n {
+        first_tomb = slot
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    if first_tomb < n && first_tomb < self.ctrl.len {
+      self.ctrl[first_tomb] = 1
+      if first_tomb < self.keys.len {
+        self.keys[first_tomb] = k
+      }
+      self.len = self.len + 1
+      return true
+    }
+    false
+  }
+
+  pub fn contains(self, k: K) -> bool {
+    if self.len == 0 || self.ctrl.len == 0 {
+      return false
+    }
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (fast_hash_of(k) as usize) & mask
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        return false
+      }
+      if c == 1 && slot < self.keys.len && eq(self.keys[slot], k) {
+        return true
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn remove(inout self, k: K) -> bool {
+    if self.len == 0 || self.ctrl.len == 0 {
+      return false
+    }
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (fast_hash_of(k) as usize) & mask
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        return false
+      }
+      if c == 1 && slot < self.keys.len && eq(self.keys[slot], k) {
+        self.ctrl[slot] = 2
+        self.len = self.len - 1
+        return true
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn clear(inout self) {
+    for i in 0..self.ctrl.len {
+      self.ctrl[i] = 0
+    }
+    self.len = 0
+    self.used = 0
+  }
+
+  pub fn to_buf(self) -> Buf<K> with { Alloc } {
+    let cap = if self.len > 0 { self.len } else { 8 }
+    let mut out = Buf<K>::with_cap(cap)
+    for i in 0..self.ctrl.len {
+      if self.ctrl[i] == 1 && i < self.keys.len {
+        out.push(self.keys[i])
+      }
+    }
+    out
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.ctrl.free()
+    self.keys.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.ctrl.free()
+    self.keys.free()
+    consume(move self)
+  }
+}
+
+// ============================================================================
+// Owned Byte-Arena `StrSet` (SipHash-1-3) & `FastStrSet` (wyhash)
+// ============================================================================
+
+pub linear struct StrSet {
+  ctrl: Buf<u8>,
+  hashes: Buf<u64>,
+  key_offs: Buf<usize>,
+  key_lens: Buf<usize>,
+  key_bytes: Buf<u8>,
+  len: usize,
+  used: usize,
+  cap: usize,
+  k0: u64,
+  k1: u64,
+}
+
+impl StrSet {
+  pub fn with_keys(cap: usize, k0: u64, k1: u64) -> StrSet with { Alloc } {
+    let c = set_pow2_cap(cap)
+    StrSet {
+      ctrl: Buf<u8>::zeros(c),
+      hashes: Buf<u64>::zeros(c),
+      key_offs: Buf<usize>::zeros(c),
+      key_lens: Buf<usize>::zeros(c),
+      key_bytes: Buf<u8>::with_cap(c * 8),
+      len: 0,
+      used: 0,
+      cap: c,
+      k0: k0,
+      k1: k1,
+    }
+  }
+
+  pub fn with_cap(cap: usize) -> StrSet with { Alloc } {
+    StrSet::with_keys(cap, 0x243f6a8885a308d3, 0x13198a2e03707344)
+  }
+
+  pub fn new() -> StrSet with { Alloc } {
+    StrSet::with_cap(16)
+  }
+
+  pub fn len(self) -> usize {
+    self.len
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.len == 0
+  }
+
+  fn rehash(inout self, target_cap: usize) with { Alloc } {
+    let new_cap = set_pow2_cap(target_cap)
+    let mut new_ctrl = Buf<u8>::zeros(new_cap)
+    let mut new_hashes = Buf<u64>::zeros(new_cap)
+    let mut new_offs = Buf<usize>::zeros(new_cap)
+    let mut new_lens = Buf<usize>::zeros(new_cap)
+    let mut new_bytes = Buf<u8>::with_cap(self.key_bytes.len + 16)
+    if new_ctrl.len == 0 {
+      new_ctrl.free()
+      new_hashes.free()
+      new_offs.free()
+      new_lens.free()
+      new_bytes.free()
+      return
+    }
+    let mask = new_ctrl.len - 1
+    let mut new_len: usize = 0
+    for i in 0..self.ctrl.len {
+      if self.ctrl[i] == 1 && i < self.hashes.len && i < self.key_offs.len && i < self.key_lens.len {
+        let h = self.hashes[i]
+        let old_off = self.key_offs[i]
+        let klen = self.key_lens[i]
+        let new_off = new_bytes.len
+        for bi in 0..klen {
+          let src_idx = old_off + bi
+          if src_idx < self.key_bytes.len {
+            new_bytes.push(self.key_bytes[src_idx])
+          }
+        }
+        let mut slot: usize = (h as usize) & mask
+        let mut steps: usize = 0
+        while steps < new_ctrl.len {
+          if new_ctrl[slot] == 0 {
+            new_ctrl[slot] = 1
+            if slot < new_hashes.len { new_hashes[slot] = h }
+            if slot < new_offs.len { new_offs[slot] = new_off }
+            if slot < new_lens.len { new_lens[slot] = klen }
+            new_len = new_len + 1
+            break
+          }
+          slot = (slot + 1) & mask
+          steps = steps + 1
+        }
+      }
+    }
+    self.ctrl.free()
+    self.hashes.free()
+    self.key_offs.free()
+    self.key_lens.free()
+    self.key_bytes.free()
+    self.ctrl = new_ctrl
+    self.hashes = new_hashes
+    self.key_offs = new_offs
+    self.key_lens = new_lens
+    self.key_bytes = new_bytes
+    self.len = new_len
+    self.used = new_len
+    self.cap = new_cap
+  }
+
+  pub fn insert(inout self, k: Slice<u8>) -> bool with { Alloc } {
+    if (self.used + 1) * 10 >= self.cap * 7 {
+      let cur_cap = self.cap
+      let next_cap = if self.len * 10 >= cur_cap * 5 { cur_cap * 2 } else { cur_cap }
+      self.rehash(next_cap)
+    }
+    if self.ctrl.len == 0 {
+      return false
+    }
+    let h = sip_hash_of(k, self.k0, self.k1)
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (h as usize) & mask
+    let mut first_tomb: usize = n
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        let dst = if first_tomb < n { first_tomb } else { slot }
+        let off = self.key_bytes.len
+        self.key_bytes.extend_slice(k)
+        if dst < self.ctrl.len {
+          if self.ctrl[dst] == 0 {
+            self.used = self.used + 1
+          }
+          self.ctrl[dst] = 1
+        }
+        if dst < self.hashes.len { self.hashes[dst] = h }
+        if dst < self.key_offs.len { self.key_offs[dst] = off }
+        if dst < self.key_lens.len { self.key_lens[dst] = k.len }
+        self.len = self.len + 1
+        return true
+      }
+      if c == 1 {
+        if slot < self.hashes.len && self.hashes[slot] == h && slot < self.key_offs.len && slot < self.key_lens.len {
+          if set_str_key_eq(self.key_bytes.as_slice(), self.key_offs[slot], self.key_lens[slot], k) {
+            return false
+          }
+        }
+      } else if first_tomb == n {
+        first_tomb = slot
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn contains(self, k: Slice<u8>) -> bool {
+    if self.len == 0 || self.ctrl.len == 0 {
+      return false
+    }
+    let h = sip_hash_of(k, self.k0, self.k1)
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (h as usize) & mask
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        return false
+      }
+      if c == 1 && slot < self.hashes.len && self.hashes[slot] == h && slot < self.key_offs.len && slot < self.key_lens.len {
+        if set_str_key_eq(self.key_bytes.as_slice(), self.key_offs[slot], self.key_lens[slot], k) {
+          return true
+        }
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn remove(inout self, k: Slice<u8>) -> bool {
+    if self.len == 0 || self.ctrl.len == 0 {
+      return false
+    }
+    let h = sip_hash_of(k, self.k0, self.k1)
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (h as usize) & mask
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        return false
+      }
+      if c == 1 && slot < self.hashes.len && self.hashes[slot] == h && slot < self.key_offs.len && slot < self.key_lens.len {
+        if set_str_key_eq(self.key_bytes.as_slice(), self.key_offs[slot], self.key_lens[slot], k) {
+          self.ctrl[slot] = 2
+          self.len = self.len - 1
+          return true
+        }
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn clear(inout self) {
+    for i in 0..self.ctrl.len {
+      self.ctrl[i] = 0
+    }
+    self.key_bytes.clear()
+    self.len = 0
+    self.used = 0
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.ctrl.free()
+    self.hashes.free()
+    self.key_offs.free()
+    self.key_lens.free()
+    self.key_bytes.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.ctrl.free()
+    self.hashes.free()
+    self.key_offs.free()
+    self.key_lens.free()
+    self.key_bytes.free()
+    consume(move self)
+  }
+}
+
+pub linear struct FastStrSet {
+  ctrl: Buf<u8>,
+  hashes: Buf<u64>,
+  key_offs: Buf<usize>,
+  key_lens: Buf<usize>,
+  key_bytes: Buf<u8>,
+  len: usize,
+  used: usize,
+  cap: usize,
+}
+
+impl FastStrSet {
+  pub fn with_cap(cap: usize) -> FastStrSet with { Alloc } {
+    let c = set_pow2_cap(cap)
+    FastStrSet {
+      ctrl: Buf<u8>::zeros(c),
+      hashes: Buf<u64>::zeros(c),
+      key_offs: Buf<usize>::zeros(c),
+      key_lens: Buf<usize>::zeros(c),
+      key_bytes: Buf<u8>::with_cap(c * 8),
+      len: 0,
+      used: 0,
+      cap: c,
+    }
+  }
+
+  pub fn new() -> FastStrSet with { Alloc } {
+    FastStrSet::with_cap(16)
+  }
+
+  pub fn len(self) -> usize {
+    self.len
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.len == 0
+  }
+
+  fn rehash(inout self, target_cap: usize) with { Alloc } {
+    let new_cap = set_pow2_cap(target_cap)
+    let mut new_ctrl = Buf<u8>::zeros(new_cap)
+    let mut new_hashes = Buf<u64>::zeros(new_cap)
+    let mut new_offs = Buf<usize>::zeros(new_cap)
+    let mut new_lens = Buf<usize>::zeros(new_cap)
+    let mut new_bytes = Buf<u8>::with_cap(self.key_bytes.len + 16)
+    if new_ctrl.len == 0 {
+      new_ctrl.free()
+      new_hashes.free()
+      new_offs.free()
+      new_lens.free()
+      new_bytes.free()
+      return
+    }
+    let mask = new_ctrl.len - 1
+    let mut new_len: usize = 0
+    for i in 0..self.ctrl.len {
+      if self.ctrl[i] == 1 && i < self.hashes.len && i < self.key_offs.len && i < self.key_lens.len {
+        let h = self.hashes[i]
+        let old_off = self.key_offs[i]
+        let klen = self.key_lens[i]
+        let new_off = new_bytes.len
+        for bi in 0..klen {
+          let src_idx = old_off + bi
+          if src_idx < self.key_bytes.len {
+            new_bytes.push(self.key_bytes[src_idx])
+          }
+        }
+        let mut slot: usize = (h as usize) & mask
+        let mut steps: usize = 0
+        while steps < new_ctrl.len {
+          if new_ctrl[slot] == 0 {
+            new_ctrl[slot] = 1
+            if slot < new_hashes.len { new_hashes[slot] = h }
+            if slot < new_offs.len { new_offs[slot] = new_off }
+            if slot < new_lens.len { new_lens[slot] = klen }
+            new_len = new_len + 1
+            break
+          }
+          slot = (slot + 1) & mask
+          steps = steps + 1
+        }
+      }
+    }
+    self.ctrl.free()
+    self.hashes.free()
+    self.key_offs.free()
+    self.key_lens.free()
+    self.key_bytes.free()
+    self.ctrl = new_ctrl
+    self.hashes = new_hashes
+    self.key_offs = new_offs
+    self.key_lens = new_lens
+    self.key_bytes = new_bytes
+    self.len = new_len
+    self.used = new_len
+    self.cap = new_cap
+  }
+
+  pub fn insert(inout self, k: Slice<u8>) -> bool with { Alloc } {
+    if (self.used + 1) * 10 >= self.cap * 7 {
+      let cur_cap = self.cap
+      let next_cap = if self.len * 10 >= cur_cap * 5 { cur_cap * 2 } else { cur_cap }
+      self.rehash(next_cap)
+    }
+    if self.ctrl.len == 0 {
+      return false
+    }
+    let h = fast_hash_of(k)
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (h as usize) & mask
+    let mut first_tomb: usize = n
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        let dst = if first_tomb < n { first_tomb } else { slot }
+        let off = self.key_bytes.len
+        self.key_bytes.extend_slice(k)
+        if dst < self.ctrl.len {
+          if self.ctrl[dst] == 0 {
+            self.used = self.used + 1
+          }
+          self.ctrl[dst] = 1
+        }
+        if dst < self.hashes.len { self.hashes[dst] = h }
+        if dst < self.key_offs.len { self.key_offs[dst] = off }
+        if dst < self.key_lens.len { self.key_lens[dst] = k.len }
+        self.len = self.len + 1
+        return true
+      }
+      if c == 1 {
+        if slot < self.hashes.len && self.hashes[slot] == h && slot < self.key_offs.len && slot < self.key_lens.len {
+          if set_str_key_eq(self.key_bytes.as_slice(), self.key_offs[slot], self.key_lens[slot], k) {
+            return false
+          }
+        }
+      } else if first_tomb == n {
+        first_tomb = slot
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn contains(self, k: Slice<u8>) -> bool {
+    if self.len == 0 || self.ctrl.len == 0 {
+      return false
+    }
+    let h = fast_hash_of(k)
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (h as usize) & mask
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        return false
+      }
+      if c == 1 && slot < self.hashes.len && self.hashes[slot] == h && slot < self.key_offs.len && slot < self.key_lens.len {
+        if set_str_key_eq(self.key_bytes.as_slice(), self.key_offs[slot], self.key_lens[slot], k) {
+          return true
+        }
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn remove(inout self, k: Slice<u8>) -> bool {
+    if self.len == 0 || self.ctrl.len == 0 {
+      return false
+    }
+    let h = fast_hash_of(k)
+    let n = self.ctrl.len
+    let mask = n - 1
+    let mut slot: usize = (h as usize) & mask
+    let mut steps: usize = 0
+    while steps < n {
+      let c = self.ctrl[slot]
+      if c == 0 {
+        return false
+      }
+      if c == 1 && slot < self.hashes.len && self.hashes[slot] == h && slot < self.key_offs.len && slot < self.key_lens.len {
+        if set_str_key_eq(self.key_bytes.as_slice(), self.key_offs[slot], self.key_lens[slot], k) {
+          self.ctrl[slot] = 2
+          self.len = self.len - 1
+          return true
+        }
+      }
+      slot = (slot + 1) & mask
+      steps = steps + 1
+    }
+    false
+  }
+
+  pub fn clear(inout self) {
+    for i in 0..self.ctrl.len {
+      self.ctrl[i] = 0
+    }
+    self.key_bytes.clear()
+    self.len = 0
+    self.used = 0
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.ctrl.free()
+    self.hashes.free()
+    self.key_offs.free()
+    self.key_lens.free()
+    self.key_bytes.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.ctrl.free()
+    self.hashes.free()
+    self.key_offs.free()
+    self.key_lens.free()
+    self.key_bytes.free()
+    consume(move self)
+  }
+}

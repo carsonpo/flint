@@ -1,0 +1,8 @@
+spec fn c(x: u64) -> u64 { (x as i8) as u64 }
+
+fn f(x: u64) -> u64
+  requires x == 200
+  ensures result == c(x)
+{
+  200
+} proof { omega }

@@ -1,0 +1,613 @@
+// std/ws.fl — Pure-Flint RFC 6455 WebSocket Server + Client + RFC 3174 SHA-1 (`0` Unsafe, `0` @trusted).
+
+use "std/net.fl"
+use "std/string.fl"
+use "std/http.fl"
+use "std/base64.fl"
+
+// ---- RFC 3174 Pure-Flint SHA-1 (`0` Unsafe) ----
+
+fn sha1_rotl32(x: u32, n: u32) -> u32 {
+  (x << n) | (x >> (32 - n))
+}
+
+fn sha1_add32(a: u32, b: u32) -> u32 {
+  (((a as u64) + (b as u64)) & 0xFFFF_FFFF) as u32
+}
+
+pub fn sha1_digest_into(data: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let bit_len: u64 = (data.len as u64) * 8
+  let rem = (data.len + 1) % 64
+  let pad_zeros = if rem <= 56 { 56 - rem } else { 120 - rem }
+  let total_len = data.len + 1 + pad_zeros + 8
+
+  let mut msg = BufU8::with_cap(total_len)
+  msg.extend_slice(data)
+  msg.push(0x80)
+  for _ in 0..pad_zeros {
+    msg.push(0)
+  }
+  msg.push(((bit_len >> 56) & 255) as u8)
+  msg.push(((bit_len >> 48) & 255) as u8)
+  msg.push(((bit_len >> 40) & 255) as u8)
+  msg.push(((bit_len >> 32) & 255) as u8)
+  msg.push(((bit_len >> 24) & 255) as u8)
+  msg.push(((bit_len >> 16) & 255) as u8)
+  msg.push(((bit_len >> 8) & 255) as u8)
+  msg.push((bit_len & 255) as u8)
+
+  let mut h0: u32 = 0x67452301
+  let mut h1: u32 = 0xEFCDAB89
+  let mut h2: u32 = 0x98BADCFE
+  let mut h3: u32 = 0x10325476
+  let mut h4: u32 = 0xC3D2E1F0
+
+  let mut w: [80]u32 = [0 as u32; 80]
+  let mut offset: usize = 0
+  while offset + 64 <= msg.len {
+    for i in 0..16 {
+      let b0 = offset + i * 4
+      let b1 = b0 + 1
+      let b2 = b0 + 2
+      let b3 = b0 + 3
+      if b0 < msg.len && b1 < msg.len && b2 < msg.len && b3 < msg.len {
+        let word: u32 = ((msg[b0] as u32) << 24)
+          | ((msg[b1] as u32) << 16)
+          | ((msg[b2] as u32) << 8)
+          | (msg[b3] as u32)
+        if i < 80 {
+          w[i] = word
+        }
+      }
+    }
+    let mut t: usize = 16
+    while t < 80 {
+      let t3 = t - 3
+      let t8 = t - 8
+      let t14 = t - 14
+      let t16 = t - 16
+      if t3 < 80 && t8 < 80 && t14 < 80 && t16 < 80 {
+        w[t] = sha1_rotl32(w[t3] ^ w[t8] ^ w[t14] ^ w[t16], 1)
+      }
+      t = t + 1
+    }
+
+    let mut a = h0
+    let mut b = h1
+    let mut c = h2
+    let mut d = h3
+    let mut e = h4
+
+    for r in 0..80 {
+      let mut f: u32 = 0
+      let mut k: u32 = 0
+      if r < 20 {
+        f = (b & c) | ((b ^ 0xFFFF_FFFF) & d)
+        k = 0x5A827999
+      } else if r < 40 {
+        f = b ^ c ^ d
+        k = 0x6ED9EBA1
+      } else if r < 60 {
+        f = (b & c) | (b & d) | (c & d)
+        k = 0x8F1BBCDC
+      } else {
+        f = b ^ c ^ d
+        k = 0xCA62C1D6
+      }
+      let wr: u32 = if r < 80 { w[r] } else { 0 }
+      let temp = sha1_add32(sha1_add32(sha1_rotl32(a, 5), f), sha1_add32(sha1_add32(e, k), wr))
+      e = d
+      d = c
+      c = sha1_rotl32(b, 30)
+      b = a
+      a = temp
+    }
+
+    h0 = sha1_add32(h0, a)
+    h1 = sha1_add32(h1, b)
+    h2 = sha1_add32(h2, c)
+    h3 = sha1_add32(h3, d)
+    h4 = sha1_add32(h4, e)
+    offset = offset + 64
+  }
+  msg.free()
+
+  out.push(((h0 >> 24) & 255) as u8)
+  out.push(((h0 >> 16) & 255) as u8)
+  out.push(((h0 >> 8) & 255) as u8)
+  out.push((h0 & 255) as u8)
+  out.push(((h1 >> 24) & 255) as u8)
+  out.push(((h1 >> 16) & 255) as u8)
+  out.push(((h1 >> 8) & 255) as u8)
+  out.push((h1 & 255) as u8)
+  out.push(((h2 >> 24) & 255) as u8)
+  out.push(((h2 >> 16) & 255) as u8)
+  out.push(((h2 >> 8) & 255) as u8)
+  out.push((h2 & 255) as u8)
+  out.push(((h3 >> 24) & 255) as u8)
+  out.push(((h3 >> 16) & 255) as u8)
+  out.push(((h3 >> 8) & 255) as u8)
+  out.push((h3 & 255) as u8)
+  out.push(((h4 >> 24) & 255) as u8)
+  out.push(((h4 >> 16) & 255) as u8)
+  out.push(((h4 >> 8) & 255) as u8)
+  out.push((h4 & 255) as u8)
+}
+
+pub fn sha1_digest(data: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut out = BufU8::with_cap(20)
+  sha1_digest_into(data, inout out)
+  let s = StrBuf::from_slice(out.as_slice())
+  out.free()
+  s
+}
+
+// Compute RFC 6455 §1.3 `Sec-WebSocket-Accept = base64(SHA1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`.
+pub fn ws_accept_key(client_key: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut combined = StrBuf::with_cap(client_key.len + 36)
+  combined.push_str(client_key)
+  combined.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+  let mut digest = BufU8::with_cap(20)
+  sha1_digest_into(combined.as_slice(), inout digest)
+  let b64 = base64_encode(digest.as_slice())
+  let out = StrBuf::from_slice(bytes_as_slice(b64))
+  bytes_free(move b64)
+  digest.free()
+  out
+}
+
+// ---- RFC 6455 WebSocket Constants & Types ----
+
+pub const WS_OP_CONT: u8 = 0x0
+pub const WS_OP_TEXT: u8 = 0x1
+pub const WS_OP_BINARY: u8 = 0x2
+pub const WS_OP_CLOSE: u8 = 0x8
+pub const WS_OP_PING: u8 = 0x9
+pub const WS_OP_PONG: u8 = 0xA
+
+pub linear struct WsFrame {
+  fin: bool,
+  opcode: u8,
+  payload: Buf<u8>,
+}
+
+impl WsFrame {
+  pub fn payload_slice(self) -> Slice<u8> {
+    self.payload.as_slice()
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.payload.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.payload.free()
+    consume(move self)
+  }
+}
+
+pub linear struct WsConn {
+  fd: i32,
+  is_client: bool,
+  mask_seed: u32,
+  rx_buf: Buf<u8>,
+  rx_pos: usize,
+  closed: bool,
+}
+
+fn ws_next_mask(inout seed: u32) -> u32 {
+  let mut x = seed
+  if x == 0 {
+    x = 0x6D2B79F5
+  }
+  x = x ^ (x << 13)
+  x = x ^ (x >> 17)
+  x = x ^ (x << 5)
+  seed = x
+  x
+}
+
+impl WsConn {
+  fn read_exact_buffered(inout self, inout out: Buf<u8>, n: usize) -> Result<usize, i32> with { Net, Alloc } {
+    if n == 0 {
+      return Ok(0)
+    }
+    let avail = if self.rx_buf.len > self.rx_pos { self.rx_buf.len - self.rx_pos } else { 0 }
+    let take = if avail < n { avail } else { n }
+    if take > 0 && self.rx_pos + take <= self.rx_buf.len {
+      out.extend_slice(self.rx_buf.slice(self.rx_pos, self.rx_pos + take))
+      self.rx_pos = self.rx_pos + take
+      if self.rx_pos >= self.rx_buf.len {
+        self.rx_buf.clear()
+        self.rx_pos = 0
+      }
+    }
+    if take < n {
+      let rem = n - take
+      let _ = tcp_read_exact(self.fd, inout out, rem)?
+    }
+    Ok(n)
+  }
+
+  pub fn send_frame(inout self, opcode: u8, payload: Slice<u8>) -> Result<usize, i32> with { Net, Alloc } {
+    if self.closed {
+      return Err(-1)
+    }
+    let extra: usize = 16
+    let mut frame = BufU8::with_cap(payload.len + extra)
+    defer { frame.free() }
+
+    // Byte 0: FIN=1 | opcode
+    frame.push(0x80 | (opcode & 0x0F))
+
+    // Byte 1 (+ extended payload length): MASK bit + 7/16/64-bit length
+    let mask_bit: u8 = if self.is_client { 0x80 } else { 0x00 }
+    let plen = payload.len
+    if plen < 126 {
+      frame.push(mask_bit | (plen as u8))
+    } else if plen <= 65535 {
+      frame.push(mask_bit | 126)
+      frame.push(((plen >> 8) & 255) as u8)
+      frame.push((plen & 255) as u8)
+    } else {
+      let len64 = plen as u64
+      frame.push(mask_bit | 127)
+      frame.push(((len64 >> 56) & 255) as u8)
+      frame.push(((len64 >> 48) & 255) as u8)
+      frame.push(((len64 >> 40) & 255) as u8)
+      frame.push(((len64 >> 32) & 255) as u8)
+      frame.push(((len64 >> 24) & 255) as u8)
+      frame.push(((len64 >> 16) & 255) as u8)
+      frame.push(((len64 >> 8) & 255) as u8)
+      frame.push((len64 & 255) as u8)
+    }
+
+    if self.is_client {
+      let mk = ws_next_mask(inout self.mask_seed)
+      let m0: u8 = ((mk >> 24) & 255) as u8
+      let m1: u8 = ((mk >> 16) & 255) as u8
+      let m2: u8 = ((mk >> 8) & 255) as u8
+      let m3: u8 = (mk & 255) as u8
+      frame.push(m0)
+      frame.push(m1)
+      frame.push(m2)
+      frame.push(m3)
+      for i in 0..payload.len {
+        let mod4 = i & 3
+        let mb: u8 = if mod4 == 0 {
+          m0
+        } else if mod4 == 1 {
+          m1
+        } else if mod4 == 2 {
+          m2
+        } else {
+          m3
+        }
+        frame.push(payload[i] ^ mb)
+      }
+    } else {
+      frame.extend_slice(payload)
+    }
+
+    tcp_write_all(self.fd, frame.as_slice())
+  }
+
+  pub fn send_text(inout self, text: Slice<u8>) -> Result<usize, i32> with { Net, Alloc } {
+    self.send_frame(WS_OP_TEXT, text)
+  }
+
+  pub fn send_binary(inout self, data: Slice<u8>) -> Result<usize, i32> with { Net, Alloc } {
+    self.send_frame(WS_OP_BINARY, data)
+  }
+
+  pub fn send_ping(inout self, data: Slice<u8>) -> Result<usize, i32> with { Net, Alloc } {
+    self.send_frame(WS_OP_PING, data)
+  }
+
+  pub fn send_pong(inout self, data: Slice<u8>) -> Result<usize, i32> with { Net, Alloc } {
+    self.send_frame(WS_OP_PONG, data)
+  }
+
+  pub fn send_close(inout self, code: u16, reason: Slice<u8>) -> Result<usize, i32> with { Net, Alloc } {
+    let mut body = BufU8::with_cap(2 + reason.len)
+    defer { body.free() }
+    body.push(((code >> 8) & 255) as u8)
+    body.push((code & 255) as u8)
+    body.extend_slice(reason)
+    self.send_frame(WS_OP_CLOSE, body.as_slice())
+  }
+
+  pub fn recv_frame(inout self) -> Result<WsFrame, i32> with { Net, Alloc } {
+    let mut hdr2 = BufU8::with_cap(2)
+    defer { hdr2.free() }
+    let _ = self.read_exact_buffered(inout hdr2, 2)?
+    let mut b0: u8 = 0
+    let mut b1: u8 = 0
+    if hdr2.len >= 2 {
+      b0 = hdr2[0]
+      b1 = hdr2[1]
+    } else {
+      return Err(-1)
+    }
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0F
+    let masked = (b1 & 0x80) != 0
+    let len7 = (b1 & 0x7F) as u64
+
+    let mut payload_len: u64 = len7
+    if len7 == 126 {
+      let mut ext2 = BufU8::with_cap(2)
+      defer { ext2.free() }
+      let _ = self.read_exact_buffered(inout ext2, 2)?
+      if ext2.len >= 2 {
+        payload_len = ((ext2[0] as u64) << 8) | (ext2[1] as u64)
+      } else {
+        return Err(-1)
+      }
+    } else if len7 == 127 {
+      let mut ext8 = BufU8::with_cap(8)
+      defer { ext8.free() }
+      let _ = self.read_exact_buffered(inout ext8, 8)?
+      if ext8.len >= 8 {
+        payload_len = ((ext8[0] as u64) << 56)
+          | ((ext8[1] as u64) << 48)
+          | ((ext8[2] as u64) << 40)
+          | ((ext8[3] as u64) << 32)
+          | ((ext8[4] as u64) << 24)
+          | ((ext8[5] as u64) << 16)
+          | ((ext8[6] as u64) << 8)
+          | (ext8[7] as u64)
+      } else {
+        return Err(-1)
+      }
+    }
+
+    // Cap single frame at 64 MiB
+    if payload_len > 67108864 {
+      return Err(-1009)
+    }
+
+    let mut m0: u8 = 0
+    let mut m1: u8 = 0
+    let mut m2: u8 = 0
+    let mut m3: u8 = 0
+    if masked {
+      let mut mbuf = BufU8::with_cap(4)
+      defer { mbuf.free() }
+      let _ = self.read_exact_buffered(inout mbuf, 4)?
+      if mbuf.len >= 4 {
+        m0 = mbuf[0]
+        m1 = mbuf[1]
+        m2 = mbuf[2]
+        m3 = mbuf[3]
+      } else {
+        return Err(-1)
+      }
+    }
+
+    let plen = payload_len as usize
+    let mut payload = BufU8::with_cap(plen)
+    match self.read_exact_buffered(inout payload, plen) {
+      Ok(_) => {}
+      Err(e) => {
+        payload.free()
+        return Err(e)
+      }
+    }
+
+    if masked {
+      for i in 0..payload.len {
+        let mod4 = i & 3
+        let mb: u8 = if mod4 == 0 {
+          m0
+        } else if mod4 == 1 {
+          m1
+        } else if mod4 == 2 {
+          m2
+        } else {
+          m3
+        }
+        payload[i] = payload[i] ^ mb
+      }
+    }
+
+    Ok(WsFrame {
+      fin: fin,
+      opcode: opcode,
+      payload: payload,
+    })
+  }
+
+  pub fn close(move self) with { Net, Alloc } {
+    if !self.closed && self.fd >= 0 {
+      let _ = tcp_close(self.fd)
+    }
+    self.rx_buf.free()
+    consume(move self)
+  }
+
+  pub fn drop(move self) with { Net, Alloc } {
+    if !self.closed && self.fd >= 0 {
+      let _ = tcp_close(self.fd)
+    }
+    self.rx_buf.free()
+  }
+}
+
+// ---- RFC 6455 Server & Client Upgrade Handshakes ----
+
+// Complete a WebSocket server handshake given an already-parsed HTTP Upgrade request.
+pub fn ws_accept(fd: i32, req: HttpRequest) -> Result<WsConn, i32> with { Net, Alloc } {
+  let upgrade_ok = match req.header_get("Upgrade") {
+    Some(v) => http_contains_ignore_ascii_case(v, "websocket"),
+    None => false,
+  }
+  if !upgrade_ok {
+    return Err(-400)
+  }
+  let client_key = match req.header_get("Sec-WebSocket-Key") {
+    Some(k) => str_trim(k),
+    None => {
+      return Err(-400)
+    }
+  }
+  if client_key.len == 0 {
+    return Err(-400)
+  }
+
+  let accept = ws_accept_key(client_key)
+  let mut resp = StrBuf::with_cap(192)
+  resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+  resp.push_str(accept.as_slice())
+  resp.push_str("\r\n\r\n")
+
+  let _ = tcp_write_all(fd, resp.as_slice())?
+  let _ = set_tcp_nodelay(fd, true)
+
+  Ok(WsConn {
+    fd: fd,
+    is_client: false,
+    mask_seed: 0x13572468,
+    rx_buf: BufU8::new(),
+    rx_pos: 0,
+    closed: false,
+  })
+}
+
+// Connect to a WebSocket server over TCP and perform RFC 6455 HTTP/1.1 Upgrade handshake.
+pub fn ws_connect(host: Slice<u8>, port: u16, path: Slice<u8>) -> Result<WsConn, i32> with { Net, Ffi, Alloc } {
+  let fd = tcp_connect_host(host, port)?
+  let _ = set_tcp_nodelay(fd, true)
+
+  // Generate 16-byte client nonce & Base64-encode for `Sec-WebSocket-Key`
+  let mut seed: u32 = ((fd as u32) * 2654435761) ^ ((port as u32) * 40503) ^ 0x9E3779B9
+  let mut nonce = BufU8::with_cap(16)
+  for _ in 0..4 {
+    let w = ws_next_mask(inout seed)
+    nonce.push(((w >> 24) & 255) as u8)
+    nonce.push(((w >> 16) & 255) as u8)
+    nonce.push(((w >> 8) & 255) as u8)
+    nonce.push((w & 255) as u8)
+  }
+  let key_bytes = base64_encode(nonce.as_slice())
+  let key_str = StrBuf::from_slice(bytes_as_slice(key_bytes))
+  bytes_free(move key_bytes)
+  nonce.free()
+
+  let expected_accept = ws_accept_key(key_str.as_slice())
+
+  let mut req = StrBuf::with_cap(256)
+  req.push_str("GET ")
+  if path.len == 0 {
+    req.push_byte(b'/')
+  } else {
+    req.push_str(path)
+  }
+  req.push_str(" HTTP/1.1\r\nHost: ")
+  req.push_str(host)
+  if port != 80 {
+    req.push_byte(b':')
+    req.push_u64(port as u64)
+  }
+  req.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+  req.push_str(key_str.as_slice())
+  req.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+
+  match tcp_write_all(fd, req.as_slice()) {
+    Ok(_) => {}
+    Err(e) => {
+      let _ = tcp_close(fd)
+      return Err(e)
+    }
+  }
+
+  // Read handshake response headers; preserve any extra bytes after `\r\n\r\n` in `rx_buf`!
+  let mut raw = BufU8::with_cap(2048)
+  let mut hdr_end: usize = 0
+  while true {
+    hdr_end = http_find_crlfcrlf(raw.as_slice())
+    if hdr_end < raw.len {
+      break
+    }
+    if raw.len >= 16384 {
+      raw.free()
+      let _ = tcp_close(fd)
+      return Err(-431)
+    }
+    let n = match tcp_read_some(fd, inout raw, 2048) {
+      Ok(k) => k,
+      Err(e) => {
+        raw.free()
+        let _ = tcp_close(fd)
+        return Err(e)
+      }
+    }
+    if n == 0 {
+      raw.free()
+      let _ = tcp_close(fd)
+      return Err(-1)
+    }
+  }
+
+  let hdr_block = if hdr_end <= raw.len { raw.slice(0, hdr_end) } else {
+    raw.free()
+    let _ = tcp_close(fd)
+    return Err(-400)
+  }
+
+  // Verify HTTP 101 status
+  let first_crlf = http_find_crlf(hdr_block, 0)
+  let status_line = if first_crlf <= hdr_block.len { hdr_block[0..first_crlf] } else { hdr_block }
+  if !str_contains(status_line, " 101") {
+    raw.free()
+    let _ = tcp_close(fd)
+    return Err(-101)
+  }
+
+  // Verify `Sec-WebSocket-Accept` header matches RFC 6455 §1.3 digest
+  let mut accept_ok = false
+  let mut pos = first_crlf + 2
+  while pos < hdr_block.len {
+    let le = http_find_crlf(hdr_block, pos)
+    let line = if le <= hdr_block.len { hdr_block[pos..le] } else { hdr_block[pos..hdr_block.len] }
+    if line.len > 0 {
+      let colon = str_find(line, ":")
+      if colon < line.len {
+        let k = str_trim(line[0..colon])
+        let v = if colon + 1 <= line.len { str_trim(line[(colon + 1)..line.len]) } else { "" }
+        if http_eq_ignore_ascii_case(k, "Sec-WebSocket-Accept") {
+          if str_eq(v, expected_accept.as_slice()) {
+            accept_ok = true
+          }
+        }
+      }
+    }
+    if le + 2 <= hdr_block.len {
+      pos = le + 2
+    } else {
+      break
+    }
+  }
+
+  if !accept_ok {
+    raw.free()
+    let _ = tcp_close(fd)
+    return Err(-403)
+  }
+
+  let mut rx_buf = BufU8::new()
+  let after_hdr = hdr_end + 4
+  if after_hdr < raw.len {
+    rx_buf.extend_slice(raw.slice(after_hdr, raw.len))
+  }
+  raw.free()
+
+  Ok(WsConn {
+    fd: fd,
+    is_client: true,
+    mask_seed: seed,
+    rx_buf: rx_buf,
+    rx_pos: 0,
+    closed: false,
+  })
+}

@@ -1,0 +1,350 @@
+// examples/canary_desktop_webview.fl
+// Cross-platform Desktop Shell FFI Canary (0 Unsafe, 0 @trusted):
+//   - macOS ARM64 (@cfg(macos)):
+//       Links Cocoa, WebKit, CoreGraphics, and Foundation frameworks; initializes
+//       NSAutoreleasePool + NSApplication.sharedApplication + WKWebViewConfiguration +
+//       WKWebView(1280x720) + NSVisualEffectView(1280x720) via AAPCS64 HFA CGRect
+//       struct-by-value `objc_msgSend`; reads back `frame` CGRect in d0..d3; registers
+//       and invokes a live `extern "C" fn` ObjC delegate class via `objc_allocateClassPair`
+//       + `class_addMethod` + `objc_registerClassPair`; drains pool and exits cleanly
+//       without requiring an interactive GUI session.
+//   - Linux x86-64 (@cfg(linux)):
+//       Exercises the GTK3-style `extern "C" fn` C signal handler callback registration
+//       and SysV AMD64 struct-by-value dispatch pattern without requiring GTK3 installed.
+
+struct CGPoint {
+  x: f64,
+  y: f64,
+}
+
+struct CGSize {
+  width: f64,
+  height: f64,
+}
+
+struct CGRect {
+  origin: CGPoint,
+  size: CGSize,
+}
+
+extern "C" fn puts(s: u64) -> i32 with { Ffi }
+extern "C" fn fflush(stream: u64) -> i32 with { Ffi }
+extern "C" fn exit(code: i32) with { Ffi }
+
+// ============================================================================
+// macOS ARM64 Desktop Shell Canary: Cocoa + WebKit + CoreGraphics + Foundation
+// ============================================================================
+
+@cfg(macos)
+@link(framework = "Cocoa")
+
+@cfg(macos)
+@link(framework = "WebKit")
+
+@cfg(macos)
+@link(framework = "CoreGraphics")
+
+@cfg(macos)
+@link(framework = "Foundation")
+
+@cfg(macos)
+@link(lib = "objc")
+
+@cfg(macos)
+extern "C" fn objc_getClass(name: u64) -> u64 with { Ffi }
+
+@cfg(macos)
+extern "C" fn sel_registerName(name: u64) -> u64 with { Ffi }
+
+@cfg(macos)
+extern "C" fn objc_msgSend(obj: u64, sel: u64) -> u64 with { Ffi }
+
+@cfg(macos)
+extern "C" fn objc_allocateClassPair(superclass: u64, name: u64, extra_bytes: usize) -> u64 with { Ffi }
+
+@cfg(macos)
+extern "C" fn objc_registerClassPair(cls: u64) with { Ffi }
+
+@cfg(macos)
+extern "C" fn class_addMethod(cls: u64, sel: u64, imp: FnPtr, types: u64) -> u8 with { Ffi }
+
+@cfg(macos)
+extern "C" fn CGRectInset(rect: CGRect, dx: f64, dy: f64) -> CGRect with { Ffi }
+
+/// Objective-C delegate callback: `- (long long)webViewDidFinishLoadWithCode:(long long)status`
+@cfg(macos)
+extern "C" fn flint_webview_did_finish(self_obj: u64, sel: u64, status: i64) -> i64 {
+  if self_obj == 0 || sel == 0 {
+    return -1
+  }
+  status * 10 + 1
+}
+
+/// Objective-C HFA CGRect delegate callback: `- (CGRect)contentRectForBounds:(CGRect)bounds`
+@cfg(macos)
+extern "C" fn flint_webview_content_rect(self_obj: u64, sel: u64, bounds: CGRect) -> CGRect {
+  if self_obj == 0 || sel == 0 {
+    return bounds
+  }
+  CGRect {
+    origin: CGPoint { x: bounds.origin.x, y: bounds.origin.y + 32.0 },
+    size: CGSize { width: bounds.size.width, height: bounds.size.height - 32.0 },
+  }
+}
+
+@cfg(macos)
+fn run_desktop_shell_canary() -> u64 with { Ffi, Fs } {
+  let msg_send = Ffi.fn_ptr(objc_msgSend)
+  if msg_send == 0 {
+    return 1
+  }
+  let send0 = msg_send as extern "C" fn(u64, u64) -> u64
+  let send_void0 = msg_send as extern "C" fn(u64, u64)
+  let send_u64_1 = msg_send as extern "C" fn(u64, u64, u64)
+  let send_i64_1 = msg_send as extern "C" fn(u64, u64, i64)
+  let send_init_frame = msg_send as extern "C" fn(u64, u64, CGRect) -> u64
+  let send_init_wv = msg_send as extern "C" fn(u64, u64, CGRect, u64) -> u64
+  let send_get_rect = msg_send as extern "C" fn(u64, u64) -> CGRect
+  let send_delegate_i64 = msg_send as extern "C" fn(u64, u64, i64) -> i64
+  let send_delegate_rect = msg_send as extern "C" fn(u64, u64, CGRect) -> CGRect
+
+  let sel_alloc = sel_registerName(Ffi.slice_ptr("alloc"))
+  let sel_init = sel_registerName(Ffi.slice_ptr("init"))
+  let sel_drain = sel_registerName(Ffi.slice_ptr("drain"))
+  let sel_shared_app = sel_registerName(Ffi.slice_ptr("sharedApplication"))
+  let sel_init_frame = sel_registerName(Ffi.slice_ptr("initWithFrame:"))
+  let sel_init_wv = sel_registerName(Ffi.slice_ptr("initWithFrame:configuration:"))
+  let sel_frame = sel_registerName(Ffi.slice_ptr("frame"))
+  let sel_set_blending = sel_registerName(Ffi.slice_ptr("setBlendingMode:"))
+  let sel_set_state = sel_registerName(Ffi.slice_ptr("setState:"))
+  let sel_set_nav_delegate = sel_registerName(Ffi.slice_ptr("setNavigationDelegate:"))
+
+  // 1. Create NSAutoreleasePool
+  let pool_cls = objc_getClass(Ffi.slice_ptr("NSAutoreleasePool"))
+  if pool_cls == 0 {
+    return 2
+  }
+  let pool = send0(send0(pool_cls, sel_alloc), sel_init)
+  if pool == 0 {
+    return 3
+  }
+
+  // 2. Initialize NSApplication.sharedApplication (headless-safe)
+  let app_cls = objc_getClass(Ffi.slice_ptr("NSApplication"))
+  if app_cls == 0 {
+    send_void0(pool, sel_drain)
+    return 4
+  }
+  let app = send0(app_cls, sel_shared_app)
+  if app == 0 {
+    send_void0(pool, sel_drain)
+    return 5
+  }
+
+  // 3. Instantiate WKWebViewConfiguration + WKWebView with CGRect(0, 0, 1280, 720)
+  let cfg_cls = objc_getClass(Ffi.slice_ptr("WKWebViewConfiguration"))
+  let wv_cls = objc_getClass(Ffi.slice_ptr("WKWebView"))
+  let vev_cls = objc_getClass(Ffi.slice_ptr("NSVisualEffectView"))
+  if cfg_cls == 0 || wv_cls == 0 || vev_cls == 0 {
+    send_void0(pool, sel_drain)
+    return 6
+  }
+
+  let cfg = send0(send0(cfg_cls, sel_alloc), sel_init)
+  if cfg == 0 {
+    send_void0(pool, sel_drain)
+    return 7
+  }
+
+  let target_rect = CGRect {
+    origin: CGPoint { x: 0.0, y: 0.0 },
+    size: CGSize { width: 1280.0, height: 720.0 },
+  }
+
+  let wv_raw = send0(wv_cls, sel_alloc)
+  let wv = send_init_wv(wv_raw, sel_init_wv, target_rect, cfg)
+  if wv == 0 {
+    send_void0(pool, sel_drain)
+    return 8
+  }
+
+  // Read back WKWebView frame via AAPCS64 HFA struct return in d0..d3
+  let wv_frame = send_get_rect(wv, sel_frame)
+  if wv_frame.origin.x != 0.0 || wv_frame.origin.y != 0.0 || wv_frame.size.width != 1280.0 || wv_frame.size.height != 720.0 {
+    send_void0(pool, sel_drain)
+    return 9
+  }
+
+  // 4. Instantiate NSVisualEffectView with CGRect(0, 0, 1280, 720) and verify its frame
+  let vev_raw = send0(vev_cls, sel_alloc)
+  let vev = send_init_frame(vev_raw, sel_init_frame, target_rect)
+  if vev == 0 {
+    send_void0(pool, sel_drain)
+    return 10
+  }
+  // NSVisualEffectBlendingModeBehindWindow = 0, NSVisualEffectStateActive = 1
+  send_i64_1(vev, sel_set_blending, 0)
+  send_i64_1(vev, sel_set_state, 1)
+  let vev_frame = send_get_rect(vev, sel_frame)
+  if vev_frame.size.width != 1280.0 || vev_frame.size.height != 720.0 {
+    send_void0(pool, sel_drain)
+    return 11
+  }
+
+  // Exercise CoreGraphics CGRectInset HFA call directly on the live frame
+  let inset = CGRectInset(wv_frame, 20.0, 10.0)
+  if inset.origin.x != 20.0 || inset.origin.y != 10.0 || inset.size.width != 1240.0 || inset.size.height != 700.0 {
+    send_void0(pool, sel_drain)
+    return 12
+  }
+
+  // 5. Register dynamic ObjC delegate class with live Flint `extern "C" fn` methods
+  let ns_obj_cls = objc_getClass(Ffi.slice_ptr("NSObject"))
+  let del_cls = objc_allocateClassPair(ns_obj_cls, Ffi.slice_ptr("FlintWebViewDelegate"), 0)
+  if del_cls == 0 {
+    send_void0(pool, sel_drain)
+    return 13
+  }
+
+  let sel_did_finish = sel_registerName(Ffi.slice_ptr("webViewDidFinishLoadWithCode:"))
+  let ok1 = class_addMethod(del_cls, sel_did_finish, flint_webview_did_finish, Ffi.slice_ptr("q@:q"))
+
+  let sel_content_rect = sel_registerName(Ffi.slice_ptr("contentRectForBounds:"))
+  let ok2 = class_addMethod(
+    del_cls,
+    sel_content_rect,
+    flint_webview_content_rect,
+    Ffi.slice_ptr("{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}"),
+  )
+  if ok1 != 1 || ok2 != 1 {
+    send_void0(pool, sel_drain)
+    return 14
+  }
+  objc_registerClassPair(del_cls)
+
+  let delegate = send0(send0(del_cls, sel_alloc), sel_init)
+  if delegate == 0 {
+    send_void0(pool, sel_drain)
+    return 15
+  }
+
+  // Attach Flint delegate instance to the live WKWebView
+  send_u64_1(wv, sel_set_nav_delegate, delegate)
+
+  // Invoke scalar + HFA CGRect callbacks through objc_msgSend
+  let cb_result = send_delegate_i64(delegate, sel_did_finish, 200)
+  if cb_result != 2001 {
+    send_void0(pool, sel_drain)
+    return 16
+  }
+
+  let content_rect = send_delegate_rect(delegate, sel_content_rect, wv_frame)
+  if content_rect.origin.x != 0.0 || content_rect.origin.y != 32.0 || content_rect.size.width != 1280.0 || content_rect.size.height != 688.0 {
+    send_void0(pool, sel_drain)
+    return 17
+  }
+
+  // 6. Drain autorelease pool and report verified status
+  send_void0(pool, sel_drain)
+
+  let _ = puts(Ffi.slice_ptr("CANARY_MACOS_DESKTOP_WEBVIEW_OK"))
+  let _ = puts(Ffi.slice_ptr("WKWebView frame: 1280x720"))
+  let _ = puts(Ffi.slice_ptr("NSVisualEffectView frame: 1280x720"))
+  let _ = puts(Ffi.slice_ptr("ObjC delegate callback: 2001"))
+  let _ = fflush(0)
+  Fs.print_u64(cb_result as u64)
+  0
+}
+
+// ============================================================================
+// Linux x86-64 Desktop Shell Canary: GTK3-style `extern "C" fn` Signal Callback
+// ============================================================================
+
+@cfg(linux)
+extern "C" fn qsort(
+  base: u64,
+  nmemb: usize,
+  size: usize,
+  compar: extern "C" fn(u64, u64) -> i32,
+) with { Ffi }
+
+/// GTK3-style signal callback signature: `gboolean on_configure(GtkWidget*, GdkRectangle, gpointer)`
+@cfg(linux)
+extern "C" fn gtk_on_configure_event(widget_id: u64, allocation: CGRect, user_tag: i64) -> i64 {
+  if widget_id == 0 {
+    return -1
+  }
+  let w = allocation.size.width as i64
+  let h = allocation.size.height as i64
+  w * h + user_tag
+}
+
+/// Simulates `g_signal_connect_data` + `g_signal_emit` dispatch using typed C function pointer
+@cfg(linux)
+extern "C" fn gtk_signal_dispatch(
+  widget_id: u64,
+  handler: extern "C" fn(u64, CGRect, i64) -> i64,
+  allocation: CGRect,
+  user_tag: i64,
+) -> i64 with { Ffi } {
+  handler(widget_id, allocation, user_tag)
+}
+
+@cfg(linux)
+extern "C" fn linux_cmp_i64(a: u64, b: u64) -> i32 with { Ffi } {
+  let va = Ffi.read_i64(a)
+  let vb = Ffi.read_i64(b)
+  if va < vb {
+    -1 as i32
+  } else if va > vb {
+    1 as i32
+  } else {
+    0 as i32
+  }
+}
+
+@cfg(linux)
+fn run_desktop_shell_canary() -> u64 with { Alloc, Ffi, Fs } {
+  let frame = CGRect {
+    origin: CGPoint { x: 0.0, y: 0.0 },
+    size: CGSize { width: 1280.0, height: 720.0 },
+  }
+  // 1. Dispatch GTK3-style signal callback with CGRect by-value (SysV AMD64 MEMORY class)
+  let cb_res = gtk_signal_dispatch(0x1001, gtk_on_configure_event, frame, 42)
+  if cb_res != 921642 {
+    return 1
+  }
+
+  // 2. Verify live libc C->Flint callback interop via `qsort`
+  let mut ids = Buf<i64>::new()
+  defer { ids.free() }
+  ids.push(720)
+  ids.push(1280)
+  ids.push(42)
+  ids.push(0)
+  qsort(Ffi.buf_ptr(ids), ids.len, 8, linux_cmp_i64)
+  if ids.len >= 4 {
+    let i0: usize = 0
+    let i1: usize = 1
+    let i2: usize = 2
+    let i3: usize = 3
+    if ids[i0] != 0 || ids[i1] != 42 || ids[i2] != 720 || ids[i3] != 1280 {
+      return 3
+    }
+  } else {
+    return 2
+  }
+
+  let _ = puts(Ffi.slice_ptr("CANARY_LINUX_GTK_CALLBACK_OK"))
+  let _ = puts(Ffi.slice_ptr("GTK-style signal callback: 921642"))
+  let _ = fflush(0)
+  Fs.print_u64(cb_res as u64)
+  0
+}
+
+fn main() with { Alloc, Ffi, Fs } {
+  let rc = run_desktop_shell_canary()
+  if rc != 0 {
+    exit(rc as i32)
+  }
+}

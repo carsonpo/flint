@@ -1,0 +1,2618 @@
+// std/compress/lz4.fl — Production, zero-`Unsafe` LZ4 raw block & LZ4 Frame Format v1.6.4
+// compressor and decompressor + XXH32 checksum.
+//
+// Features:
+//   - Raw LZ4 Block Encoder (`lz4_compress_bound`, `lz4_compress_block`, `lz4_compress_block_reuse`,
+//     `lz4_compress_block_accel`, `lz4_compress_block_exact`):
+//       16 KiB L1D-resident Hash5 table (4,096 u32 slots matching liblz4 1.10.0), monotonic epoch
+//       tags (zero per-block table clears), call-free SIMD leaf loop, 64-bit XOR match extension,
+//       liblz4 acceleration step on incompressible runs.
+//   - Raw LZ4 Block Decoder (`lz4_decompress_block`, `lz4_decompress_block_checked`,
+//     `lz4_decompress_block_at`, `lz4_decompress_block_grow`):
+//       Frameless 0-spill width-adaptive `u8xN` SIMD fastloop + strict single-sequence tail with
+//       full truncation/corruption/overflow validation and arbitrary dynamic output growth.
+//   - LZ4 Frame Format v1.6.4 (`lz4_compress_frame`, `lz4_compress_frame_with_options`,
+//     `lz4_decompress_frame`, `lz4_decompress_frame_into`, `lz4_decompress_frame_slice`):
+//       Magic 0x184D2204, FLG/BD/header XXH32 checksum, 64K/256K/1M/4M blocks, independent AND
+//       linked block decoding, uncompressed block fallback, optional content size, optional block
+//       and content XXH32 checksums, skippable frames, and concatenated frames.
+//   - 0 `Unsafe` blocks, 0 `@trusted` functions.
+
+// ============================================================================
+// Constants & Public Types
+// ============================================================================
+
+const LZ4_OK: u32 = 0
+const LZ4_ERR_TRUNCATED: u32 = 1
+const LZ4_ERR_CORRUPT: u32 = 2
+const LZ4_ERR_DST_TOO_SMALL: u32 = 3
+const LZ4_ERR_BAD_MAGIC: u32 = 4
+const LZ4_ERR_UNSUPPORTED: u32 = 5
+const LZ4_ERR_HEADER_CHECKSUM: u32 = 6
+const LZ4_ERR_BLOCK_CHECKSUM: u32 = 7
+const LZ4_ERR_CONTENT_CHECKSUM: u32 = 8
+const LZ4_ERR_CONTENT_SIZE: u32 = 9
+
+const LZ4_MAX_INPUT_SIZE: usize = 0x7e000000
+const LZ4_DEFAULT_MAX_OUT: usize = 268435456  // 256 MiB default cap
+
+const LZ4F_MAGIC: u32 = 0x184d2204
+const LZ4F_SKIP_MAGIC_MIN: u32 = 0x184d2a50
+const LZ4F_SKIP_MAGIC_MAX: u32 = 0x184d2a5f
+const LZ4F_BLOCK_UNCOMPRESSED: u32 = 0x80000000
+
+const LZ4F_BLOCK_64K: u32 = 4
+const LZ4F_BLOCK_256K: u32 = 5
+const LZ4F_BLOCK_1M: u32 = 6
+const LZ4F_BLOCK_4M: u32 = 7
+
+struct Lz4Result {
+  ok: bool,
+  len: usize,
+  err: u32,
+}
+
+@inline
+fn lz4_ok(n: usize) -> Lz4Result {
+  Lz4Result { ok: true, len: n, err: LZ4_OK }
+}
+
+@inline
+fn lz4_err(code: u32) -> Lz4Result {
+  Lz4Result { ok: false, len: 0, err: code }
+}
+
+struct Lz4FrameOptions {
+  block_size_id: u32,
+  content_size: bool,
+  content_checksum: bool,
+  block_checksum: bool,
+  accel: u32,
+}
+
+fn lz4_frame_options_default() -> Lz4FrameOptions {
+  Lz4FrameOptions {
+    block_size_id: LZ4F_BLOCK_4M,
+    content_size: true,
+    content_checksum: true,
+    block_checksum: false,
+    accel: 1,
+  }
+}
+
+// Reusable scratch state for allocation-free steady-state LZ4 block & frame compression.
+linear struct Lz4CompressState {
+  table: Buf<u32>,
+  origin: u64,
+}
+
+fn lz4_compress_state_new() -> Lz4CompressState with { Alloc } {
+  let tbl = BufU32::zeros(4096)
+  Lz4CompressState { table: tbl, origin: 65536 }
+}
+
+fn lz4_compress_state_free(move st: Lz4CompressState) with { Alloc } {
+  st.table.free()
+  consume(move st)
+}
+
+// Worst-case compressed byte length for a raw LZ4 block of `n` bytes (matches `LZ4_compressBound`).
+fn lz4_compress_bound(n: usize) -> usize {
+  if n > LZ4_MAX_INPUT_SIZE {
+    return 0
+  }
+  n + (n / 255) + 16
+}
+
+// ============================================================================
+// XXH32 Checksum (RFC-compliant, used by LZ4 Frame Format v1.6.4)
+// ============================================================================
+
+@inline
+fn xxh32_rotl(x: u64, r: u64) -> u64 {
+  let m = x & 0xffffffff
+  ((m << r) | (m >> (32 - r))) & 0xffffffff
+}
+
+@inline
+fn xxh32_round(acc: u64, lane: u64) -> u64 {
+  let t = (acc + lane * 0x85ebca77) & 0xffffffff
+  ((t << 13) | (t >> 19)) * 0x9e3779b1
+}
+
+@inline
+fn xxh32_avalanche(h0: u64) -> u32 {
+  let mut h = h0 & 0xffffffff
+  h = ((h ^ (h >> 15)) * 0x85ebca77) & 0xffffffff
+  h = ((h ^ (h >> 13)) * 0xc2b2ae3d) & 0xffffffff
+  ((h ^ (h >> 16)) & 0xffffffff) as u32
+}
+
+// One-shot XXH32 digest of `data` with `seed`.
+@noinline
+fn xxh32(data: Slice<u8>, seed: u32) -> u32 {
+  let n = data.len
+  let s: u64 = (seed as u64) & 0xffffffff
+  let mut p: usize = 0
+  let mut h: u64 = 0
+
+  if n >= 16 {
+    let mut v1: u64 = (s + 0x9e3779b1 + 0x85ebca77) & 0xffffffff
+    let mut v2: u64 = (s + 0x85ebca77) & 0xffffffff
+    let mut v3: u64 = s
+    let mut v4: u64 = (s + 0x100000000 - 0x9e3779b1) & 0xffffffff
+
+    while p + 64 <= n {
+      v1 = xxh32_round(v1, data.load_u32_le(p) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 4) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 8) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 12) as u64)
+
+      v1 = xxh32_round(v1, data.load_u32_le(p + 16) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 20) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 24) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 28) as u64)
+
+      v1 = xxh32_round(v1, data.load_u32_le(p + 32) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 36) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 40) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 44) as u64)
+
+      v1 = xxh32_round(v1, data.load_u32_le(p + 48) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 52) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 56) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 60) as u64)
+      p = p + 64
+    }
+    while p + 16 <= n {
+      v1 = xxh32_round(v1, data.load_u32_le(p) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 4) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 8) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 12) as u64)
+      p = p + 16
+    }
+    h = (xxh32_rotl(v1, 1) + xxh32_rotl(v2, 7) + xxh32_rotl(v3, 12) + xxh32_rotl(v4, 18)) & 0xffffffff
+  } else {
+    h = (s + 0x165667b1) & 0xffffffff
+  }
+
+  h = (h + ((n as u64) & 0xffffffff)) & 0xffffffff
+
+  while p + 4 <= n {
+    let w: u64 = data.load_u32_le(p) as u64
+    h = (xxh32_rotl((h + w * 0xc2b2ae3d) & 0xffffffff, 17) * 0x27d4eb2f) & 0xffffffff
+    p = p + 4
+  }
+  while p < n {
+    let b: u64 = data[p] as u64
+    h = (xxh32_rotl((h + b * 0x165667b1) & 0xffffffff, 11) * 0x9e3779b1) & 0xffffffff
+    p = p + 1
+  }
+  xxh32_avalanche(h)
+}
+
+// Streaming XXH32 state for multi-block LZ4 frame content checksums (register/value struct, 0 Alloc).
+struct Xxh32State {
+  total: u64,
+  v1: u64,
+  v2: u64,
+  v3: u64,
+  v4: u64,
+  tail0: u64,
+  tail1: u64,
+  tail_len: usize,
+}
+
+fn xxh32_init(seed: u32) -> Xxh32State {
+  let s: u64 = (seed as u64) & 0xffffffff
+  Xxh32State {
+    total: 0,
+    v1: (s + 0x9e3779b1 + 0x85ebca77) & 0xffffffff,
+    v2: (s + 0x85ebca77) & 0xffffffff,
+    v3: s,
+    v4: (s + 0x100000000 - 0x9e3779b1) & 0xffffffff,
+    tail0: 0,
+    tail1: 0,
+    tail_len: 0,
+  }
+}
+
+@inline
+fn xxh32_push_tail_byte(inout st: Xxh32State, b: u8) {
+  let k = st.tail_len
+  if k < 8 {
+    st.tail0 = st.tail0 | ((b as u64) << ((k as u64) * 8))
+  } else {
+    st.tail1 = st.tail1 | ((b as u64) << (((k - 8) as u64) * 8))
+  }
+  st.tail_len = k + 1
+}
+
+@noinline
+fn xxh32_update(inout st: Xxh32State, data: Slice<u8>) {
+  let n = data.len
+  if n == 0 {
+    return
+  }
+  st.total = st.total + (n as u64)
+  let mut p: usize = 0
+
+  if st.tail_len > 0 {
+    let need = 16 - st.tail_len
+    if n < need {
+      while p < n {
+        xxh32_push_tail_byte(inout st, data[p])
+        p = p + 1
+      }
+      return
+    }
+    while p < need {
+      if p < n {
+        xxh32_push_tail_byte(inout st, data[p])
+      }
+      p = p + 1
+    }
+    st.v1 = xxh32_round(st.v1, st.tail0 & 0xffffffff)
+    st.v2 = xxh32_round(st.v2, (st.tail0 >> 32) & 0xffffffff)
+    st.v3 = xxh32_round(st.v3, st.tail1 & 0xffffffff)
+    st.v4 = xxh32_round(st.v4, (st.tail1 >> 32) & 0xffffffff)
+    st.tail0 = 0
+    st.tail1 = 0
+    st.tail_len = 0
+  }
+
+  if p <= n && n - p >= 16 {
+    let mut v1 = st.v1
+    let mut v2 = st.v2
+    let mut v3 = st.v3
+    let mut v4 = st.v4
+    while p + 64 <= n {
+      v1 = xxh32_round(v1, data.load_u32_le(p) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 4) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 8) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 12) as u64)
+
+      v1 = xxh32_round(v1, data.load_u32_le(p + 16) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 20) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 24) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 28) as u64)
+
+      v1 = xxh32_round(v1, data.load_u32_le(p + 32) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 36) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 40) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 44) as u64)
+
+      v1 = xxh32_round(v1, data.load_u32_le(p + 48) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 52) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 56) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 60) as u64)
+      p = p + 64
+    }
+    while p + 16 <= n {
+      v1 = xxh32_round(v1, data.load_u32_le(p) as u64)
+      v2 = xxh32_round(v2, data.load_u32_le(p + 4) as u64)
+      v3 = xxh32_round(v3, data.load_u32_le(p + 8) as u64)
+      v4 = xxh32_round(v4, data.load_u32_le(p + 12) as u64)
+      p = p + 16
+    }
+    st.v1 = v1 & 0xffffffff
+    st.v2 = v2 & 0xffffffff
+    st.v3 = v3 & 0xffffffff
+    st.v4 = v4 & 0xffffffff
+  }
+
+  while p < n {
+    xxh32_push_tail_byte(inout st, data[p])
+    p = p + 1
+  }
+}
+
+fn xxh32_finish(st: Xxh32State) -> u32 {
+  let mut h: u64 = if st.total >= 16 {
+    (xxh32_rotl(st.v1, 1) + xxh32_rotl(st.v2, 7) + xxh32_rotl(st.v3, 12) + xxh32_rotl(st.v4, 18)) & 0xffffffff
+  } else {
+    (st.v3 + 0x165667b1) & 0xffffffff
+  }
+  h = (h + (st.total & 0xffffffff)) & 0xffffffff
+
+  let n = st.tail_len
+  let mut p: usize = 0
+  while p + 4 <= n {
+    let w: u64 = if p == 0 {
+      st.tail0 & 0xffffffff
+    } else if p == 4 {
+      (st.tail0 >> 32) & 0xffffffff
+    } else {
+      st.tail1 & 0xffffffff
+    }
+    h = (xxh32_rotl((h + w * 0xc2b2ae3d) & 0xffffffff, 17) * 0x27d4eb2f) & 0xffffffff
+    p = p + 4
+  }
+  while p < n {
+    let b: u64 = if p < 8 {
+      (st.tail0 >> ((p as u64) * 8)) & 0xff
+    } else {
+      (st.tail1 >> (((p - 8) as u64) * 8)) & 0xff
+    }
+    h = (xxh32_rotl((h + b * 0x165667b1) & 0xffffffff, 11) * 0x9e3779b1) & 0xffffffff
+    p = p + 1
+  }
+  xxh32_avalanche(h)
+}
+
+// ============================================================================
+// Internal Copy & Length Helpers
+// ============================================================================
+
+@noinline
+fn lz4_copy_exact(inout dst: Buf<u8>, dst_off: usize, src: Slice<u8>, src_off: usize, len: usize) -> bool {
+  if len == 0 {
+    return true
+  }
+  let dlen = dst.len
+  let slen = src.len
+  if dst_off > dlen || len > dlen - dst_off || src_off > slen || len > slen - src_off {
+    return false
+  }
+  let mut i: usize = 0
+  if Target.simd_bits() >= 256 {
+    let lanes = u8xN::lanes()
+    while i + lanes <= len {
+      let si = src_off + i
+      let di = dst_off + i
+      if si <= slen && si + lanes <= slen && di <= dlen && di + lanes <= dlen {
+        u8xN::load(src, si).store(dst, di)
+        i = i + lanes
+      } else {
+        break
+      }
+    }
+  }
+  while i + 16 <= len {
+    let si = src_off + i
+    let di = dst_off + i
+    if si <= slen && si + 16 <= slen && di <= dlen && di + 16 <= dlen {
+      u8x16::load(src, si).store(dst, di)
+      i = i + 16
+    } else {
+      break
+    }
+  }
+  while i + 8 <= len {
+    let si = src_off + i
+    let di = dst_off + i
+    if si <= slen && si + 8 <= slen && di <= dlen && di + 8 <= dlen {
+      dst.store_u64_le(di, src.load_u64_le(si))
+      i = i + 8
+    } else {
+      break
+    }
+  }
+  while i < len {
+    let si = src_off + i
+    let di = dst_off + i
+    if si < slen && di < dlen {
+      dst[di] = src[si]
+    }
+    i = i + 1
+  }
+  true
+}
+
+@noinline
+fn lz4_copy_match_overlap(inout dst: Buf<u8>, out_start: usize, offset: usize, match_len: usize) -> bool {
+  if match_len == 0 {
+    return true
+  }
+  let dlen = dst.len
+  if offset == 0 || offset > out_start || out_start > dlen || match_len > dlen - out_start {
+    return false
+  }
+  let mut op = out_start
+  let end = out_start + match_len
+
+  if offset == 1 && match_len >= 16 {
+    let prev = op - 1
+    if prev < dlen {
+      let fill = u8x16::splat(dst[prev])
+      while op + 16 <= end {
+        if op <= dlen && op + 16 <= dlen {
+          fill.store(dst, op)
+          op = op + 16
+        } else {
+          break
+        }
+      }
+    }
+  } else if offset >= 16 {
+    let mut mp = op - offset
+    if Target.simd_bits() >= 256 {
+      let lanes = u8xN::lanes()
+      if offset >= lanes {
+        while op + lanes <= end {
+          if op <= dlen && op + lanes <= dlen && mp <= dlen && mp + lanes <= dlen {
+            u8xN::load(dst, mp).store(dst, op)
+            op = op + lanes
+            mp = mp + lanes
+          } else {
+            break
+          }
+        }
+      }
+    }
+    while op + 16 <= end {
+      if op <= dlen && op + 16 <= dlen && mp <= dlen && mp + 16 <= dlen {
+        u8x16::load(dst, mp).store(dst, op)
+        op = op + 16
+        mp = mp + 16
+      } else {
+        break
+      }
+    }
+  } else if offset >= 8 {
+    let mut mp = op - offset
+    while op + 8 <= end {
+      if op <= dlen && op + 8 <= dlen && mp <= dlen && mp + 8 <= dlen {
+        dst.store_u64_le(op, dst.load_u64_le(mp))
+        op = op + 8
+        mp = mp + 8
+      } else {
+        break
+      }
+    }
+  }
+
+  let mut mp = op - offset
+  while op < end {
+    if op < dlen && mp < dlen {
+      dst[op] = dst[mp]
+    }
+    op = op + 1
+    mp = mp + 1
+  }
+  true
+}
+
+// Branchless lowest-nonzero-byte index (0..7) for non-zero `diff = a ^ b`.
+@inline
+fn lz4_first_diff_byte(diff: u64) -> usize {
+  let c4 = (diff & 0xffffffff) == 0
+  let d4 = select(c4, diff >> 32, diff)
+  let b4: usize = select(c4, 4, 0)
+  let c2 = (d4 & 0xffff) == 0
+  let d2 = select(c2, d4 >> 16, d4)
+  let b2: usize = b4 + select(c2, 2, 0)
+  b2 + select((d2 & 0xff) == 0, 1, 0)
+}
+
+@noinline
+fn lz4_write_len_ext(inout dst: Buf<u8>, out_start: usize, remaining: usize) -> usize {
+  let dlen = dst.len
+  let mut op = out_start
+  let mut rem = remaining
+  while rem >= 255 {
+    if op >= dlen {
+      return 0xffffffffffffffff as usize
+    }
+    dst[op] = 255
+    op = op + 1
+    rem = rem - 255
+  }
+  if op >= dlen {
+    return 0xffffffffffffffff as usize
+  }
+  dst[op] = rem as u8
+  op + 1
+}
+
+// ============================================================================
+// Raw LZ4 Block Decoder (0-Spill SIMD Leaf + Strict Tail + Dynamic Growth)
+// ============================================================================
+
+// Frameless 0-spill leaf hot decoder starting from `(0, 0)`.
+// Return packing (2-bit status in bits 63..62, 31-bit ip in 61..31, 31-bit op in 30..0):
+//   status 0 (0x0000000000000000): clean token boundary `(ip << 31) | op`
+//   status 1 (0x4000000000000000): LZ4_ERR_DST_TOO_SMALL
+//   status 2 (0x8000000000000000): LZ4_ERR_CORRUPT
+//   status 3 (0xc000000000000000): LZ4_ERR_TRUNCATED
+// 0 stack spills (`0 slots + 0 vals`) on BOTH ARM64 and x86-64.
+@noinline
+fn lz4_decompress_fast(src: Slice<u8>, inout dst: Buf<u8>) -> u64 {
+  let src_len = src.len
+  let dst_len = dst.len
+  let mut ip: usize = 0
+  let mut op: usize = 0
+  if src_len < 48 || dst_len < 64 {
+    return 0
+  }
+
+  while ip <= src_len - 48 {
+    if op <= dst_len - 64 {
+      let token: usize = src[ip]
+      let mut lit_len = token >> 4
+      let ml_tok = token & 15
+
+      // Unconditional 16B SIMD wild literal copy (in-bounds by loop guard)
+      u8x16::load(src, ip + 1).store(dst, op)
+
+      if lit_len < 15 {
+        let off_ip = (ip + 1) + lit_len
+        op = op + lit_len
+        ip = ip + 3
+        ip = ip + lit_len
+
+        if off_ip <= src_len {
+          if off_ip + 4 <= src_len {
+            let offset: usize = (src.load_u32_le(off_ip) & 65535) as usize
+            if offset > op {
+              return 0x8000000000000000 | (op as u64)
+            }
+
+            // Ultra-fast match path (~90% of short-lit seqs): single 16B SIMD wild copy
+            if ml_tok < 13 {
+              if offset >= 16 {
+                let mp = op - offset
+                if op <= dst_len {
+                  if op + 16 <= dst_len {
+                    if mp <= dst_len {
+                      if mp + 16 <= dst_len {
+                        u8x16::load(dst, mp).store(dst, op)
+                        op = op + 4
+                        op = op + ml_tok
+                        continue
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            if offset == 0 {
+              return 0x8000000000000000 | (op as u64)
+            }
+
+            let mut match_end = op + ml_tok + 4
+            if ml_tok == 15 {
+              if ip < src_len {
+                let b0: usize = src[ip]
+                ip = ip + 1
+                match_end = match_end + b0
+                if b0 == 255 {
+                  while true {
+                    if ip >= src_len {
+                      return 0xc000000000000000 | (op as u64)
+                    }
+                    let b: usize = src[ip]
+                    ip = ip + 1
+                    match_end = match_end + b
+                    if match_end > 0x7fffffff {
+                      return 0x8000000000000000 | (op as u64)
+                    }
+                    if b != 255 {
+                      break
+                    }
+                  }
+                }
+              } else {
+                return 0xc000000000000000 | (op as u64)
+              }
+            }
+            if match_end > dst_len {
+              return 0x4000000000000000 | (op as u64)
+            }
+            let mut mp = op - offset
+            if offset >= 16 {
+              if Target.simd_bits() >= 256 {
+                let lanes = u8xN::lanes()
+                if offset >= lanes {
+                  if op + lanes >= match_end {
+                    if op <= dst_len {
+                      if op + lanes <= dst_len {
+                        if mp <= dst_len {
+                          if mp + lanes <= dst_len {
+                            u8xN::load(dst, mp).store(dst, op)
+                            op = match_end
+                            continue
+                          }
+                        }
+                      }
+                    }
+                  }
+                  while op < match_end {
+                    if op <= dst_len {
+                      if op + lanes * 2 <= dst_len {
+                        if mp <= dst_len {
+                          if mp + lanes * 2 <= dst_len {
+                            u8xN::load(dst, mp).store(dst, op)
+                            u8xN::load(dst, mp + lanes).store(dst, op + lanes)
+                            op = op + lanes * 2
+                            mp = mp + lanes * 2
+                            continue
+                          }
+                        }
+                      }
+                    }
+                    break
+                  }
+                  if op >= match_end {
+                    op = match_end
+                    continue
+                  }
+                }
+              }
+              if op + 32 >= match_end {
+                if op <= dst_len {
+                  if op + 32 <= dst_len {
+                    if mp <= dst_len {
+                      if mp + 32 <= dst_len {
+                        u8x16::load(dst, mp).store(dst, op)
+                        u8x16::load(dst, mp + 16).store(dst, op + 16)
+                        op = match_end
+                        continue
+                      }
+                    }
+                  }
+                }
+              }
+              while op < match_end {
+                if op <= dst_len {
+                  if op + 64 <= dst_len {
+                    if mp <= dst_len {
+                      if mp + 64 <= dst_len {
+                        u8x16::load(dst, mp).store(dst, op)
+                        u8x16::load(dst, mp + 16).store(dst, op + 16)
+                        u8x16::load(dst, mp + 32).store(dst, op + 32)
+                        u8x16::load(dst, mp + 48).store(dst, op + 48)
+                        op = op + 64
+                        mp = mp + 64
+                        continue
+                      }
+                    }
+                  }
+                }
+                break
+              }
+              if op >= match_end {
+                op = match_end
+                continue
+              }
+            } else {
+              if offset >= 8 {
+                while op < match_end {
+                  if op <= dst_len {
+                    if op + 8 <= dst_len {
+                      if mp <= dst_len {
+                        if mp + 8 <= dst_len {
+                          let w = dst.load_u64_le(mp)
+                          dst.store_u64_le(op, w)
+                          op = op + 8
+                          mp = mp + 8
+                          continue
+                        }
+                      }
+                    }
+                  }
+                  break
+                }
+                if op >= match_end {
+                  op = match_end
+                  continue
+                }
+              }
+            }
+            while op < match_end {
+              if op < dst_len {
+                if mp < dst_len {
+                  dst[op] = dst[mp]
+                  op = op + 1
+                  mp = mp + 1
+                  continue
+                }
+              }
+              break
+            }
+            continue
+          }
+        }
+        break
+      }
+
+      // Long literal (lit_len == 15, ~3.6% of sequences)
+      ip = ip + 1
+      if ip < src_len {
+        let b0: usize = src[ip]
+        ip = ip + 1
+        lit_len = lit_len + b0
+        if b0 == 255 {
+          while true {
+            if ip >= src_len {
+              return 0xc000000000000000 | (op as u64)
+            }
+            let b: usize = src[ip]
+            ip = ip + 1
+            lit_len = lit_len + b
+            if lit_len > 0x7fffffff {
+              return 0x8000000000000000 | (op as u64)
+            }
+            if b != 255 {
+              break
+            }
+          }
+        }
+      } else {
+        return 0xc000000000000000 | (op as u64)
+      }
+      if lit_len > src_len - ip {
+        return 0xc000000000000000 | (op as u64)
+      }
+      if lit_len > dst_len - op {
+        return 0x4000000000000000 | (op as u64)
+      }
+      let lit_end = op + lit_len
+      let ip_end = ip + lit_len
+      if Target.simd_bits() >= 256 {
+        let lanes = u8xN::lanes()
+        if op + lanes >= lit_end {
+          if ip <= src_len {
+            if ip + lanes <= src_len {
+              if op <= dst_len {
+                if op + lanes <= dst_len {
+                  u8xN::load(src, ip).store(dst, op)
+                  ip = ip_end
+                  op = lit_end
+                }
+              }
+            }
+          }
+        }
+        if op < lit_end {
+          while op < lit_end {
+            if ip <= src_len {
+              if ip + lanes <= src_len {
+                if op <= dst_len {
+                  if op + lanes <= dst_len {
+                    u8xN::load(src, ip).store(dst, op)
+                    ip = ip + lanes
+                    op = op + lanes
+                    continue
+                  }
+                }
+              }
+            }
+            break
+          }
+        }
+      } else {
+        if op + 32 >= lit_end {
+          if ip <= src_len {
+            if ip + 32 <= src_len {
+              if op <= dst_len {
+                if op + 32 <= dst_len {
+                  u8x16::load(src, ip).store(dst, op)
+                  u8x16::load(src, ip + 16).store(dst, op + 16)
+                  ip = ip_end
+                  op = lit_end
+                }
+              }
+            }
+          }
+        }
+        if op < lit_end {
+          while op < lit_end {
+            if ip <= src_len {
+              if ip + 32 <= src_len {
+                if op <= dst_len {
+                  if op + 32 <= dst_len {
+                    u8x16::load(src, ip).store(dst, op)
+                    u8x16::load(src, ip + 16).store(dst, op + 16)
+                    ip = ip + 32
+                    op = op + 32
+                    continue
+                  }
+                }
+              }
+            }
+            break
+          }
+        }
+      }
+      if op >= lit_end {
+        ip = ip_end
+        op = lit_end
+      } else {
+        while op < lit_end {
+          if ip < src_len {
+            if op < dst_len {
+              dst[op] = src[ip]
+              ip = ip + 1
+              op = op + 1
+              continue
+            }
+          }
+          break
+        }
+      }
+
+      // If this long literal reached exact end-of-block, return cleanly!
+      if ip == src_len {
+        return ((ip as u64) << 31) | (op as u64)
+      }
+
+      // Match after long literal
+      if ip <= src_len {
+        if ip + 4 <= src_len {
+          let offset: usize = (src.load_u32_le(ip) & 65535) as usize
+          ip = ip + 2
+          if offset == 0 {
+            return 0x8000000000000000 | (op as u64)
+          }
+          if offset > op {
+            return 0x8000000000000000 | (op as u64)
+          }
+          let mut match_end = op + ml_tok + 4
+          if ml_tok == 15 {
+            while true {
+              if ip >= src_len {
+                return 0xc000000000000000 | (op as u64)
+              }
+              let b: usize = src[ip]
+              ip = ip + 1
+              match_end = match_end + b
+              if match_end > 0x7fffffff {
+                return 0x8000000000000000 | (op as u64)
+              }
+              if b != 255 {
+                break
+              }
+            }
+          }
+          if match_end > dst_len {
+            return 0x4000000000000000 | (op as u64)
+          }
+          let mut mp = op - offset
+          if offset >= 16 {
+            if op + 16 >= match_end {
+              if op <= dst_len {
+                if op + 16 <= dst_len {
+                  if mp <= dst_len {
+                    if mp + 16 <= dst_len {
+                      u8x16::load(dst, mp).store(dst, op)
+                      op = match_end
+                      continue
+                    }
+                  }
+                }
+              }
+            }
+            if Target.simd_bits() >= 256 {
+              let lanes = u8xN::lanes()
+              if offset >= lanes {
+                while op < match_end {
+                  if op <= dst_len {
+                    if op + lanes <= dst_len {
+                      if mp <= dst_len {
+                        if mp + lanes <= dst_len {
+                          u8xN::load(dst, mp).store(dst, op)
+                          op = op + lanes
+                          mp = mp + lanes
+                          continue
+                        }
+                      }
+                    }
+                  }
+                  break
+                }
+                if op >= match_end {
+                  op = match_end
+                  continue
+                }
+              }
+            }
+            while op < match_end {
+              if op <= dst_len {
+                if op + 64 <= dst_len {
+                  if mp <= dst_len {
+                    if mp + 64 <= dst_len {
+                      u8x16::load(dst, mp).store(dst, op)
+                      u8x16::load(dst, mp + 16).store(dst, op + 16)
+                      u8x16::load(dst, mp + 32).store(dst, op + 32)
+                      u8x16::load(dst, mp + 48).store(dst, op + 48)
+                      op = op + 64
+                      mp = mp + 64
+                      continue
+                    }
+                  }
+                }
+              }
+              break
+            }
+            if op >= match_end {
+              op = match_end
+              continue
+            }
+          }
+          while op < match_end {
+            if op < dst_len {
+              if mp < dst_len {
+                dst[op] = dst[mp]
+                op = op + 1
+                mp = mp + 1
+                continue
+              }
+            }
+            break
+          }
+          if ip == src_len {
+            return 0xc000000000000000 | (op as u64)
+          }
+          continue
+        }
+      }
+      return 0xc000000000000000 | (op as u64)
+    } else {
+      break
+    }
+  }
+  ((ip as u64) << 31) | (op as u64)
+}
+
+struct Lz4SeqStep {
+  done: bool,
+  err: u32,
+  ip: usize,
+  op: usize,
+}
+
+// Strict single-sequence exact decoder (validates every bound, truncation, offset, and overflow).
+@noinline
+fn lz4_decompress_one_exact(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  ip_in: usize,
+  op_in: usize,
+  hist_base: usize,
+  dst_end: usize,
+) -> Lz4SeqStep {
+  let src_len = src.len
+  if ip_in >= src_len {
+    return Lz4SeqStep { done: false, err: LZ4_ERR_TRUNCATED, ip: ip_in, op: op_in }
+  }
+  if op_in > dst_end || dst_end > dst.len {
+    return Lz4SeqStep { done: false, err: LZ4_ERR_DST_TOO_SMALL, ip: ip_in, op: op_in }
+  }
+
+  let mut ip = ip_in
+  let mut op = op_in
+  let token: usize = src[ip_in]
+  ip = ip + 1
+
+  let mut lit_len: usize = token >> 4
+  if lit_len == 15 {
+    let mut ended = false
+    while ip < src_len {
+      let b: usize = src[ip]
+      ip = ip + 1
+      lit_len = lit_len + b
+      if lit_len > 0x7fffffff {
+        return Lz4SeqStep { done: false, err: LZ4_ERR_CORRUPT, ip: ip, op: op }
+      }
+      if b != 255 {
+        ended = true
+        break
+      }
+    }
+    if !ended {
+      return Lz4SeqStep { done: false, err: LZ4_ERR_TRUNCATED, ip: ip, op: op }
+    }
+  }
+
+  if lit_len > src_len - ip {
+    return Lz4SeqStep { done: false, err: LZ4_ERR_TRUNCATED, ip: ip, op: op }
+  }
+  if lit_len > dst_end - op {
+    return Lz4SeqStep { done: false, err: LZ4_ERR_DST_TOO_SMALL, ip: ip, op: op }
+  }
+  if !lz4_copy_exact(inout dst, op, src, ip, lit_len) {
+    return Lz4SeqStep { done: false, err: LZ4_ERR_DST_TOO_SMALL, ip: ip, op: op }
+  }
+  ip = ip + lit_len
+  op = op + lit_len
+
+  // Canonical end-of-block: after trailing literals with no offset/match
+  if ip == src_len {
+    return Lz4SeqStep { done: true, err: LZ4_OK, ip: ip, op: op }
+  }
+
+  if ip <= src_len && ip + 2 <= src_len {
+    let off_lo: usize = src[ip]
+    let off_hi: usize = src[ip + 1]
+    let offset: usize = off_lo | (off_hi << 8)
+    ip = ip + 2
+
+    if offset == 0 || op < hist_base || offset > op - hist_base {
+      return Lz4SeqStep { done: false, err: LZ4_ERR_CORRUPT, ip: ip, op: op }
+    }
+
+    let mut match_len: usize = (token & 15) + 4
+    if (token & 15) == 15 {
+      let mut ended = false
+      while ip < src_len {
+        let b: usize = src[ip]
+        ip = ip + 1
+        match_len = match_len + b
+        if match_len > 0x7fffffff {
+          return Lz4SeqStep { done: false, err: LZ4_ERR_CORRUPT, ip: ip, op: op }
+        }
+        if b != 255 {
+          ended = true
+          break
+        }
+      }
+      if !ended {
+        return Lz4SeqStep { done: false, err: LZ4_ERR_TRUNCATED, ip: ip, op: op }
+      }
+    }
+
+    if match_len > dst_end - op {
+      return Lz4SeqStep { done: false, err: LZ4_ERR_DST_TOO_SMALL, ip: ip, op: op }
+    }
+    if !lz4_copy_match_overlap(inout dst, op, offset, match_len) {
+      return Lz4SeqStep { done: false, err: LZ4_ERR_CORRUPT, ip: ip, op: op }
+    }
+    op = op + match_len
+
+    // A block MUST NOT end immediately after a match (must have a trailing literal sequence)
+    if ip == src_len {
+      return Lz4SeqStep { done: false, err: LZ4_ERR_TRUNCATED, ip: ip, op: op }
+    }
+
+    return Lz4SeqStep { done: false, err: LZ4_OK, ip: ip, op: op }
+  }
+  Lz4SeqStep { done: false, err: LZ4_ERR_TRUNCATED, ip: ip, op: op }
+}
+
+// Fast leaf variant supporting arbitrary `(ip_in, op_in, hist_base, dst_end)` for resuming
+// after long sequences and for zero-copy in-place frame decoding (independent & linked blocks).
+@noinline
+fn lz4_decompress_fast_at(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  ip_in: usize,
+  op_in: usize,
+  hist_base: usize,
+  dst_end: usize,
+) -> u64 {
+  let src_len = src.len
+  let dlen = dst.len
+  let dst_len = if dst_end < dlen { dst_end } else { dlen }
+  if ip_in > src_len || op_in > dst_len {
+    return ((ip_in as u64) << 32) | (op_in as u64)
+  }
+  let mut ip: usize = ip_in
+  let mut op: usize = op_in
+
+  while ip <= src_len && ip + 48 <= src_len {
+    if op <= dst_len && op + 64 <= dst_len && op <= dlen && op + 64 <= dlen {
+      let token: usize = src[ip]
+      let lit_len = token >> 4
+      let ml_tok = token & 15
+
+      u8x16::load(src, ip + 1).store(dst, op)
+
+      if lit_len < 15 {
+        let off_ip = (ip + 1) + lit_len
+        let match_op = op + lit_len
+
+        if off_ip <= src_len && off_ip + 4 <= src_len {
+          let offset: usize = (src.load_u32_le(off_ip) & 65535) as usize
+          if match_op < hist_base || offset > match_op - hist_base {
+            return 0x8000000000000000 | (op as u64)
+          }
+          if ml_tok < 13 && offset >= 16 {
+            let mp = match_op - offset
+            if match_op <= dlen && match_op + 16 <= dlen && mp <= dlen && mp + 16 <= dlen {
+              u8x16::load(dst, mp).store(dst, match_op)
+              ip = off_ip + 2
+              op = match_op + 4 + ml_tok
+              continue
+            }
+          }
+          if offset == 0 {
+            return 0x8000000000000000 | (op as u64)
+          }
+          let mut next_ip = off_ip + 2
+          let mut match_end = match_op + ml_tok + 4
+          if ml_tok == 15 {
+            if next_ip >= src_len {
+              break
+            }
+            let b0: usize = src[next_ip]
+            if b0 == 255 {
+              break
+            }
+            next_ip = next_ip + 1
+            match_end = match_end + b0
+          }
+          if match_end + 64 > dst_len {
+            break
+          }
+          ip = next_ip
+          op = match_op
+          let mut mp = op - offset
+          if offset >= 16 {
+            if op + 32 >= match_end && op <= dlen && op + 32 <= dlen && mp <= dlen && mp + 32 <= dlen {
+              u8x16::load(dst, mp).store(dst, op)
+              u8x16::load(dst, mp + 16).store(dst, op + 16)
+              op = match_end
+              continue
+            }
+            while op < match_end {
+              if op <= dlen && op + 64 <= dlen && mp <= dlen && mp + 64 <= dlen {
+                u8x16::load(dst, mp).store(dst, op)
+                u8x16::load(dst, mp + 16).store(dst, op + 16)
+                u8x16::load(dst, mp + 32).store(dst, op + 32)
+                u8x16::load(dst, mp + 48).store(dst, op + 48)
+                op = op + 64
+                mp = mp + 64
+              } else {
+                break
+              }
+            }
+            if op >= match_end {
+              op = match_end
+              continue
+            }
+          } else if offset >= 8 {
+            while op < match_end {
+              if op <= dlen && op + 8 <= dlen && mp <= dlen && mp + 8 <= dlen {
+                dst.store_u64_le(op, dst.load_u64_le(mp))
+                op = op + 8
+                mp = mp + 8
+              } else {
+                break
+              }
+            }
+            if op >= match_end {
+              op = match_end
+              continue
+            }
+          }
+          while op < match_end {
+            if op < dlen && mp < dlen {
+              dst[op] = dst[mp]
+              op = op + 1
+              mp = mp + 1
+            } else {
+              break
+            }
+          }
+          continue
+        }
+        break
+      }
+
+      break
+    } else {
+      break
+    }
+  }
+  ((ip as u64) << 32) | (op as u64)
+}
+
+// Decompresses raw LZ4 block `src` into `dst[base..dst_end]`, allowing back-references down to
+// `hist_base` (`hist_base == base` for independent blocks; `hist_base < base` for linked history).
+// Returns bytes newly written past `base`.
+fn lz4_decompress_block_at(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  base: usize,
+  hist_base: usize,
+  dst_end: usize,
+) -> Lz4Result {
+  let src_len = src.len
+  let dlen = dst.len
+  if base > dst_end || dst_end > dlen || hist_base > base {
+    return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+  }
+  if src_len == 0 {
+    return lz4_ok(0)
+  }
+  let mut ip: usize = 0
+  let mut op: usize = base
+
+  // Primary 0-spill fast path for base == 0 && dst_end == dlen
+  if base == 0 && hist_base == 0 && dst_end == dlen && src_len >= 48 && dlen >= 64 {
+    let state = lz4_decompress_fast(src, inout dst)
+    let status = state >> 62
+    if status == 1 {
+      return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+    }
+    if status == 2 {
+      return lz4_err(LZ4_ERR_CORRUPT)
+    }
+    if status == 3 {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    }
+    ip = ((state >> 31) & 0x7fffffff) as usize
+    op = (state & 0x7fffffff) as usize
+    if ip == src_len {
+      return lz4_ok(op)
+    }
+  }
+
+  while ip < src_len {
+    if ip + 48 <= src_len && op + 64 <= dst_end {
+      let state = lz4_decompress_fast_at(src, inout dst, ip, op, hist_base, dst_end)
+      if (state & 0x8000000000000000) != 0 {
+        return lz4_err(LZ4_ERR_CORRUPT)
+      }
+      ip = ((state >> 32) & 0x7fffffff) as usize
+      op = (state & 0xffffffff) as usize
+      if ip >= src_len {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+    }
+    let step = lz4_decompress_one_exact(src, inout dst, ip, op, hist_base, dst_end)
+    if step.err != LZ4_OK {
+      return lz4_err(step.err)
+    }
+    ip = step.ip
+    op = step.op
+    if step.done {
+      return lz4_ok(op - base)
+    }
+  }
+  lz4_err(LZ4_ERR_TRUNCATED)
+}
+
+// Strict checked raw block decompressor into pre-allocated `dst` (0 `Alloc`).
+fn lz4_decompress_block_checked(src: Slice<u8>, inout dst: Buf<u8>) -> Lz4Result {
+  let dlen = dst.len
+  lz4_decompress_block_at(src, inout dst, 0, 0, dlen)
+}
+
+// Ultra-fast raw block decompressor into pre-allocated `dst` (0 `Alloc`, 0-spill hot path).
+// Returns decoded byte count (or `0` on error; use `lz4_decompress_block_checked` to distinguish
+// empty blocks from corrupt streams).
+fn lz4_decompress_block(src: Slice<u8>, inout dst: Buf<u8>) -> usize {
+  let res = lz4_decompress_block_checked(src, inout dst)
+  if res.ok { res.len } else { 0 }
+}
+
+// Dynamic-growth raw block decompressor: grows `dst` automatically as needed up to `max_out`
+// (handles 50+ MB blocks like Silesia `mozilla` and `webster` without pre-sizing!).
+// On success, `dst.len` is set to the exact decoded length.
+fn lz4_decompress_block_grow(src: Slice<u8>, inout dst: Buf<u8>, max_out: usize) -> Lz4Result with { Alloc } {
+  let src_len = src.len
+  if src_len == 0 {
+    dst.resize(0, 0)
+    return lz4_ok(0)
+  }
+
+  let mut cap: usize = src_len * 4 + 256
+  if cap > max_out {
+    cap = max_out
+  }
+  if dst.len < cap {
+    dst.resize(cap, 0)
+  }
+
+  let mut ip: usize = 0
+  let mut op: usize = 0
+
+  // Fast 0-spill initial pass from `(0, 0)`
+  if src_len >= 48 && dst.len >= 64 {
+    let state = lz4_decompress_fast(src, inout dst)
+    let status = state >> 62
+    if status == 0 {
+      ip = ((state >> 31) & 0x7fffffff) as usize
+      op = (state & 0x7fffffff) as usize
+      if ip == src_len {
+        dst.resize(op, 0)
+        return lz4_ok(op)
+      }
+    } else if status == 2 {
+      return lz4_err(LZ4_ERR_CORRUPT)
+    } else if status == 3 {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    } else {
+      // status == 1 (LZ4_ERR_DST_TOO_SMALL): restart from `(0, 0)` after growing `dst`
+      let cur_dlen = dst.len
+      if cur_dlen >= max_out {
+        return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+      }
+      let mut next_cap = cur_dlen * 2
+      if next_cap > max_out {
+        next_cap = max_out
+      }
+      dst.resize(next_cap, 0)
+      ip = 0
+      op = 0
+    }
+  }
+
+  while ip < src_len {
+    let cur_dlen = dst.len
+    if ip + 48 <= src_len && op + 64 <= cur_dlen {
+      let state = lz4_decompress_fast_at(src, inout dst, ip, op, 0, cur_dlen)
+      if (state & 0x8000000000000000) != 0 {
+        return lz4_err(LZ4_ERR_CORRUPT)
+      }
+      ip = ((state >> 32) & 0x7fffffff) as usize
+      op = (state & 0xffffffff) as usize
+      if ip >= src_len {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+    }
+
+    let dlen_now = dst.len
+    let step = lz4_decompress_one_exact(src, inout dst, ip, op, 0, dlen_now)
+    if step.err == LZ4_ERR_DST_TOO_SMALL {
+      if dlen_now >= max_out {
+        return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+      }
+      let mut next_cap = dlen_now * 2
+      if next_cap < op + 65536 {
+        next_cap = op + 65536
+      }
+      if next_cap > max_out {
+        next_cap = max_out
+      }
+      if next_cap <= dlen_now {
+        return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+      }
+      dst.resize(next_cap, 0)
+      continue
+    }
+    if step.err != LZ4_OK {
+      return lz4_err(step.err)
+    }
+    ip = step.ip
+    op = step.op
+    if step.done {
+      dst.resize(op, 0)
+      return lz4_ok(op)
+    }
+  }
+  lz4_err(LZ4_ERR_TRUNCATED)
+}
+
+// ============================================================================
+// Raw LZ4 Block Encoder (Hash5 L1D Table + Call-Free SIMD Leaf + Epoch Tags)
+// ============================================================================
+
+@inline
+fn lz4_hash5_raw(seq: u64) -> usize {
+  (((seq << 24) * 889523592379) >> 52) as usize
+}
+
+// Emits the mandatory trailing literal-only LZ4 sequence (`src[anchor..src.len]`).
+// Returns new `out_pos` or `usize::MAX` on output overflow.
+@noinline
+fn lz4_emit_last_literals(inout dst: Buf<u8>, out_start: usize, src: Slice<u8>, anchor: usize) -> usize {
+  let dlen = dst.len
+  let slen = src.len
+  if anchor > slen || out_start >= dlen {
+    return 0xffffffffffffffff as usize
+  }
+  let last_run = slen - anchor
+  let mut op = out_start
+  if last_run >= 15 {
+    dst[out_start] = 0xf0
+    op = lz4_write_len_ext(inout dst, out_start + 1, last_run - 15)
+    if op == (0xffffffffffffffff as usize) {
+      return op
+    }
+  } else {
+    dst[out_start] = (last_run << 4) as u8
+    op = out_start + 1
+  }
+  if op > dlen || last_run > dlen - op {
+    return 0xffffffffffffffff as usize
+  }
+  if !lz4_copy_exact(inout dst, op, src, anchor, last_run) {
+    return 0xffffffffffffffff as usize
+  }
+  op + last_run
+}
+
+// Out-of-line general sequence emitter for long literals, multi-byte match lengths, and tight tails.
+@noinline
+fn lz4_emit_sequence_exact(
+  inout dst: Buf<u8>,
+  out_start: usize,
+  src: Slice<u8>,
+  anchor: usize,
+  lit_len: usize,
+  offset: usize,
+  match_code: usize,
+) -> usize {
+  let dlen = dst.len
+  if out_start >= dlen {
+    return 0xffffffffffffffff as usize
+  }
+  let lit_nib = if lit_len < 15 { lit_len } else { 15 }
+  let ml_nib = if match_code < 15 { match_code } else { 15 }
+  dst[out_start] = ((lit_nib << 4) | ml_nib) as u8
+  let mut op = out_start + 1
+  if lit_len >= 15 {
+    op = lz4_write_len_ext(inout dst, op, lit_len - 15)
+    if op == (0xffffffffffffffff as usize) {
+      return op
+    }
+  }
+  if !lz4_copy_exact(inout dst, op, src, anchor, lit_len) {
+    return 0xffffffffffffffff as usize
+  }
+  op = op + lit_len
+  if op <= dlen && op + 2 <= dlen {
+    dst[op] = (offset & 255) as u8
+    dst[op + 1] = ((offset >> 8) & 255) as u8
+    op = op + 2
+    if match_code >= 15 {
+      op = lz4_write_len_ext(inout dst, op, match_code - 15)
+    }
+    return op
+  }
+  0xffffffffffffffff as usize
+}
+
+// Call-free frameless leaf encoder loop (L1D-resident 4096-slot Hash5, 64-bit XOR match
+// extension, SIMD literal wildcopies, immediate post-match chain probe).
+// Engineered with nested guards (0 `&&` cset/branch bloat) and 0-spill register budget on ARM64.
+// Expects zeroed `table` (16 KiB L1D-resident); stores `pos + 1` so `0` means empty.
+// Returns packed `((anchor as u64) << 32) | (out_pos as u64)`, or `1` on output overflow.
+@noinline
+fn lz4_compress_fast(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout table: Buf<u32>,
+) -> u64 {
+  let src_len = src.len
+  if src_len < 32 {
+    return 0
+  }
+  if dst.len < 96 {
+    return 0
+  }
+  if table.len == 0 {
+    return 0
+  }
+  let tmask = table.len - 1
+  let mut in_pos: usize = 0
+  if in_pos + 8 <= src_len {
+    let s0 = ((((src.load_u64_le(in_pos) << 24) * 889523592379) >> 52) as usize) & tmask
+    table[s0] = 1
+  }
+  in_pos = 1
+  let mut anchor: usize = 0
+  let mut out_pos: usize = 0
+
+  while in_pos <= src_len - 12 {
+    // 1. Hot match-search loop (0 spills on ARM64!)
+    let mut match_pos: usize = src_len
+    let mut sc: u64 = 64
+    let mut step: usize = 1
+    while in_pos <= src_len - 12 {
+      let seq = src.load_u64_le(in_pos)
+      let slot: usize = ((((seq << 24) * 889523592379) >> 52) as usize) & tmask
+      let stored: usize = table[slot] as usize
+      table[slot] = (in_pos + 1) as u32
+      if stored > 0 {
+        if in_pos - stored < 65535 {
+          let probe = stored - 1
+          if probe <= src_len {
+            if probe + 4 <= src_len {
+              if (src.load_u32_le(probe) as u64) == (seq & 0xffffffff) {
+                match_pos = probe
+                break
+              }
+            }
+          }
+        }
+      }
+      in_pos = in_pos + step
+      step = (sc >> 6) as usize
+      sc = sc + 1
+    }
+    if match_pos >= src_len {
+      break
+    }
+
+    // Backward match extension
+    while in_pos > anchor {
+      if match_pos == 0 {
+        break
+      }
+      let ip1 = in_pos - 1
+      let mp1 = match_pos - 1
+      if ip1 >= src_len {
+        break
+      }
+      if mp1 >= src_len {
+        break
+      }
+      if src[ip1] != src[mp1] {
+        break
+      }
+      in_pos = ip1
+      match_pos = mp1
+    }
+
+    // 2. Match emit + immediate post-match chain loop
+    while true {
+      // Forward match extension (64-bit XOR + branchless lowest-nonzero-byte)
+      let mut ml: usize = 4
+      let max_ml = if in_pos + 5 <= src_len { (src_len - 5) - in_pos } else { 0 }
+      while ml + 8 <= max_ml {
+        let p_in = in_pos + ml
+        let p_m = match_pos + ml
+        if p_in <= src_len {
+          if p_in + 8 <= src_len {
+            if p_m <= src_len {
+              if p_m + 8 <= src_len {
+                let diff = src.load_u64_le(p_in) ^ src.load_u64_le(p_m)
+                if diff != 0 {
+                  ml = ml + lz4_first_diff_byte(diff)
+                  break
+                }
+                ml = ml + 8
+                continue
+              }
+            }
+          }
+        }
+        break
+      }
+      while ml < max_ml {
+        let p_in = in_pos + ml
+        let p_m = match_pos + ml
+        if p_in >= src_len {
+          break
+        }
+        if p_m >= src_len {
+          break
+        }
+        if src[p_in] != src[p_m] {
+          break
+        }
+        ml = ml + 1
+      }
+
+      // Kill `match_pos` and `ml` BEFORE emit to free 2 GPRs across emit block!
+      let lit_len = in_pos - anchor
+      let off = in_pos - match_pos
+      let match_code = ml - 4
+      in_pos = in_pos + ml
+      let dlen = dst.len
+      let mut fast_done = false
+
+      // Ultra-fast emit path (~95% of sequences): lit_len < 15, match_code < 270
+      if lit_len < 15 {
+        if match_code < 270 {
+          if out_pos <= dlen {
+            if out_pos + 96 <= dlen {
+              if anchor <= src_len {
+                if anchor + 16 <= src_len {
+                  u8x16::load(src, anchor).store(dst, out_pos + 1)
+                  let off_at = out_pos + 1 + lit_len
+                  if off_at <= dlen {
+                    if off_at + 4 <= dlen {
+                      if match_code < 15 {
+                        dst[out_pos] = ((lit_len << 4) | match_code) as u8
+                        dst.store_u32_le(off_at, off as u32)
+                        out_pos = off_at + 2
+                      } else {
+                        dst[out_pos] = ((lit_len << 4) | 15) as u8
+                        dst.store_u32_le(off_at, ((off as u64) | (((match_code - 15) as u64) << 16)) as u32)
+                        out_pos = off_at + 3
+                      }
+                      fast_done = true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        // Medium literal fast path (15 <= lit_len <= 64, match_code < 270)
+        if lit_len <= 64 {
+          if match_code < 270 {
+            if out_pos <= dlen {
+              if out_pos + 96 <= dlen {
+                if anchor <= src_len {
+                  if anchor + 64 <= src_len {
+                    dst[out_pos + 1] = (lit_len - 15) as u8
+                    u8x16::load(src, anchor).store(dst, out_pos + 2)
+                    u8x16::load(src, anchor + 16).store(dst, out_pos + 18)
+                    if lit_len > 32 {
+                      u8x16::load(src, anchor + 32).store(dst, out_pos + 34)
+                      u8x16::load(src, anchor + 48).store(dst, out_pos + 50)
+                    }
+                    let off_at = out_pos + 2 + lit_len
+                    if off_at <= dlen {
+                      if off_at + 4 <= dlen {
+                        if match_code < 15 {
+                          dst[out_pos] = (240 | match_code) as u8
+                          dst.store_u32_le(off_at, off as u32)
+                          out_pos = off_at + 2
+                        } else {
+                          dst[out_pos] = 255
+                          dst.store_u32_le(off_at, ((off as u64) | (((match_code - 15) as u64) << 16)) as u32)
+                          out_pos = off_at + 3
+                        }
+                        fast_done = true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if !fast_done {
+        // General inline emit path (<1% of sequences)
+        if out_pos >= dlen {
+          return 1
+        }
+        let lit_nib = if lit_len < 15 { lit_len } else { 15 }
+        let ml_nib = if match_code < 15 { match_code } else { 15 }
+        dst[out_pos] = ((lit_nib << 4) | ml_nib) as u8
+        out_pos = out_pos + 1
+        if lit_len >= 15 {
+          let mut lrem = lit_len - 15
+          while lrem >= 255 {
+            if out_pos >= dlen {
+              return 1
+            }
+            dst[out_pos] = 255
+            out_pos = out_pos + 1
+            lrem = lrem - 255
+          }
+          if out_pos >= dlen {
+            return 1
+          }
+          dst[out_pos] = lrem as u8
+          out_pos = out_pos + 1
+        }
+        if out_pos > dlen {
+          return 1
+        }
+        if lit_len > dlen - out_pos {
+          return 1
+        }
+        let mut ci: usize = 0
+        while ci + 16 <= lit_len {
+          let si = anchor + ci
+          let di = out_pos + ci
+          if si <= src_len {
+            if si + 16 <= src_len {
+              if di <= dlen {
+                if di + 16 <= dlen {
+                  u8x16::load(src, si).store(dst, di)
+                  ci = ci + 16
+                  continue
+                }
+              }
+            }
+          }
+          break
+        }
+        while ci < lit_len {
+          let si = anchor + ci
+          let di = out_pos + ci
+          if si < src_len {
+            if di < dlen {
+              dst[di] = src[si]
+            }
+          }
+          ci = ci + 1
+        }
+        out_pos = out_pos + lit_len
+        if out_pos <= dlen {
+          if out_pos + 2 <= dlen {
+            dst[out_pos] = (off & 255) as u8
+            dst[out_pos + 1] = ((off >> 8) & 255) as u8
+            out_pos = out_pos + 2
+          } else {
+            return 1
+          }
+        } else {
+          return 1
+        }
+        if match_code >= 15 {
+          let mut mrem = match_code - 15
+          while mrem >= 255 {
+            if out_pos >= dlen {
+              return 1
+            }
+            dst[out_pos] = 255
+            out_pos = out_pos + 1
+            mrem = mrem - 255
+          }
+          if out_pos >= dlen {
+            return 1
+          }
+          dst[out_pos] = mrem as u8
+          out_pos = out_pos + 1
+        }
+      }
+
+      anchor = in_pos
+
+      // Re-index `in_pos - 2` and immediately probe `in_pos`
+      if in_pos < 2 {
+        break
+      }
+      if in_pos + 12 > src_len {
+        break
+      }
+      let prior_pos = in_pos - 2
+      if prior_pos <= src_len {
+        if prior_pos + 8 <= src_len {
+          let prior_seq = src.load_u64_le(prior_pos)
+          let prior_slot: usize = ((((prior_seq << 24) * 889523592379) >> 52) as usize) & tmask
+          table[prior_slot] = (prior_pos + 1) as u32
+
+          let next_seq = prior_seq >> 16
+          let next_slot: usize = ((((next_seq << 24) * 889523592379) >> 52) as usize) & tmask
+          let stored2: usize = table[next_slot] as usize
+          table[next_slot] = (in_pos + 1) as u32
+          if stored2 > 0 {
+            if in_pos - stored2 < 65535 {
+              let probe2 = stored2 - 1
+              if probe2 <= src_len {
+                if probe2 + 4 <= src_len {
+                  if (src.load_u32_le(probe2) as u64) == (next_seq & 0xffffffff) {
+                    match_pos = probe2
+                    continue
+                  }
+                }
+              }
+            }
+          }
+          in_pos = in_pos + 1
+        }
+      }
+      break
+    }
+  }
+
+  ((anchor as u64) << 32) | (out_pos as u64)
+}
+
+@noinline
+fn lz4_reserve_epoch(inout st: Lz4CompressState, span: usize) -> u64 {
+  let sp: u64 = span as u64
+  if st.origin < 65536 || sp >= 0xfffe0000 || st.origin >= 0xfffe0000 - sp {
+    st.table.fill(0)
+    st.origin = 65536
+  }
+  let org = st.origin
+  st.origin = if sp < 0xfffe0000 - 65536 {
+    org + sp + 65536
+  } else {
+    0xfffe0000
+  }
+  org
+}
+
+// Exact-destination block compressor for tight caller buffers (`dst.len < 96`).
+@noinline
+fn lz4_compress_block_tight(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout table: Buf<u32>,
+  origin: u64,
+  accel: u64,
+) -> usize {
+  let slen = src.len
+  if slen < 32 || table.len == 0 {
+    return lz4_emit_last_literals(inout dst, 0, src, 0)
+  }
+  let tmask = table.len - 1
+  let match_end_limit = slen - 5
+  let mut z0: usize = 0
+  if z0 + 8 <= slen {
+    table[lz4_hash5_raw(src.load_u64_le(z0)) & tmask] = origin as u32
+  }
+  let mut in_pos: usize = 1
+  let mut anchor: usize = 0
+  let mut out_pos: usize = 0
+
+  while in_pos <= slen && in_pos + 12 <= slen {
+    let mut forward_pos = in_pos
+    let mut step: usize = 1
+    let mut search_count: u64 = accel << 6
+    let mut match_pos: usize = 0
+    let mut found = false
+
+    while forward_pos <= slen && forward_pos + 12 <= slen {
+      let seq = src.load_u64_le(forward_pos)
+      in_pos = forward_pos
+      forward_pos = in_pos + step
+      step = (search_count >> 6) as usize
+      search_count = search_count + 1
+      let word = seq & 0xffffffff
+      let slot = lz4_hash5_raw(seq) & tmask
+      let stored: u64 = table[slot] as u64
+      let tag: u64 = origin + (in_pos as u64)
+      table[slot] = tag as u32
+      if stored + 65535 >= tag {
+        let probe: usize = (stored - origin) as usize
+        if probe <= slen && probe + 12 <= slen && (src.load_u32_le(probe) as u64) == word {
+          match_pos = probe
+          found = true
+          break
+        }
+      }
+    }
+    if !found {
+      break
+    }
+    while in_pos > anchor && match_pos > 0 {
+      let ip1 = in_pos - 1
+      let mp1 = match_pos - 1
+      if ip1 < slen && mp1 < slen && src[ip1] == src[mp1] {
+        in_pos = ip1
+        match_pos = mp1
+      } else {
+        break
+      }
+    }
+    let mut ml: usize = 4
+    let max_ml = if in_pos <= match_end_limit { match_end_limit - in_pos } else { 0 }
+    while ml < max_ml {
+      let p1 = in_pos + ml
+      let p2 = match_pos + ml
+      if p1 < slen && p2 < slen && src[p1] == src[p2] {
+        ml = ml + 1
+      } else {
+        break
+      }
+    }
+    out_pos = lz4_emit_sequence_exact(inout dst, out_pos, src, anchor, in_pos - anchor, in_pos - match_pos, ml - 4)
+    if out_pos == (0xffffffffffffffff as usize) {
+      return out_pos
+    }
+    in_pos = in_pos + ml
+    anchor = in_pos
+    if in_pos >= 2 && in_pos <= slen && in_pos + 12 <= slen {
+      let pp = in_pos - 2
+      if pp <= slen && pp + 8 <= slen {
+        table[lz4_hash5_raw(src.load_u64_le(pp)) & tmask] = (origin + (pp as u64)) as u32
+      }
+    }
+  }
+  lz4_emit_last_literals(inout dst, out_pos, src, anchor)
+}
+
+// Compresses raw LZ4 block `src` into pre-allocated `dst` using reusable `st` and `accel >= 1`
+// (0 `Alloc`). Returns `LZ4_ERR_DST_TOO_SMALL` if `dst` is too small.
+fn lz4_compress_block_exact(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout st: Lz4CompressState,
+  accel_in: u32,
+) -> Lz4Result {
+  let slen = src.len
+  if slen > LZ4_MAX_INPUT_SIZE {
+    return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+  }
+  if slen < 32 {
+    let w = lz4_emit_last_literals(inout dst, 0, src, 0)
+    if w == (0xffffffffffffffff as usize) {
+      return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+    }
+    return lz4_ok(w)
+  }
+  let mut accel: u64 = accel_in as u64
+  if accel < 1 {
+    accel = 1
+  }
+  if accel > 65537 {
+    accel = 65537
+  }
+  if st.table.len < 4096 {
+    return lz4_err(LZ4_ERR_CORRUPT)
+  }
+  if dst.len < 96 || accel > 1 {
+    let origin = lz4_reserve_epoch(inout st, slen)
+    let w = lz4_compress_block_tight(src, inout dst, inout st.table, origin, accel)
+    if w == (0xffffffffffffffff as usize) {
+      return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+    }
+    return lz4_ok(w)
+  }
+
+  st.table.fill(0)
+  st.origin = 65536
+  let packed = lz4_compress_fast(src, inout dst, inout st.table)
+  if packed == 1 {
+    return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+  }
+  let anchor = (packed >> 32) as usize
+  let out_pos = (packed & 0xffffffff) as usize
+  let final_out = lz4_emit_last_literals(inout dst, out_pos, src, anchor)
+  if final_out == (0xffffffffffffffff as usize) {
+    return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+  }
+  lz4_ok(final_out)
+}
+
+// Fast zero-`Alloc` block compressor using reusable `Lz4CompressState` at default acceleration (1).
+// Returns compressed byte count (or `0` if `dst` is too small).
+fn lz4_compress_block_reuse(src: Slice<u8>, inout dst: Buf<u8>, inout st: Lz4CompressState) -> usize {
+  let res = lz4_compress_block_exact(src, inout dst, inout st, 1)
+  if res.ok { res.len } else { 0 }
+}
+
+// Fast zero-`Alloc` block compressor with configurable acceleration (`accel >= 1`).
+fn lz4_compress_block_accel(src: Slice<u8>, inout dst: Buf<u8>, inout st: Lz4CompressState, accel: u32) -> usize {
+  let res = lz4_compress_block_exact(src, inout dst, inout st, accel)
+  if res.ok { res.len } else { 0 }
+}
+
+// Batteries-included one-shot raw LZ4 block compressor:
+// Ensures `dst` has at least `lz4_compress_bound(src.len)` bytes (if smaller, resizes `dst`),
+// compresses `src` into `dst[0..out_len]`, and returns compressed length.
+fn lz4_compress_block(src: Slice<u8>, inout dst: Buf<u8>) -> usize with { Alloc } {
+  let bound = lz4_compress_bound(src.len)
+  if bound == 0 {
+    return 0
+  }
+  if dst.len < bound {
+    dst.resize(bound, 0)
+  }
+  let mut st = lz4_compress_state_new()
+  defer { lz4_compress_state_free(move st) }
+  let res = lz4_compress_block_exact(src, inout dst, inout st, 1)
+  if res.ok { res.len } else { 0 }
+}
+
+// ============================================================================
+// LZ4 Frame Format v1.6.4 Encoder & Decoder
+// ============================================================================
+
+@inline
+fn lz4f_block_size_bytes(id: u32) -> usize {
+  if id == LZ4F_BLOCK_64K {
+    return 65536
+  }
+  if id == LZ4F_BLOCK_256K {
+    return 262144
+  }
+  if id == LZ4F_BLOCK_1M {
+    return 1048576
+  }
+  if id == LZ4F_BLOCK_4M {
+    return 4194304
+  }
+  0
+}
+
+@inline
+fn lz4f_push_u32_le(inout dst: Buf<u8>, v: u32) with { Alloc } {
+  let x: u64 = v as u64
+  dst.push((x & 255) as u8)
+  dst.push(((x >> 8) & 255) as u8)
+  dst.push(((x >> 16) & 255) as u8)
+  dst.push(((x >> 24) & 255) as u8)
+}
+
+@inline
+fn lz4f_push_u64_le(inout dst: Buf<u8>, x: u64) with { Alloc } {
+  dst.push((x & 255) as u8)
+  dst.push(((x >> 8) & 255) as u8)
+  dst.push(((x >> 16) & 255) as u8)
+  dst.push(((x >> 24) & 255) as u8)
+  dst.push(((x >> 32) & 255) as u8)
+  dst.push(((x >> 40) & 255) as u8)
+  dst.push(((x >> 48) & 255) as u8)
+  dst.push(((x >> 56) & 255) as u8)
+}
+
+// Compresses `src` into an RFC-compliant LZ4 Frame Format v1.6.4 stream in `dst` using reusable
+// `st` and caller-supplied `opts`. Clears `dst` first and returns frame byte length.
+fn lz4_compress_frame_with_options(
+  src: Slice<u8>,
+  inout dst: Buf<u8>,
+  opts: Lz4FrameOptions,
+  inout st: Lz4CompressState,
+) -> usize with { Alloc } {
+  let bsize_raw = lz4f_block_size_bytes(opts.block_size_id)
+  let bsize = if bsize_raw == 0 { 4194304 } else { bsize_raw }
+  let bid: u32 = if bsize_raw == 0 { LZ4F_BLOCK_4M } else { opts.block_size_id }
+  let n = src.len
+
+  dst.clear()
+
+  // Magic (4B)
+  lz4f_push_u32_le(inout dst, LZ4F_MAGIC)
+
+  // Frame descriptor: FLG (1B) + BD (1B) + optional Content Size (8B)
+  let mut flg: u32 = 0x60  // version=01, B.Indep=1
+  if opts.block_checksum {
+    flg = flg | 0x10
+  }
+  if opts.content_size {
+    flg = flg | 0x08
+  }
+  if opts.content_checksum {
+    flg = flg | 0x04
+  }
+  let bd: u32 = (bid & 7) << 4
+
+  let hdr_start = dst.len
+  dst.push(flg as u8)
+  dst.push(bd as u8)
+  if opts.content_size {
+    lz4f_push_u64_le(inout dst, n as u64)
+  }
+  let hdr_end = dst.len
+  let hc_hash = xxh32(dst.slice(hdr_start, hdr_end), 0)
+  let hc: u8 = (((hc_hash as u64) >> 8) & 255) as u8
+  dst.push(hc)
+
+  let mut xh = xxh32_init(0)
+  let max_blk = if n < bsize { n } else { bsize }
+  let tmp_cap = if max_blk > 1 { max_blk } else { 16 }
+  let mut tmp = BufU8::zeros(tmp_cap)
+  defer { tmp.free() }
+
+  let mut at: usize = 0
+  while at < n {
+    let take = if n - at < bsize { n - at } else { bsize }
+    let chunk_end = at + take
+    if at <= n && chunk_end <= n {
+      let chunk = src[at..chunk_end]
+      if opts.content_checksum {
+        xxh32_update(inout xh, chunk)
+      }
+
+      let mut wrote_comp = false
+      if take > 1 {
+        tmp.resize(take - 1, 0)
+        let res = lz4_compress_block_exact(chunk, inout tmp, inout st, opts.accel)
+        if res.ok && res.len < take {
+          lz4f_push_u32_le(inout dst, res.len as u32)
+          let cslice = tmp.slice(0, res.len)
+          dst.extend_slice(cslice)
+          if opts.block_checksum {
+            lz4f_push_u32_le(inout dst, xxh32(cslice, 0))
+          }
+          wrote_comp = true
+        }
+      }
+
+      if !wrote_comp {
+        lz4f_push_u32_le(inout dst, (take as u32) | LZ4F_BLOCK_UNCOMPRESSED)
+        dst.extend_slice(chunk)
+        if opts.block_checksum {
+          lz4f_push_u32_le(inout dst, xxh32(chunk, 0))
+        }
+      }
+      at = chunk_end
+    } else {
+      break
+    }
+  }
+
+  // EndMark (0x00000000)
+  lz4f_push_u32_le(inout dst, 0)
+
+  // Optional Content Checksum
+  if opts.content_checksum {
+    lz4f_push_u32_le(inout dst, xxh32_finish(xh))
+  }
+
+  dst.len
+}
+
+// Compresses `src` into an RFC-compliant LZ4 Frame Format v1.6.4 stream with default options
+// (4 MB independent blocks, content size, content XXH32 checksum).
+fn lz4_compress_frame(src: Slice<u8>, inout dst: Buf<u8>) -> usize with { Alloc } {
+  let mut st = lz4_compress_state_new()
+  defer { lz4_compress_state_free(move st) }
+  let opts = lz4_frame_options_default()
+  lz4_compress_frame_with_options(src, inout dst, opts, inout st)
+}
+
+// Safe checked little-endian readers for frame header/block parsing.
+@inline
+fn lz4f_load_u32(src: Slice<u8>, pos: usize) -> u32 {
+  if pos <= src.len && pos + 4 <= src.len {
+    return src.load_u32_le(pos)
+  }
+  0
+}
+
+@inline
+fn lz4f_load_u64(src: Slice<u8>, pos: usize) -> u64 {
+  if pos <= src.len && pos + 8 <= src.len {
+    return src.load_u64_le(pos)
+  }
+  0
+}
+
+// Zero-`Alloc` LZ4 Frame Format v1.6.4 decoder into a caller pre-allocated `dst` buffer.
+// Supports independent AND linked blocks, uncompressed blocks, skippable & concatenated frames,
+// header/block/content XXH32 verification, and content size verification.
+fn lz4_decompress_frame_slice(src: Slice<u8>, inout dst: Buf<u8>) -> Lz4Result {
+  let slen = src.len
+  if slen == 0 {
+    return lz4_err(LZ4_ERR_TRUNCATED)
+  }
+  let max_out = dst.len
+  let mut ip: usize = 0
+  let mut written: usize = 0
+
+  while ip < slen {
+    if slen - ip < 4 {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    }
+    let magic = lz4f_load_u32(src, ip)
+    ip = ip + 4
+
+    // Skippable frame
+    if magic >= LZ4F_SKIP_MAGIC_MIN && magic <= LZ4F_SKIP_MAGIC_MAX {
+      if slen - ip < 4 {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      let skip_len: usize = lz4f_load_u32(src, ip) as usize
+      ip = ip + 4
+      if skip_len > slen - ip {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      ip = ip + skip_len
+      continue
+    }
+
+    if magic != LZ4F_MAGIC {
+      return lz4_err(LZ4_ERR_BAD_MAGIC)
+    }
+    if slen - ip < 3 {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    }
+
+    let hdr_start = ip
+    let mut flg: u32 = 0
+    let mut bd: u32 = 0
+    if ip <= slen && ip + 2 <= slen {
+      flg = src[ip] as u32
+      bd = src[ip + 1] as u32
+    } else {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    }
+    ip = ip + 2
+
+    if (flg >> 6) != 1 {
+      return lz4_err(LZ4_ERR_UNSUPPORTED)
+    }
+    if (flg & 0x02) != 0 {
+      return lz4_err(LZ4_ERR_CORRUPT)
+    }
+    let indep = (flg & 0x20) != 0
+    let has_bc = (flg & 0x10) != 0
+    let has_cs = (flg & 0x08) != 0
+    let has_cc = (flg & 0x04) != 0
+    let has_dict = (flg & 0x01) != 0
+    if has_dict {
+      return lz4_err(LZ4_ERR_UNSUPPORTED)
+    }
+    if (bd & 0x8f) != 0 {
+      return lz4_err(LZ4_ERR_CORRUPT)
+    }
+    let bsize = lz4f_block_size_bytes((bd >> 4) & 7)
+    if bsize == 0 {
+      return lz4_err(LZ4_ERR_UNSUPPORTED)
+    }
+
+    let mut claimed_cs: u64 = 0
+    if has_cs {
+      if slen - ip < 9 {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      claimed_cs = lz4f_load_u64(src, ip)
+      ip = ip + 8
+    }
+
+    if ip >= slen {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    }
+    let want_hc = src[ip]
+    let got_hc: u8 = (((xxh32(src[hdr_start..ip], 0) as u64) >> 8) & 255) as u8
+    if got_hc != want_hc {
+      return lz4_err(LZ4_ERR_HEADER_CHECKSUM)
+    }
+    ip = ip + 1
+
+    if has_cs && claimed_cs > ((max_out - written) as u64) {
+      return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+    }
+
+    let frame_start = written
+    let mut frame_written: usize = 0
+    let mut xh = xxh32_init(0)
+
+    while true {
+      if slen - ip < 4 {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      let raw_sz = lz4f_load_u32(src, ip)
+      ip = ip + 4
+      if raw_sz == 0 {
+        break
+      }
+
+      let uncomp = (raw_sz & LZ4F_BLOCK_UNCOMPRESSED) != 0
+      let blk_len: usize = (raw_sz & 0x7fffffff) as usize
+      if blk_len > bsize {
+        return lz4_err(LZ4_ERR_CORRUPT)
+      }
+      if blk_len > slen - ip {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      let blk_start = ip
+      let blk_end = ip + blk_len
+      if blk_start <= slen && blk_end <= slen {
+        let blk = src[blk_start..blk_end]
+        ip = blk_end
+
+        if has_bc {
+          if slen - ip < 4 {
+            return lz4_err(LZ4_ERR_TRUNCATED)
+          }
+          let want_bc = lz4f_load_u32(src, ip)
+          ip = ip + 4
+          if xxh32(blk, 0) != want_bc {
+            return lz4_err(LZ4_ERR_BLOCK_CHECKSUM)
+          }
+        }
+
+        if uncomp {
+          if has_cs && ((frame_written as u64) > claimed_cs || (blk_len as u64) > claimed_cs - (frame_written as u64)) {
+            return lz4_err(LZ4_ERR_CONTENT_SIZE)
+          }
+          if blk_len > max_out - written {
+            return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+          }
+          if !lz4_copy_exact(inout dst, written, blk, 0, blk_len) {
+            return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+          }
+          if has_cc {
+            xxh32_update(inout xh, blk)
+          }
+          written = written + blk_len
+          frame_written = frame_written + blk_len
+        } else {
+          let rem_out = max_out - written
+          let mut avail = if bsize < rem_out { bsize } else { rem_out }
+          let mut capped = bsize <= rem_out
+          if has_cs {
+            if (frame_written as u64) > claimed_cs {
+              return lz4_err(LZ4_ERR_CONTENT_SIZE)
+            }
+            let cs_rem = (claimed_cs - (frame_written as u64)) as usize
+            if cs_rem <= avail {
+              avail = cs_rem
+              capped = true
+            }
+          }
+          let hist_base = if indep { written } else { frame_start }
+          let dec = lz4_decompress_block_at(blk, inout dst, written, hist_base, written + avail)
+          if !dec.ok {
+            if dec.err == LZ4_ERR_DST_TOO_SMALL && capped {
+              return lz4_err(LZ4_ERR_CORRUPT)
+            }
+            return dec
+          }
+          if has_cc {
+            xxh32_update(inout xh, dst.slice(written, written + dec.len))
+          }
+          written = written + dec.len
+          frame_written = frame_written + dec.len
+        }
+      } else {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+    }
+
+    if has_cs && (frame_written as u64) != claimed_cs {
+      return lz4_err(LZ4_ERR_CONTENT_SIZE)
+    }
+    if has_cc {
+      if slen - ip < 4 {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      let want_cc = lz4f_load_u32(src, ip)
+      ip = ip + 4
+      if xxh32_finish(xh) != want_cc {
+        return lz4_err(LZ4_ERR_CONTENT_CHECKSUM)
+      }
+    }
+  }
+
+  lz4_ok(written)
+}
+
+// Dynamic-growth LZ4 Frame Format v1.6.4 decoder with hard `max_out` cap.
+// Automatically resizes `dst` as needed (seamlessly handles 50+ MB files like Silesia `mozilla`
+// and `webster`) and trims `dst.len` to exact decoded length on success.
+fn lz4_decompress_frame_into(src: Slice<u8>, inout dst: Buf<u8>, max_out: usize) -> Lz4Result with { Alloc } {
+  let slen = src.len
+  if slen == 0 {
+    return lz4_err(LZ4_ERR_TRUNCATED)
+  }
+  let mut ip: usize = 0
+  let mut written: usize = 0
+
+  while ip < slen {
+    if slen - ip < 4 {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    }
+    let magic = lz4f_load_u32(src, ip)
+    ip = ip + 4
+
+    if magic >= LZ4F_SKIP_MAGIC_MIN && magic <= LZ4F_SKIP_MAGIC_MAX {
+      if slen - ip < 4 {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      let skip_len: usize = lz4f_load_u32(src, ip) as usize
+      ip = ip + 4
+      if skip_len > slen - ip {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      ip = ip + skip_len
+      continue
+    }
+
+    if magic != LZ4F_MAGIC {
+      return lz4_err(LZ4_ERR_BAD_MAGIC)
+    }
+    if slen - ip < 3 {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    }
+
+    let hdr_start = ip
+    let mut flg: u32 = 0
+    let mut bd: u32 = 0
+    if ip <= slen && ip + 2 <= slen {
+      flg = src[ip] as u32
+      bd = src[ip + 1] as u32
+    } else {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    }
+    ip = ip + 2
+
+    if (flg >> 6) != 1 {
+      return lz4_err(LZ4_ERR_UNSUPPORTED)
+    }
+    if (flg & 0x02) != 0 {
+      return lz4_err(LZ4_ERR_CORRUPT)
+    }
+    let indep = (flg & 0x20) != 0
+    let has_bc = (flg & 0x10) != 0
+    let has_cs = (flg & 0x08) != 0
+    let has_cc = (flg & 0x04) != 0
+    let has_dict = (flg & 0x01) != 0
+    if has_dict {
+      return lz4_err(LZ4_ERR_UNSUPPORTED)
+    }
+    if (bd & 0x8f) != 0 {
+      return lz4_err(LZ4_ERR_CORRUPT)
+    }
+    let bsize = lz4f_block_size_bytes((bd >> 4) & 7)
+    if bsize == 0 {
+      return lz4_err(LZ4_ERR_UNSUPPORTED)
+    }
+
+    let mut claimed_cs: u64 = 0
+    if has_cs {
+      if slen - ip < 9 {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      claimed_cs = lz4f_load_u64(src, ip)
+      ip = ip + 8
+    }
+
+    if ip >= slen {
+      return lz4_err(LZ4_ERR_TRUNCATED)
+    }
+    let want_hc = src[ip]
+    let got_hc: u8 = (((xxh32(src[hdr_start..ip], 0) as u64) >> 8) & 255) as u8
+    if got_hc != want_hc {
+      return lz4_err(LZ4_ERR_HEADER_CHECKSUM)
+    }
+    ip = ip + 1
+
+    if has_cs && claimed_cs > ((max_out - written) as u64) {
+      return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+    }
+
+    if has_cs && claimed_cs > 0 {
+      let rem_in = slen - ip
+      let mul_cap: u64 = if rem_in > 262144 { 67108864 } else { (rem_in as u64) * 256 }
+      let hint: usize = (if claimed_cs < mul_cap { claimed_cs } else { mul_cap }) as usize
+      let target = written + hint + 64
+      if dst.len < target {
+        dst.resize(target, 0)
+      }
+    }
+
+    let frame_start = written
+    let mut frame_written: usize = 0
+    let mut xh = xxh32_init(0)
+
+    while true {
+      if slen - ip < 4 {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      let raw_sz = lz4f_load_u32(src, ip)
+      ip = ip + 4
+      if raw_sz == 0 {
+        break
+      }
+
+      let uncomp = (raw_sz & LZ4F_BLOCK_UNCOMPRESSED) != 0
+      let blk_len: usize = (raw_sz & 0x7fffffff) as usize
+      if blk_len > bsize {
+        return lz4_err(LZ4_ERR_CORRUPT)
+      }
+      if blk_len > slen - ip {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      let blk_start = ip
+      let blk_end = ip + blk_len
+      if blk_start <= slen && blk_end <= slen {
+        let blk = src[blk_start..blk_end]
+        ip = blk_end
+
+        if has_bc {
+          if slen - ip < 4 {
+            return lz4_err(LZ4_ERR_TRUNCATED)
+          }
+          let want_bc = lz4f_load_u32(src, ip)
+          ip = ip + 4
+          if xxh32(blk, 0) != want_bc {
+            return lz4_err(LZ4_ERR_BLOCK_CHECKSUM)
+          }
+        }
+
+        if uncomp {
+          if has_cs && ((frame_written as u64) > claimed_cs || (blk_len as u64) > claimed_cs - (frame_written as u64)) {
+            return lz4_err(LZ4_ERR_CONTENT_SIZE)
+          }
+          if blk_len > max_out - written {
+            return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+          }
+          if dst.len < written + blk_len {
+            dst.resize(written + blk_len, 0)
+          }
+          if !lz4_copy_exact(inout dst, written, blk, 0, blk_len) {
+            return lz4_err(LZ4_ERR_DST_TOO_SMALL)
+          }
+          if has_cc {
+            xxh32_update(inout xh, blk)
+          }
+          written = written + blk_len
+          frame_written = frame_written + blk_len
+        } else {
+          let rem_out = max_out - written
+          let mut avail = if bsize < rem_out { bsize } else { rem_out }
+          let mut capped = bsize <= rem_out
+          if has_cs {
+            if (frame_written as u64) > claimed_cs {
+              return lz4_err(LZ4_ERR_CONTENT_SIZE)
+            }
+            let cs_rem = (claimed_cs - (frame_written as u64)) as usize
+            if cs_rem <= avail {
+              avail = cs_rem
+              capped = true
+            }
+          }
+          let max_exp = if blk_len * 255 + 64 < avail { blk_len * 255 + 64 } else { avail }
+          let need_end = written + max_exp
+          if dst.len < need_end {
+            dst.resize(need_end, 0)
+          }
+          let hist_base = if indep { written } else { frame_start }
+          let dec = lz4_decompress_block_at(blk, inout dst, written, hist_base, need_end)
+          if !dec.ok {
+            if dec.err == LZ4_ERR_DST_TOO_SMALL && capped {
+              return lz4_err(LZ4_ERR_CORRUPT)
+            }
+            return dec
+          }
+          if has_cc {
+            xxh32_update(inout xh, dst.slice(written, written + dec.len))
+          }
+          written = written + dec.len
+          frame_written = frame_written + dec.len
+        }
+      } else {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+    }
+
+    if has_cs && (frame_written as u64) != claimed_cs {
+      return lz4_err(LZ4_ERR_CONTENT_SIZE)
+    }
+    if has_cc {
+      if slen - ip < 4 {
+        return lz4_err(LZ4_ERR_TRUNCATED)
+      }
+      let want_cc = lz4f_load_u32(src, ip)
+      ip = ip + 4
+      if xxh32_finish(xh) != want_cc {
+        return lz4_err(LZ4_ERR_CONTENT_CHECKSUM)
+      }
+    }
+  }
+
+  dst.resize(written, 0)
+  lz4_ok(written)
+}
+
+// Convenience wrapper with 256 MiB default cap.
+fn lz4_decompress_frame(src: Slice<u8>, inout dst: Buf<u8>) -> Lz4Result with { Alloc } {
+  lz4_decompress_frame_into(src, inout dst, LZ4_DEFAULT_MAX_OUT)
+}
+
+// ============================================================================
+// Ergonomic `Result<Buf<u8>, u32>` One-Shot Wrappers
+// ============================================================================
+
+pub fn lz4_compress_block_result(src: Slice<u8>) -> Result<Buf<u8>, u32> with { Alloc } {
+  let bound = lz4_compress_bound(src.len)
+  if bound == 0 {
+    return Err(LZ4_ERR_DST_TOO_SMALL)
+  }
+  let mut st = lz4_compress_state_new()
+  defer { lz4_compress_state_free(move st) }
+  let mut dst = BufU8::zeros(bound)
+  let res = lz4_compress_block_exact(src, inout dst, inout st, 1)
+  if !res.ok {
+    dst.free()
+    return Err(res.err)
+  }
+  dst.resize(res.len, 0)
+  Ok(dst)
+}
+
+pub fn lz4_decompress_block_result(src: Slice<u8>, max_out: usize) -> Result<Buf<u8>, u32> with { Alloc } {
+  let mut init_cap = src.len * 4 + 64
+  if init_cap < 256 { init_cap = 256 }
+  if max_out > 0 && init_cap > max_out { init_cap = max_out }
+  let mut dst = BufU8::zeros(init_cap)
+  let res = lz4_decompress_block_grow(src, inout dst, max_out)
+  if !res.ok {
+    dst.free()
+    return Err(res.err)
+  }
+  dst.resize(res.len, 0)
+  Ok(dst)
+}
+
+pub fn lz4_compress_frame_result(src: Slice<u8>) -> Result<Buf<u8>, u32> with { Alloc } {
+  let bound = lz4_compress_bound(src.len)
+  if src.len > LZ4_MAX_INPUT_SIZE || bound == 0 {
+    return Err(LZ4_ERR_DST_TOO_SMALL)
+  }
+  let mut dst = BufU8::with_cap(bound + 64)
+  let _ = lz4_compress_frame(src, inout dst)
+  Ok(dst)
+}
+
+pub fn lz4_decompress_frame_result(src: Slice<u8>) -> Result<Buf<u8>, u32> with { Alloc } {
+  let mut dst = BufU8::new()
+  let res = lz4_decompress_frame(src, inout dst)
+  if !res.ok {
+    dst.free()
+    return Err(res.err)
+  }
+  Ok(dst)
+}

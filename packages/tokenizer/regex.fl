@@ -1,0 +1,2106 @@
+// packages/tokenizer/regex.fl — Tiktoken cl100k_base/o200k_base/DeepSeek pre-tokenizer
+// splitter (zero-copy span emission into `VecU32`) plus a general bytecode backtracking
+// regex engine with literals, `.`, `[a-z]`/`[^...]`, `*`, `+`, `?`, `{m,n}`, `|`,
+// `\d`, `\w`, `\s`, anchors `^`/`$`, groups, and negative/positive lookahead `(?!...)`/`(?=...)`.
+
+use "std/bytes.fl"
+use "std/vec.fl"
+use "std/utf8.fl"
+use "unicode_table.fl"
+
+// ============================================================================
+// Slice & VecU32 / VecU64 helpers
+// ============================================================================
+
+fn tok_slice_byte(xs: Slice<u8>, idx: usize) -> u8 {
+  if idx < xs.len {
+    return xs[idx]
+  }
+  0
+}
+
+fn tok_slice_sub(xs: Slice<u8>, start: usize, end: usize) -> Slice<u8> {
+  let e = min(end, xs.len)
+  if start <= e {
+    return xs[start..e]
+  }
+  ""
+}
+
+fn tok_vec32_set(inout v: VecU32, idx: usize, val: u32) {
+  vec32_set(inout v, idx, val)
+}
+
+fn tok_vec32_pop(inout v: VecU32) -> u32 {
+  vec32_pop(inout v)
+}
+
+// ============================================================================
+// UTF-8 codepoint decoding & Unicode character classification (\p{L}, \p{N}, \s)
+// ============================================================================
+
+fn utf8_decode_at(xs: Slice<u8>, pos: usize) -> Utf8Char {
+  if pos >= xs.len {
+    return Utf8Char { cp: 0, width: 0, valid: false }
+  }
+  let b0: u32 = tok_slice_byte(xs, pos)
+  if b0 < 0x80 {
+    return Utf8Char { cp: b0, width: 1, valid: true }
+  }
+  if b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < xs.len {
+    let b1: u32 = tok_slice_byte(xs, pos + 1)
+    if (b1 & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      return Utf8Char { cp: cp, width: 2, valid: true }
+    }
+  }
+  if b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < xs.len {
+    let b1: u32 = tok_slice_byte(xs, pos + 1)
+    let b2: u32 = tok_slice_byte(xs, pos + 2)
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      return Utf8Char { cp: cp, width: 3, valid: true }
+    }
+  }
+  if b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < xs.len {
+    let b1: u32 = tok_slice_byte(xs, pos + 1)
+    let b2: u32 = tok_slice_byte(xs, pos + 2)
+    let b3: u32 = tok_slice_byte(xs, pos + 3)
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      return Utf8Char { cp: cp, width: 4, valid: true }
+    }
+  }
+  Utf8Char { cp: b0, width: 1, valid: false }
+}
+
+fn uc_ascii_lower(b: u8) -> u8 {
+  if b >= b'A' && b <= b'Z' {
+    return b + 32
+  }
+  b
+}
+
+fn uc_is_newline(cp: u32) -> bool {
+  cp == 10 || cp == 13
+}
+
+fn uc_is_ws(cp: u32) -> bool {
+  if cp < 0x80 {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12
+  }
+  uc_class_nonascii(cp) == 6
+}
+
+fn uc_is_number(cp: u32) -> bool {
+  if cp < 0x80 {
+    return cp >= 0x30 && cp <= 0x39
+  }
+  uc_class_nonascii(cp) == 4
+}
+
+fn uc_is_mark(cp: u32) -> bool {
+  if cp < 0x80 {
+    return false
+  }
+  uc_class_nonascii(cp) == 5
+}
+
+fn uc_is_upper(cp: u32) -> bool {
+  if cp < 0x80 {
+    return cp >= 0x41 && cp <= 0x5A
+  }
+  uc_class_nonascii(cp) == 1
+}
+
+fn uc_is_lower(cp: u32) -> bool {
+  if cp < 0x80 {
+    return cp >= 0x61 && cp <= 0x7A
+  }
+  uc_class_nonascii(cp) == 2
+}
+
+fn uc_is_letter(cp: u32) -> bool {
+  if cp < 0x80 {
+    return (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)
+  }
+  let c = uc_class_nonascii(cp)
+  c >= 1 && c <= 3
+}
+
+// o200k character class A: [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+fn uc_is_o200k_a(cp: u32) -> bool {
+  if cp < 0x80 {
+    return cp >= 0x41 && cp <= 0x5A
+  }
+  let c = uc_class_nonascii(cp)
+  c == 1 || c == 3 || c == 5
+}
+
+// o200k character class B: [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+fn uc_is_o200k_b(cp: u32) -> bool {
+  if cp < 0x80 {
+    return cp >= 0x61 && cp <= 0x7A
+  }
+  let c = uc_class_nonascii(cp)
+  c == 2 || c == 3 || c == 5
+}
+
+fn uc_is_punct_or_sym(cp: u32) -> bool {
+  !uc_is_ws(cp) && !uc_is_letter(cp) && !uc_is_number(cp)
+}
+
+// Exact Unicode 15.1.0 [\p{P}\p{S}] (General Categories P* and S*).
+fn uc_is_unicode_ps(cp: u32) -> bool {
+  if cp < 0x80 {
+    return (cp >= 0x21 && cp <= 0x2F)
+      || (cp >= 0x3A && cp <= 0x40)
+      || (cp >= 0x5B && cp <= 0x60)
+      || (cp >= 0x7B && cp <= 0x7E)
+  }
+  uc_class_nonascii(cp) == 7
+}
+
+fn uc_is_ascii_punct_sym(cp: u32) -> bool {
+  cp < 0x80 && uc_is_unicode_ps(cp)
+}
+
+fn uc_is_ascii_letter(b: u8) -> bool {
+  (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+}
+
+// Exact Unicode 15.1.0 [\p{L}\p{M}].
+fn uc_is_letter_or_mark(cp: u32) -> bool {
+  if cp < 0x80 {
+    return (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)
+  }
+  let c = uc_class_nonascii(cp)
+  (c >= 1 && c <= 3) || c == 5
+}
+
+// Exact DeepSeek Stage 2 CJK + Hiragana + Katakana range: [一-龥぀-ゟ゠-ヿ]
+//   U+4E00..U+9FA5 (CJK Unified Ideographs)
+//   U+3040..U+309F (Hiragana)
+//   U+30A0..U+30FF (Katakana)
+fn uc_is_deepseek_cjk(cp: u32) -> bool {
+  (cp >= 0x4E00 && cp <= 0x9FA5)
+    || (cp >= 0x3040 && cp <= 0x309F)
+    || (cp >= 0x30A0 && cp <= 0x30FF)
+}
+
+// ============================================================================
+// Part 1: Tiktoken cl100k_base & o200k_base Pre-tokenizer Splitters
+//
+// cl100k_base:
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+//
+// o200k_base:
+// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+// |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+// |\p{N}{1,3}
+// | ?[^\s\p{L}\p{N}]+[\r\n/]*
+// |\s*[\r\n]+
+// |\s+(?!\S)
+// |\s+
+// ============================================================================
+
+fn cl100k_match_contraction(xs: Slice<u8>, pos: usize) -> usize {
+  if pos >= xs.len {
+    return pos
+  }
+  if tok_slice_byte(xs, pos) != b'\'' {
+    return pos
+  }
+  if pos + 2 <= xs.len {
+    let c1 = uc_ascii_lower(tok_slice_byte(xs, pos + 1))
+    if c1 == b's' || c1 == b't' || c1 == b'm' || c1 == b'd' {
+      return pos + 2
+    }
+    if pos + 3 <= xs.len {
+      let c2 = uc_ascii_lower(tok_slice_byte(xs, pos + 2))
+      if (c1 == b'r' && c2 == b'e') || (c1 == b'v' && c2 == b'e') || (c1 == b'l' && c2 == b'l') {
+        return pos + 3
+      }
+    }
+  }
+  pos
+}
+
+fn cl100k_scan_letters(xs: Slice<u8>, start: usize) -> usize {
+  let mut p = start
+  while p < xs.len {
+    let b = xs[p]
+    if b < 0x80 {
+      if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') {
+        p = p + 1
+        continue
+      }
+      break
+    }
+    let ch = utf8_decode_at(xs, p)
+    if ch.width == 0 || !uc_is_letter(ch.cp) {
+      break
+    }
+    p = p + ch.width
+  }
+  p
+}
+
+fn cl100k_scan_punct_and_nl(xs: Slice<u8>, start: usize) -> usize {
+  let mut p = start
+  while p < xs.len {
+    let ch = utf8_decode_at(xs, p)
+    if ch.width == 0 || !uc_is_punct_or_sym(ch.cp) {
+      break
+    }
+    p = p + ch.width
+  }
+  while p < xs.len {
+    let b = tok_slice_byte(xs, p)
+    if b == b'\r' || b == b'\n' {
+      p = p + 1
+    } else {
+      break
+    }
+  }
+  p
+}
+
+fn o200k_scan_punct_and_nl(xs: Slice<u8>, start: usize) -> usize {
+  let mut p = start
+  while p < xs.len {
+    let ch = utf8_decode_at(xs, p)
+    if ch.width == 0 || !uc_is_punct_or_sym(ch.cp) {
+      break
+    }
+    p = p + ch.width
+  }
+  while p < xs.len {
+    let b = tok_slice_byte(xs, p)
+    if b == b'\r' || b == b'\n' || b == b'/' {
+      p = p + 1
+    } else {
+      break
+    }
+  }
+  p
+}
+
+fn tok_scan_ws_branches(xs: Slice<u8>, pos: usize) -> usize {
+  let mut p = pos
+  let mut last_nl_end = pos
+  let mut prev_ws_start = pos
+  while p < xs.len {
+    let b = xs[p]
+    if b < 0x80 {
+      if b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12 {
+        prev_ws_start = p
+        p = p + 1
+        if b == 10 || b == 13 {
+          last_nl_end = p
+        }
+        continue
+      }
+      break
+    }
+    let ch = utf8_decode_at(xs, p)
+    if ch.width == 0 || !uc_is_ws(ch.cp) {
+      break
+    }
+    prev_ws_start = p
+    p = p + ch.width
+    if uc_is_newline(ch.cp) {
+      last_nl_end = p
+    }
+  }
+  if last_nl_end > pos {
+    return last_nl_end
+  }
+  if p == xs.len {
+    return p
+  }
+  if prev_ws_start > pos {
+    return prev_ws_start
+  }
+  p
+}
+
+// Build 256-byte ASCII character-class lookup table for O(1) L1 table-driven cl100k pre-tokenization:
+//   0 = non-ASCII (>= 0x80, triggers full UTF-8 fallback)
+//   1 = ASCII letter ([A-Za-z])
+//   2 = ASCII digit ([0-9])
+//   3 = ASCII space (0x20)
+//   4 = ASCII newline (\n, \r)
+//   5 = other ASCII whitespace (\t, \v, \f)
+//   6 = ASCII punctuation / symbol (everything else < 0x80)
+fn tok_init_ascii_cls(inout cls: Buf<u8>) {
+  for b in 0..128 {
+    let mut c: u8 = 6
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+      c = 1
+    } else if b >= 48 && b <= 57 {
+      c = 2
+    } else if b == 32 {
+      c = 3
+    } else if b == 10 || b == 13 {
+      c = 4
+    } else if b == 9 || b == 11 || b == 12 {
+      c = 5
+    }
+    if b < cls.len {
+      cls[b] = c
+    }
+  }
+}
+
+// Table-driven pure-ASCII leaf fast path for `cl100k_base` pre-tokenization (zero calls, zero spills).
+// Uses `cls: Slice<u8>` (length 256) for 1-load classification in L1 cache.
+// Returns `end > pos` when the entire span is ASCII-resolved, or `0` to fall back to full UTF-8.
+fn pretokenize_cl100k_ascii_tbl(xs: Slice<u8>, pos: usize, cls: Slice<u8>) -> usize {
+  let n = xs.len
+  if pos >= n || cls.len == 0 {
+    return n
+  }
+  let cmask = cls.len - 1
+  let b0: usize = xs[pos]
+  let c0 = cls[b0 & cmask]
+  if c0 == 0 {
+    return 0
+  }
+
+  // Hot case 1: leading space (c0 == 3)
+  if c0 == 3 {
+    let p1 = pos + 1
+    if p1 < n {
+      let b1: usize = xs[p1]
+      let c1 = cls[b1 & cmask]
+      if c1 == 1 {
+        let mut p = p1 + 1
+        while p < n {
+          let bx: usize = xs[p]
+          let cx = cls[bx & cmask]
+          if cx == 1 {
+            p = p + 1
+          } else {
+            if cx == 0 { return 0 }
+            return p
+          }
+        }
+        return p
+      }
+      if c1 == 6 {
+        let mut p = p1 + 1
+        while p < n {
+          let bx: usize = xs[p]
+          let cx = cls[bx & cmask]
+          if cx == 6 {
+            p = p + 1
+          } else {
+            if cx == 0 { return 0 }
+            break
+          }
+        }
+        while p < n {
+          let bx: usize = xs[p]
+          if cls[bx & cmask] == 4 {
+            p = p + 1
+          } else {
+            break
+          }
+        }
+        return p
+      }
+      if c1 == 2 {
+        return p1
+      }
+      if c1 == 0 {
+        return 0
+      }
+      // c1 is ws (3, 4, or 5)
+      let mut p = p1
+      let mut last_nl_end = pos
+      let mut prev_ws_start = pos
+      while p < n {
+        let bx: usize = xs[p]
+        let cx: u64 = cls[bx & cmask]
+        if (cx - 3) < 3 {
+          prev_ws_start = p
+          p = p + 1
+          if cx == 4 {
+            last_nl_end = p
+          }
+        } else {
+          if cx == 0 { return 0 }
+          break
+        }
+      }
+      if last_nl_end > pos { return last_nl_end }
+      if p == n { return p }
+      if prev_ws_start > pos { return prev_ws_start }
+      return p
+    }
+    return n
+  }
+
+  // Hot case 2: ASCII word (c0 == 1)
+  if c0 == 1 {
+    let mut p = pos + 1
+    while p < n {
+      let bx: usize = xs[p]
+      let cx = cls[bx & cmask]
+      if cx == 1 {
+        p = p + 1
+      } else {
+        if cx == 0 { return 0 }
+        return p
+      }
+    }
+    return p
+  }
+
+  // Hot case 3: ASCII punct / symbol (c0 == 6)
+  if c0 == 6 {
+    // Contraction check if b0 == '\''
+    if b0 == 39 {
+      if pos + 2 <= n {
+        let c1: u64 = xs[pos + 1] | 32
+        if c1 == 115 || c1 == 116 || c1 == 109 || c1 == 100 {
+          return pos + 2
+        }
+        if pos + 3 <= n {
+          let c2: u64 = xs[pos + 2] | 32
+          if (c1 == 114 && c2 == 101) || (c1 == 118 && c2 == 101) || (c1 == 108 && c2 == 108) {
+            return pos + 3
+          }
+        }
+      }
+    }
+    let p1 = pos + 1
+    if p1 < n {
+      let b1: usize = xs[p1]
+      let c1 = cls[b1 & cmask]
+      if c1 == 1 {
+        let mut p = p1 + 1
+        while p < n {
+          let bx: usize = xs[p]
+          let cx = cls[bx & cmask]
+          if cx == 1 {
+            p = p + 1
+          } else {
+            if cx == 0 { return 0 }
+            return p
+          }
+        }
+        return p
+      }
+      if c1 == 0 {
+        return 0
+      }
+      if c1 == 6 {
+        let mut p = p1 + 1
+        while p < n {
+          let bx: usize = xs[p]
+          let cx = cls[bx & cmask]
+          if cx == 6 {
+            p = p + 1
+          } else {
+            if cx == 0 { return 0 }
+            break
+          }
+        }
+        while p < n {
+          let bx: usize = xs[p]
+          if cls[bx & cmask] == 4 {
+            p = p + 1
+          } else {
+            break
+          }
+        }
+        return p
+      }
+      if c1 == 4 {
+        let mut p = p1 + 1
+        while p < n {
+          let bx: usize = xs[p]
+          if cls[bx & cmask] == 4 {
+            p = p + 1
+          } else {
+            break
+          }
+        }
+        return p
+      }
+      return p1
+    }
+    return n
+  }
+
+  // Digits (c0 == 2): \p{N}{1,3}
+  if c0 == 2 {
+    let mut p = pos + 1
+    let mut cnt: usize = 1
+    while cnt < 3 && p < n {
+      let bx: usize = xs[p]
+      let cx = cls[bx & cmask]
+      if cx == 2 {
+        p = p + 1
+        cnt = cnt + 1
+      } else {
+        if cx == 0 { return 0 }
+        break
+      }
+    }
+    return p
+  }
+
+  // Non-newline ASCII ws (\t, \v, \f: c0 == 5) can still prefix a letter!
+  if c0 == 5 {
+    let p1 = pos + 1
+    if p1 < n {
+      let b1: usize = xs[p1]
+      let c1 = cls[b1 & cmask]
+      if c1 == 1 {
+        let mut p = p1 + 1
+        while p < n {
+          let bx: usize = xs[p]
+          let cx = cls[bx & cmask]
+          if cx == 1 {
+            p = p + 1
+          } else {
+            if cx == 0 { return 0 }
+            return p
+          }
+        }
+        return p
+      }
+      if c1 == 0 {
+        return 0
+      }
+    }
+  }
+
+  // Whitespace runs (c0 == 4 or c0 == 5)
+  let mut p = pos
+  let mut last_nl_end = pos
+  let mut prev_ws_start = pos
+  while p < n {
+    let bx: usize = xs[p]
+    let cx: u64 = cls[bx & cmask]
+    if (cx - 3) < 3 {
+      prev_ws_start = p
+      p = p + 1
+      if cx == 4 {
+        last_nl_end = p
+      }
+    } else {
+      if cx == 0 { return 0 }
+      break
+    }
+  }
+  if last_nl_end > pos { return last_nl_end }
+  if p == n { return p }
+  if prev_ws_start > pos { return prev_ws_start }
+  p
+}
+
+// Pure-ASCII leaf fast path for `cl100k_base` pre-tokenization (zero function calls, zero spills).
+// Returns `end > pos` when the entire span is ASCII-resolved, or `0` to fall back to full UTF-8.
+fn pretokenize_cl100k_ascii_try(xs: Slice<u8>, pos: usize) -> usize {
+  let n = xs.len
+  if pos >= n {
+    return n
+  }
+  let b0: u64 = xs[pos]
+  if b0 >= 0x80 {
+    return 0
+  }
+
+  // Hot case 1: leading space (` [A-Za-z]+`, ` ?[^\s\p{L}\p{N}]+[\r\n]*`, or whitespace run)
+  if b0 == 32 {
+    let p1 = pos + 1
+    if p1 < n {
+      let b1: u64 = xs[p1]
+      if ((b1 | 32) - 97) < 26 {
+        let mut p = p1 + 1
+        while p < n {
+          let bx: u64 = xs[p]
+          if ((bx | 32) - 97) < 26 {
+            p = p + 1
+          } else {
+            if bx >= 0x80 { return 0 }
+            return p
+          }
+        }
+        return p
+      }
+      if b1 >= 0x80 {
+        return 0
+      }
+      // b1 < 0x80, not letter. Check if punct/sym (not digit, not space, not 9..13)
+      if (b1 - 48) >= 10 {
+        if b1 != 32 {
+          if (b1 - 9) >= 5 {
+            let mut p = p1 + 1
+            while p < n {
+              let bx: u64 = xs[p]
+              if bx >= 0x80 { return 0 }
+              if ((bx | 32) - 97) < 26 { break }
+              if (bx - 48) < 10 { break }
+              if bx == 32 { break }
+              if (bx - 9) < 5 { break }
+              p = p + 1
+            }
+            while p < n {
+              let bx: u64 = xs[p]
+              if bx != 10 {
+                if bx != 13 { break }
+              }
+              p = p + 1
+            }
+            return p
+          }
+        }
+      }
+      if (b1 - 48) < 10 {
+        return p1
+      }
+      let mut p = p1
+      let mut last_nl_end = pos
+      let mut prev_ws_start = pos
+      while p < n {
+        let bx: u64 = xs[p]
+        if bx == 32 || (bx - 9) < 5 {
+          prev_ws_start = p
+          p = p + 1
+          if bx == 10 || bx == 13 {
+            last_nl_end = p
+          }
+        } else {
+          if bx >= 0x80 { return 0 }
+          break
+        }
+      }
+      if last_nl_end > pos {
+        return last_nl_end
+      }
+      if p == n {
+        return p
+      }
+      if prev_ws_start > pos {
+        return prev_ws_start
+      }
+      return p
+    }
+    return n
+  }
+
+  // Hot case 2: ASCII word `[A-Za-z]+`
+  if ((b0 | 32) - 97) < 26 {
+    let mut p = pos + 1
+    while p < n {
+      let bx: u64 = xs[p]
+      if ((bx | 32) - 97) < 26 {
+        p = p + 1
+      } else {
+        if bx >= 0x80 { return 0 }
+        return p
+      }
+    }
+    return p
+  }
+
+  // Branch 3: digits `\p{N}{1,3}`
+  if (b0 - 48) < 10 {
+    let mut p = pos + 1
+    let mut cnt: usize = 1
+    while cnt < 3 && p < n {
+      let bx: u64 = xs[p]
+      if (bx - 48) < 10 {
+        p = p + 1
+        cnt = cnt + 1
+      } else {
+        if bx >= 0x80 { return 0 }
+        break
+      }
+    }
+    return p
+  }
+
+  // Branch 1: contractions `(?i:'s|'t|'re|'ve|'m|'ll|'d)`
+  if b0 == 39 {
+    if pos + 2 <= n {
+      let c1: u64 = xs[pos + 1] | 32
+      if c1 == 115 || c1 == 116 || c1 == 109 || c1 == 100 {
+        return pos + 2
+      }
+      if pos + 3 <= n {
+        let c2: u64 = xs[pos + 2] | 32
+        if (c1 == 114 && c2 == 101) || (c1 == 118 && c2 == 101) || (c1 == 108 && c2 == 108) {
+          return pos + 3
+        }
+      }
+    }
+  }
+
+  // Branch 2 with non-\r\n prefix: `[^\r\n\p{L}\p{N}]?\p{L}+`
+  if b0 != 13 && b0 != 10 {
+    let p1 = pos + 1
+    if p1 < n {
+      let b1: u64 = xs[p1]
+      if ((b1 | 32) - 97) < 26 {
+        let mut p = p1 + 1
+        while p < n {
+          let bx: u64 = xs[p]
+          if ((bx | 32) - 97) < 26 {
+            p = p + 1
+          } else {
+            if bx >= 0x80 { return 0 }
+            return p
+          }
+        }
+        return p
+      }
+      if b1 >= 0x80 {
+        return 0
+      }
+    }
+  }
+
+  // Branch 4: `[^\s\p{L}\p{N}]+[\r\n]*`
+  if (b0 - 9) >= 5 {
+    let mut p = pos + 1
+    while p < n {
+      let bx: u64 = xs[p]
+      if bx >= 0x80 { return 0 }
+      if ((bx | 32) - 97) < 26 { break }
+      if (bx - 48) < 10 { break }
+      if bx == 32 { break }
+      if (bx - 9) < 5 { break }
+      p = p + 1
+    }
+    while p < n {
+      let bx: u64 = xs[p]
+      if bx != 10 {
+        if bx != 13 { break }
+      }
+      p = p + 1
+    }
+    return p
+  }
+
+  // Branches 5, 6, 7: whitespace runs starting with 9..13
+  let mut p = pos
+  let mut last_nl_end = pos
+  let mut prev_ws_start = pos
+  while p < n {
+    let bx: u64 = xs[p]
+    if bx == 32 || (bx - 9) < 5 {
+      prev_ws_start = p
+      p = p + 1
+      if bx == 10 || bx == 13 {
+        last_nl_end = p
+      }
+    } else {
+      if bx >= 0x80 { return 0 }
+      break
+    }
+  }
+  if last_nl_end > pos {
+    return last_nl_end
+  }
+  if p == n {
+    return p
+  }
+  if prev_ws_start > pos {
+    return prev_ws_start
+  }
+  p
+}
+
+// Full UTF-8 Unicode fallback for `cl100k_base` pre-tokenization.
+fn pretokenize_cl100k_utf8_slow(xs: Slice<u8>, pos: usize) -> usize {
+  if pos >= xs.len {
+    return xs.len
+  }
+  if xs[pos] == b'\'' {
+    let c_end = cl100k_match_contraction(xs, pos)
+    if c_end > pos {
+      return c_end
+    }
+  }
+
+  let mut end = pos
+  let ch0 = utf8_decode_at(xs, pos)
+  let cp0 = ch0.cp
+  let w0 = ch0.width
+
+  // Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+
+  if uc_is_letter(cp0) {
+    end = cl100k_scan_letters(xs, pos + w0)
+  } else if !uc_is_newline(cp0) && !uc_is_number(cp0) && pos + w0 < xs.len {
+    let ch1 = utf8_decode_at(xs, pos + w0)
+    if uc_is_letter(ch1.cp) {
+      end = cl100k_scan_letters(xs, pos + w0 + ch1.width)
+    }
+  }
+
+  // Branch 3: \p{N}{1,3}
+  if end == pos && uc_is_number(cp0) {
+    let mut p = pos + w0
+    let mut cnt: usize = 1
+    while cnt < 3 && p < xs.len {
+      let ch = utf8_decode_at(xs, p)
+      if ch.width == 0 || !uc_is_number(ch.cp) {
+        break
+      }
+      p = p + ch.width
+      cnt = cnt + 1
+    }
+    end = p
+  }
+
+  // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+  if end == pos {
+    if cp0 == 32 && pos + 1 < xs.len {
+      let ch1 = utf8_decode_at(xs, pos + 1)
+      if ch1.width > 0 && uc_is_punct_or_sym(ch1.cp) {
+        end = cl100k_scan_punct_and_nl(xs, pos + 1 + ch1.width)
+      }
+    } else if uc_is_punct_or_sym(cp0) {
+      end = cl100k_scan_punct_and_nl(xs, pos + w0)
+    }
+  }
+
+  // Branches 5, 6, 7: whitespace runs
+  if end == pos && uc_is_ws(cp0) {
+    end = tok_scan_ws_branches(xs, pos)
+  }
+
+  if end <= pos {
+    if w0 > 0 {
+      return pos + w0
+    }
+    return pos + 1
+  }
+  end
+}
+
+// Compute the end byte offset of the next cl100k_base pre-tokenizer span starting at `pos`.
+fn pretokenize_cl100k_next(xs: Slice<u8>, pos: usize) -> usize {
+  if pos >= xs.len {
+    return xs.len
+  }
+  let end = pretokenize_cl100k_ascii_try(xs, pos)
+  if end != 0 {
+    return end
+  }
+  pretokenize_cl100k_utf8_slow(xs, pos)
+}
+
+fn pretokenize_cl100k_into(xs: Slice<u8>, inout out: VecU32) with { Alloc } {
+  let mut pos: usize = 0
+  while pos < xs.len {
+    let end = pretokenize_cl100k_next(xs, pos)
+    vec32_push(inout out, pos)
+    vec32_push(inout out, end)
+    pos = end
+  }
+}
+
+fn pretokenize_cl100k(xs: Slice<u8>) -> VecU32 with { Alloc } {
+  let mut out = vec32_with_cap(xs.len / 2 + 16)
+  pretokenize_cl100k_into(xs, inout out)
+  out
+}
+
+// o200k Branch 1 body: A* B+
+// Returns end > p0 on match, or p0 on failure.
+fn o200k_match_a_star_b_plus(xs: Slice<u8>, p0: usize) -> usize {
+  let mut p = p0
+  let mut last_ab_end = p0
+  while p < xs.len {
+    let b = xs[p]
+    if b < 0x80 {
+      if b >= b'A' && b <= b'Z' {
+        p = p + 1
+        continue
+      }
+      break
+    }
+    let ch = utf8_decode_at(xs, p)
+    if ch.width == 0 || !uc_is_o200k_a(ch.cp) {
+      break
+    }
+    p = p + ch.width
+    if uc_is_o200k_b(ch.cp) {
+      last_ab_end = p
+    }
+  }
+  if p < xs.len {
+    let b = xs[p]
+    if b < 0x80 {
+      if b >= b'a' && b <= b'z' {
+        p = p + 1
+        while p < xs.len {
+          let bx = xs[p]
+          if bx < 0x80 {
+            if bx >= b'a' && bx <= b'z' {
+              p = p + 1
+              continue
+            }
+            break
+          }
+          let c2 = utf8_decode_at(xs, p)
+          if c2.width == 0 || !uc_is_o200k_b(c2.cp) {
+            break
+          }
+          p = p + c2.width
+        }
+        return p
+      }
+    } else {
+      let ch = utf8_decode_at(xs, p)
+      if ch.width > 0 && uc_is_o200k_b(ch.cp) {
+        p = p + ch.width
+        while p < xs.len {
+          let bx = xs[p]
+          if bx < 0x80 {
+            if bx >= b'a' && bx <= b'z' {
+              p = p + 1
+              continue
+            }
+            break
+          }
+          let c2 = utf8_decode_at(xs, p)
+          if c2.width == 0 || !uc_is_o200k_b(c2.cp) {
+            break
+          }
+          p = p + c2.width
+        }
+        return p
+      }
+    }
+  }
+  if last_ab_end > p0 {
+    return last_ab_end
+  }
+  p0
+}
+
+// o200k Branch 2 body: A+ B*
+// Returns end > p0 on match, or p0 on failure.
+fn o200k_match_a_plus_b_star(xs: Slice<u8>, p0: usize) -> usize {
+  let mut p = p0
+  while p < xs.len {
+    let b = xs[p]
+    if b < 0x80 {
+      if b >= b'A' && b <= b'Z' {
+        p = p + 1
+        continue
+      }
+      break
+    }
+    let ch = utf8_decode_at(xs, p)
+    if ch.width == 0 || !uc_is_o200k_a(ch.cp) {
+      break
+    }
+    p = p + ch.width
+  }
+  if p == p0 {
+    return p0
+  }
+  while p < xs.len {
+    let b = xs[p]
+    if b < 0x80 {
+      if b >= b'a' && b <= b'z' {
+        p = p + 1
+        continue
+      }
+      break
+    }
+    let ch = utf8_decode_at(xs, p)
+    if ch.width == 0 || !uc_is_o200k_b(ch.cp) {
+      break
+    }
+    p = p + ch.width
+  }
+  p
+}
+
+// Compute the end byte offset of the next o200k_base pre-tokenizer span starting at `pos`.
+fn pretokenize_o200k_next(xs: Slice<u8>, pos: usize) -> usize {
+  if pos >= xs.len {
+    return xs.len
+  }
+  let ch0 = utf8_decode_at(xs, pos)
+  let cp0 = ch0.cp
+  let w0 = ch0.width
+  let can_prefix = !uc_is_newline(cp0) && !uc_is_letter(cp0) && !uc_is_number(cp0)
+
+  // Branch 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+  if can_prefix && pos + w0 < xs.len {
+    let m1 = o200k_match_a_star_b_plus(xs, pos + w0)
+    if m1 > pos + w0 {
+      return cl100k_match_contraction(xs, m1)
+    }
+  }
+  let m1b = o200k_match_a_star_b_plus(xs, pos)
+  if m1b > pos {
+    return cl100k_match_contraction(xs, m1b)
+  }
+
+  // Branch 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+  if can_prefix && pos + w0 < xs.len {
+    let m2 = o200k_match_a_plus_b_star(xs, pos + w0)
+    if m2 > pos + w0 {
+      return cl100k_match_contraction(xs, m2)
+    }
+  }
+  let m2b = o200k_match_a_plus_b_star(xs, pos)
+  if m2b > pos {
+    return cl100k_match_contraction(xs, m2b)
+  }
+
+  // Branch 3: \p{N}{1,3}
+  if uc_is_number(cp0) {
+    let mut p = pos + w0
+    let mut cnt: usize = 1
+    while cnt < 3 && p < xs.len {
+      let ch = utf8_decode_at(xs, p)
+      if ch.width == 0 || !uc_is_number(ch.cp) {
+        break
+      }
+      p = p + ch.width
+      cnt = cnt + 1
+    }
+    return p
+  }
+
+  // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+  if cp0 == 32 && pos + 1 < xs.len {
+    let ch1 = utf8_decode_at(xs, pos + 1)
+    if ch1.width > 0 && uc_is_punct_or_sym(ch1.cp) {
+      return o200k_scan_punct_and_nl(xs, pos + 1 + ch1.width)
+    }
+  } else if uc_is_punct_or_sym(cp0) {
+    return o200k_scan_punct_and_nl(xs, pos + w0)
+  }
+
+  // Branches 5, 6, 7: whitespace runs
+  if uc_is_ws(cp0) {
+    return tok_scan_ws_branches(xs, pos)
+  }
+
+  if w0 > 0 {
+    return pos + w0
+  }
+  pos + 1
+}
+
+fn pretokenize_o200k_into(xs: Slice<u8>, inout out: VecU32) with { Alloc } {
+  let mut pos: usize = 0
+  while pos < xs.len {
+    let end = pretokenize_o200k_next(xs, pos)
+    vec32_push(inout out, pos)
+    vec32_push(inout out, end)
+    pos = end
+  }
+}
+
+fn pretokenize_o200k(xs: Slice<u8>) -> VecU32 with { Alloc } {
+  let mut out = vec32_with_cap(xs.len / 2 + 16)
+  pretokenize_o200k_into(xs, inout out)
+  out
+}
+
+// ============================================================================
+// Part 1B: DeepSeek 3-Stage `Sequence` Pre-Tokenizer
+//
+// Exact HuggingFace `tokenizer.json` `Sequence` specification:
+//   Stage 1: Split(Regex(`\p{N}{1,3}`), behavior=Isolated, invert=false)
+//   Stage 2: Split(Regex(`[一-龥぀-ゟ゠-ヿ]+`), behavior=Isolated, invert=false)
+//   Stage 3: Split(Regex(
+//     `[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+`
+//     `|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+`
+//     `| ?[\p{P}\p{S}]+[\r\n]*`
+//     `|\s*[\r\n]+`
+//     `|\s+(?!\S)`
+//     `|\s+`
+//   ), behavior=Isolated, invert=false)
+//
+// Streams directly Stage 1 -> Stage 2 -> Stage 3 with zero intermediate heap vectors!
+// ============================================================================
+
+fn deepseek_scan_lm(seg: Slice<u8>, start: usize) -> usize {
+  let mut p = start
+  while p < seg.len {
+    let b = seg[p]
+    if b < 0x80 {
+      if uc_is_ascii_letter(b) {
+        p = p + 1
+        continue
+      }
+      break
+    }
+    let ch = utf8_decode_at(seg, p)
+    if ch.width == 0 || !uc_is_letter_or_mark(ch.cp) {
+      break
+    }
+    p = p + ch.width
+  }
+  p
+}
+
+fn deepseek_scan_ps_and_nl(seg: Slice<u8>, start: usize) -> usize {
+  let mut p = start
+  while p < seg.len {
+    let ch = utf8_decode_at(seg, p)
+    if ch.width == 0 || !uc_is_unicode_ps(ch.cp) {
+      break
+    }
+    p = p + ch.width
+  }
+  while p < seg.len {
+    let b = tok_slice_byte(seg, p)
+    if b == b'\r' || b == b'\n' {
+      p = p + 1
+    } else {
+      break
+    }
+  }
+  p
+}
+
+// Try matching DeepSeek Stage 3 regex at `pos` inside `seg`.
+// Returns `end > pos` on match, or `pos` if no branch matches at `pos`.
+fn deepseek_stage3_match_at(seg: Slice<u8>, pos: usize) -> usize {
+  if pos >= seg.len {
+    return pos
+  }
+  let ch0 = utf8_decode_at(seg, pos)
+  let cp0 = ch0.cp
+  let w0 = ch0.width
+  if w0 == 0 {
+    return pos
+  }
+
+  // Branch 1: [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+  if uc_is_ascii_punct_sym(cp0) && pos + 1 < seg.len {
+    if uc_is_ascii_letter(tok_slice_byte(seg, pos + 1)) {
+      let mut p = pos + 2
+      while p < seg.len {
+        if uc_is_ascii_letter(seg[p]) {
+          p = p + 1
+        } else {
+          break
+        }
+      }
+      return p
+    }
+  }
+
+  // Branch 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+  if !uc_is_newline(cp0) && !uc_is_letter(cp0) && !uc_is_unicode_ps(cp0) {
+    if pos + w0 < seg.len {
+      let ch1 = utf8_decode_at(seg, pos + w0)
+      if ch1.width > 0 && uc_is_letter_or_mark(ch1.cp) {
+        return deepseek_scan_lm(seg, pos + w0 + ch1.width)
+      }
+    }
+  }
+  if uc_is_letter_or_mark(cp0) {
+    return deepseek_scan_lm(seg, pos + w0)
+  }
+
+  // Branch 3: ` ?[\p{P}\p{S}]+[\r\n]*`
+  if cp0 == 32 && pos + 1 < seg.len {
+    let ch1 = utf8_decode_at(seg, pos + 1)
+    if ch1.width > 0 && uc_is_unicode_ps(ch1.cp) {
+      return deepseek_scan_ps_and_nl(seg, pos + 1 + ch1.width)
+    }
+  } else if uc_is_unicode_ps(cp0) {
+    return deepseek_scan_ps_and_nl(seg, pos + w0)
+  }
+
+  // Branches 4, 5, 6: `\s*[\r\n]+|\s+(?!\S)|\s+`
+  if uc_is_ws(cp0) {
+    return tok_scan_ws_branches(seg, pos)
+  }
+
+  pos
+}
+
+// Stage 3: Split(Isolated, invert=false) on `xs[seg_start..seg_end)`.
+fn deepseek_stage3_split_seg(xs: Slice<u8>, seg_start: usize, seg_end: usize, inout out: VecU32) with { Alloc } {
+  if seg_end <= seg_start {
+    return
+  }
+  let seg = tok_slice_sub(xs, seg_start, seg_end)
+  let mut p: usize = 0
+  let mut gap_start: usize = 0
+  while p < seg.len {
+    let m_end = deepseek_stage3_match_at(seg, p)
+    if m_end > p {
+      if p > gap_start {
+        vec32_push(inout out, (seg_start + gap_start) as u32)
+        vec32_push(inout out, (seg_start + p) as u32)
+      }
+      vec32_push(inout out, (seg_start + p) as u32)
+      vec32_push(inout out, (seg_start + m_end) as u32)
+      p = m_end
+      gap_start = p
+    } else {
+      let ch = utf8_decode_at(seg, p)
+      let step: usize = if ch.width > 0 { ch.width } else { 1 }
+      p = p + step
+    }
+  }
+  if seg.len > gap_start {
+    vec32_push(inout out, (seg_start + gap_start) as u32)
+    vec32_push(inout out, (seg_start + seg.len) as u32)
+  }
+}
+
+// Stage 2: Split(`[一-龥぀-ゟ゠-ヿ]+`, Isolated, invert=false) on `xs[seg_start..seg_end)`,
+// forwarding each resulting segment immediately into Stage 3.
+fn deepseek_stage2_split_seg(xs: Slice<u8>, seg_start: usize, seg_end: usize, inout out: VecU32) with { Alloc } {
+  if seg_end <= seg_start {
+    return
+  }
+  let mut p = seg_start
+  let mut gap_start = seg_start
+  while p < seg_end {
+    let ch = utf8_decode_at(xs, p)
+    let w: usize = if ch.width > 0 { ch.width } else { 1 }
+    if uc_is_deepseek_cjk(ch.cp) {
+      if p > gap_start {
+        deepseek_stage3_split_seg(xs, gap_start, p, inout out)
+      }
+      let m_start = p
+      p = p + w
+      while p < seg_end {
+        let c2 = utf8_decode_at(xs, p)
+        if c2.width == 0 || !uc_is_deepseek_cjk(c2.cp) {
+          break
+        }
+        p = p + c2.width
+      }
+      deepseek_stage3_split_seg(xs, m_start, p, inout out)
+      gap_start = p
+    } else {
+      p = p + w
+    }
+  }
+  if seg_end > gap_start {
+    deepseek_stage3_split_seg(xs, gap_start, seg_end, inout out)
+  }
+}
+
+// Stage 1: Split(`\p{N}{1,3}`, Isolated, invert=false) on `xs`, forwarding each segment to Stage 2 -> Stage 3.
+fn pretokenize_deepseek_into(xs: Slice<u8>, inout out: VecU32) with { Alloc } {
+  let mut p: usize = 0
+  let mut gap_start: usize = 0
+  while p < xs.len {
+    let ch = utf8_decode_at(xs, p)
+    let w: usize = if ch.width > 0 { ch.width } else { 1 }
+    if uc_is_number(ch.cp) {
+      if p > gap_start {
+        deepseek_stage2_split_seg(xs, gap_start, p, inout out)
+      }
+      let m_start = p
+      p = p + w
+      let mut cnt: usize = 1
+      while cnt < 3 && p < xs.len {
+        let c2 = utf8_decode_at(xs, p)
+        if c2.width == 0 || !uc_is_number(c2.cp) {
+          break
+        }
+        p = p + c2.width
+        cnt = cnt + 1
+      }
+      deepseek_stage2_split_seg(xs, m_start, p, inout out)
+      gap_start = p
+    } else {
+      p = p + w
+    }
+  }
+  if xs.len > gap_start {
+    deepseek_stage2_split_seg(xs, gap_start, xs.len, inout out)
+  }
+}
+
+fn pretokenize_deepseek(xs: Slice<u8>) -> VecU32 with { Alloc } {
+  let mut out = vec32_with_cap(xs.len / 2 + 16)
+  pretokenize_deepseek_into(xs, inout out)
+  out
+}
+
+// ============================================================================
+// Part 2: General Bytecode Backtracking Regex Engine
+//
+// Instruction encoding: 3 x u32 per instruction in `ops` (op, arg1, arg2).
+// Character classes: 4 x u64 (256-bit bitmap) per class in `classes`.
+//
+// Opcodes:
+//   0  OP_MATCH         ()               — match succeeded
+//   1  OP_BYTE          (byte, 0)        — match literal byte
+//   2  OP_ANY           (0, 0)           — match any byte except '\n'
+//   3  OP_CLASS         (cls_idx, neg)   — match byte in/not-in 256-bit class
+//   4  OP_JMP           (target_pc, 0)   — unconditional jump
+//   5  OP_SPLIT         (pc1, pc2)       — try pc1 first, backtrack to pc2
+//   6  OP_NEG_LOOKAHEAD (sub_pc, next)   — succeed iff sub_pc FAILS at cur pos
+//   7  OP_LOOKAHEAD_OK  (0, 0)           — lookahead sub-program matched
+//   8  OP_BOL           (0, 0)           — assert pos == 0
+//   9  OP_EOL           (0, 0)           — assert pos == text.len
+//   10 OP_DIGIT         (0, 0)           — \d [0-9]
+//   11 OP_NOT_DIGIT     (0, 0)           — \D [^0-9]
+//   12 OP_WORD          (0, 0)           — \w [0-9A-Za-z_]
+//   13 OP_NOT_WORD      (0, 0)           — \W [^0-9A-Za-z_]
+//   14 OP_SPACE         (0, 0)           — \s [ \t\n\r\v\f]
+//   15 OP_NOT_SPACE     (0, 0)           — \S [^ \t\n\r\v\f]
+//   16 OP_POS_LOOKAHEAD (sub_pc, next)   — succeed iff sub_pc SUCCEEDS at cur pos
+// ============================================================================
+
+linear struct Regex {
+  ops: Buf<u32>,
+  cls: Buf<u64>,
+  pos: usize,
+  ok: bool,
+}
+
+struct RegexMatch {
+  matched: bool,
+  start: usize,
+  end: usize,
+}
+
+fn re_is_digit(b: u8) -> bool {
+  b >= b'0' && b <= b'9'
+}
+
+fn re_is_word(b: u8) -> bool {
+  (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
+}
+
+fn re_is_space(b: u8) -> bool {
+  b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 11 || b == 12
+}
+
+fn reb_inst_count(b: Regex) -> usize {
+  b.ops.len / 3
+}
+
+fn reb_push_u32(inout b: Regex, val: u32) with { Alloc } {
+  b.ops.push(val)
+}
+
+fn reb_emit(inout b: Regex, op: u32, a1: u32, a2: u32) -> usize with { Alloc } {
+  let pc = b.ops.len / 3
+  b.ops.push(op)
+  b.ops.push(a1)
+  b.ops.push(a2)
+  pc
+}
+
+fn reb_get_word(b: Regex, word_idx: usize) -> u32 {
+  if word_idx < b.ops.len {
+    return b.ops[word_idx]
+  }
+  0
+}
+
+fn reb_set_word(inout b: Regex, word_idx: usize, val: u32) {
+  if word_idx < b.ops.len {
+    b.ops[word_idx] = val
+  }
+}
+
+fn reb_patch(inout b: Regex, pc: usize, op: u32, a1: u32, a2: u32) {
+  let base = pc * 3
+  reb_set_word(inout b, base, op)
+  reb_set_word(inout b, base + 1, a1)
+  reb_set_word(inout b, base + 2, a2)
+}
+
+// Shift instructions [from_pc .. count) right by 1 slot and adjust any jump targets >= from_pc by +1.
+fn reb_insert_slot(inout b: Regex, from_pc: usize) with { Alloc } {
+  let old_count = b.ops.len / 3
+  reb_emit(inout b, 0, 0, 0)
+  let mut pc = old_count
+  while pc > from_pc {
+    let src = (pc - 1) * 3
+    let dst = pc * 3
+    let op = reb_get_word(b, src)
+    let mut a1 = reb_get_word(b, src + 1)
+    let mut a2 = reb_get_word(b, src + 2)
+    if op == 4 {
+      // OP_JMP
+      if a1 >= from_pc { a1 = a1 + 1 }
+    } else if op == 5 || op == 6 || op == 16 {
+      // OP_SPLIT, OP_NEG_LOOKAHEAD, OP_POS_LOOKAHEAD
+      if a1 >= from_pc { a1 = a1 + 1 }
+      if a2 >= from_pc { a2 = a2 + 1 }
+    }
+    reb_set_word(inout b, dst, op)
+    reb_set_word(inout b, dst + 1, a1)
+    reb_set_word(inout b, dst + 2, a2)
+    pc = pc - 1
+  }
+}
+
+fn reb_add_class(inout b: Regex) -> usize with { Alloc } {
+  let idx = b.cls.len / 4
+  b.cls.push(0)
+  b.cls.push(0)
+  b.cls.push(0)
+  b.cls.push(0)
+  idx
+}
+
+fn reb_class_set_bit(inout b: Regex, cls_idx: usize, byte_val: u8) {
+  let word_idx = cls_idx * 4 + (byte_val >> 6)
+  let bit: u64 = 1 << (byte_val & 63)
+  if word_idx < b.cls.len {
+    b.cls[word_idx] = b.cls[word_idx] | bit
+  }
+}
+
+fn reb_class_add_shorthand(inout b: Regex, cls_idx: usize, esc: u8) {
+  let mut ch: usize = 0
+  while ch < 256 {
+    let bv: u8 = ch
+    let mut hit = false
+    if esc == b'd' { hit = re_is_digit(bv) }
+    else if esc == b'D' { hit = !re_is_digit(bv) }
+    else if esc == b'w' { hit = re_is_word(bv) }
+    else if esc == b'W' { hit = !re_is_word(bv) }
+    else if esc == b's' { hit = re_is_space(bv) }
+    else if esc == b'S' { hit = !re_is_space(bv) }
+    if hit {
+      reb_class_set_bit(inout b, cls_idx, bv)
+    }
+    ch = ch + 1
+  }
+}
+
+fn re_parse_escape_byte(esc: u8) -> u8 {
+  if esc == b'n' { return b'\n' }
+  if esc == b'r' { return b'\r' }
+  if esc == b't' { return b'\t' }
+  esc
+}
+
+fn re_compile_class(pat: Slice<u8>, inout b: Regex) with { Alloc } {
+  // Assumes pat[b.pos] == '['; advance past '['
+  b.pos = b.pos + 1
+  let mut neg: u32 = 0
+  if b.pos < pat.len && tok_slice_byte(pat, b.pos) == b'^' {
+    neg = 1
+    b.pos = b.pos + 1
+  }
+  let cls_idx = reb_add_class(inout b)
+  let mut first = true
+  let mut closed = false
+  while b.pos < pat.len {
+    let c = tok_slice_byte(pat, b.pos)
+    if c == b']' && !first {
+      b.pos = b.pos + 1
+      closed = true
+      break
+    }
+    first = false
+
+    let mut is_shorthand = false
+    let mut lo: u8 = c
+    if c == b'\\' && b.pos + 1 < pat.len {
+      let esc = tok_slice_byte(pat, b.pos + 1)
+      b.pos = b.pos + 2
+      if esc == b'd' || esc == b'D' || esc == b'w' || esc == b'W' || esc == b's' || esc == b'S' {
+        reb_class_add_shorthand(inout b, cls_idx, esc)
+        is_shorthand = true
+      } else {
+        lo = re_parse_escape_byte(esc)
+      }
+    } else {
+      b.pos = b.pos + 1
+    }
+
+    if is_shorthand {
+      continue
+    }
+
+    // Check for range a-z (only if '-' is NOT followed immediately by ']')
+    if b.pos + 1 < pat.len && tok_slice_byte(pat, b.pos) == b'-' && tok_slice_byte(pat, b.pos + 1) != b']' {
+      b.pos = b.pos + 1
+      let mut hi = tok_slice_byte(pat, b.pos)
+      if hi == b'\\' && b.pos + 1 < pat.len {
+        hi = re_parse_escape_byte(tok_slice_byte(pat, b.pos + 1))
+        b.pos = b.pos + 2
+      } else {
+        b.pos = b.pos + 1
+      }
+      if lo <= hi {
+        let mut x: usize = lo
+        let hi_u: usize = hi
+        while x <= hi_u {
+          reb_class_set_bit(inout b, cls_idx, x)
+          x = x + 1
+        }
+      }
+    } else {
+      reb_class_set_bit(inout b, cls_idx, lo)
+    }
+  }
+  if !closed {
+    b.ok = false
+    return
+  }
+  let _pc = reb_emit(inout b, 3, cls_idx, neg)
+}
+
+fn re_compile_atom(pat: Slice<u8>, inout b: Regex) with { Alloc } {
+  if b.pos >= pat.len || !b.ok {
+    return
+  }
+  let c = tok_slice_byte(pat, b.pos)
+  if c == b'(' {
+    b.pos = b.pos + 1
+    let mut mode: u32 = 0  // 0 = normal/non-cap, 1 = neg lookahead, 2 = pos lookahead
+    if b.pos + 1 < pat.len && tok_slice_byte(pat, b.pos) == b'?' {
+      let tag = tok_slice_byte(pat, b.pos + 1)
+      if tag == b':' {
+        b.pos = b.pos + 2
+      } else if tag == b'!' {
+        mode = 1
+        b.pos = b.pos + 2
+      } else if tag == b'=' {
+        mode = 2
+        b.pos = b.pos + 2
+      }
+    }
+    if mode == 1 || mode == 2 {
+      let mut op: u32 = 16
+      if mode == 1 {
+        op = 6
+      }
+      let lh_pc = reb_emit(inout b, op, 0, 0)
+      let sub_pc = reb_inst_count(b)
+      re_compile_alt(pat, inout b)
+      let _ok_pc = reb_emit(inout b, 7, 0, 0)
+      let next_pc = reb_inst_count(b)
+      reb_patch(inout b, lh_pc, op, sub_pc, next_pc)
+    } else {
+      re_compile_alt(pat, inout b)
+    }
+    if b.pos < pat.len && tok_slice_byte(pat, b.pos) == b')' {
+      b.pos = b.pos + 1
+    } else {
+      b.ok = false
+    }
+    return
+  }
+  if c == b'[' {
+    re_compile_class(pat, inout b)
+    return
+  }
+  if c == b'.' {
+    b.pos = b.pos + 1
+    let _pc = reb_emit(inout b, 2, 0, 0)
+    return
+  }
+  if c == b'^' {
+    b.pos = b.pos + 1
+    let _pc = reb_emit(inout b, 8, 0, 0)
+    return
+  }
+  if c == b'$' {
+    b.pos = b.pos + 1
+    let _pc = reb_emit(inout b, 9, 0, 0)
+    return
+  }
+  if c == b'\\' {
+    if b.pos + 1 >= pat.len {
+      b.ok = false
+      return
+    }
+    let esc = tok_slice_byte(pat, b.pos + 1)
+    b.pos = b.pos + 2
+    if esc == b'd' { let _p = reb_emit(inout b, 10, 0, 0); return }
+    if esc == b'D' { let _p = reb_emit(inout b, 11, 0, 0); return }
+    if esc == b'w' { let _p = reb_emit(inout b, 12, 0, 0); return }
+    if esc == b'W' { let _p = reb_emit(inout b, 13, 0, 0); return }
+    if esc == b's' { let _p = reb_emit(inout b, 14, 0, 0); return }
+    if esc == b'S' { let _p = reb_emit(inout b, 15, 0, 0); return }
+    let lit = re_parse_escape_byte(esc)
+    let _p = reb_emit(inout b, 1, lit, 0)
+    return
+  }
+  b.pos = b.pos + 1
+  let _p = reb_emit(inout b, 1, c, 0)
+}
+
+struct BraceQuant {
+  valid: bool,
+  min_n: usize,
+  max_n: usize,
+  unbounded: bool,
+  next_pos: usize,
+}
+
+fn re_parse_brace(pat: Slice<u8>, start: usize) -> BraceQuant {
+  if start >= pat.len || tok_slice_byte(pat, start) != b'{' {
+    return BraceQuant { valid: false, min_n: 0, max_n: 0, unbounded: false, next_pos: start }
+  }
+  let mut p = start + 1
+  let m_start = p
+  let mut min_n: usize = 0
+  while p < pat.len && re_is_digit(tok_slice_byte(pat, p)) {
+    min_n = min_n * 10 + (tok_slice_byte(pat, p) - b'0')
+    p = p + 1
+  }
+  if p == m_start || p >= pat.len {
+    return BraceQuant { valid: false, min_n: 0, max_n: 0, unbounded: false, next_pos: start }
+  }
+  if tok_slice_byte(pat, p) == b'}' {
+    return BraceQuant { valid: true, min_n: min_n, max_n: min_n, unbounded: false, next_pos: p + 1 }
+  }
+  if tok_slice_byte(pat, p) != b',' {
+    return BraceQuant { valid: false, min_n: 0, max_n: 0, unbounded: false, next_pos: start }
+  }
+  p = p + 1
+  if p < pat.len && tok_slice_byte(pat, p) == b'}' {
+    return BraceQuant { valid: true, min_n: min_n, max_n: min_n, unbounded: true, next_pos: p + 1 }
+  }
+  let n_start = p
+  let mut max_n: usize = 0
+  while p < pat.len && re_is_digit(tok_slice_byte(pat, p)) {
+    max_n = max_n * 10 + (tok_slice_byte(pat, p) - b'0')
+    p = p + 1
+  }
+  if p == n_start || p >= pat.len || tok_slice_byte(pat, p) != b'}' || max_n < min_n {
+    return BraceQuant { valid: false, min_n: 0, max_n: 0, unbounded: false, next_pos: start }
+  }
+  BraceQuant { valid: true, min_n: min_n, max_n: max_n, unbounded: false, next_pos: p + 1 }
+}
+
+fn re_compile_repeat(pat: Slice<u8>, inout b: Regex) with { Alloc } {
+  let atom_pat_start = b.pos
+  let atom_pc = reb_inst_count(b)
+  re_compile_atom(pat, inout b)
+  if !b.ok {
+    return
+  }
+  let atom_pat_end = b.pos
+
+  if b.pos >= pat.len {
+    return
+  }
+  let q = tok_slice_byte(pat, b.pos)
+  if q == b'*' || q == b'+' || q == b'?' {
+    b.pos = b.pos + 1
+    let mut lazy = false
+    if b.pos < pat.len && tok_slice_byte(pat, b.pos) == b'?' {
+      lazy = true
+      b.pos = b.pos + 1
+    }
+    if q == b'?' {
+      reb_insert_slot(inout b, atom_pc)
+      let after = reb_inst_count(b)
+      if lazy {
+        reb_patch(inout b, atom_pc, 5, after, atom_pc + 1)
+      } else {
+        reb_patch(inout b, atom_pc, 5, atom_pc + 1, after)
+      }
+    } else if q == b'*' {
+      reb_insert_slot(inout b, atom_pc)
+      let _jmp = reb_emit(inout b, 4, atom_pc, 0)
+      let after = reb_inst_count(b)
+      if lazy {
+        reb_patch(inout b, atom_pc, 5, after, atom_pc + 1)
+      } else {
+        reb_patch(inout b, atom_pc, 5, atom_pc + 1, after)
+      }
+    } else {
+      // '+'
+      let split_pc = reb_inst_count(b)
+      if lazy {
+        let _s = reb_emit(inout b, 5, split_pc + 1, atom_pc)
+      } else {
+        let _s = reb_emit(inout b, 5, atom_pc, split_pc + 1)
+      }
+    }
+    return
+  }
+
+  if q == b'{' {
+    let bq = re_parse_brace(pat, b.pos)
+    if !bq.valid {
+      return
+    }
+    b.pos = bq.next_pos
+    let mut lazy = false
+    if b.pos < pat.len && tok_slice_byte(pat, b.pos) == b'?' {
+      lazy = true
+      b.pos = b.pos + 1
+    }
+    let after_quant_pos = b.pos
+
+    // Rewind the single atom already emitted, then emit exact min_n + optional copies
+    b.ops.resize(atom_pc * 3, 0)
+    let mut k: usize = 0
+    while k < bq.min_n {
+      b.pos = atom_pat_start
+      re_compile_atom(pat, inout b)
+      k = k + 1
+    }
+    if bq.unbounded {
+      let split_pc = reb_emit(inout b, 5, 0, 0)
+      let body_pc = reb_inst_count(b)
+      b.pos = atom_pat_start
+      re_compile_atom(pat, inout b)
+      let _jmp = reb_emit(inout b, 4, split_pc, 0)
+      let after_pc = reb_inst_count(b)
+      if lazy {
+        reb_patch(inout b, split_pc, 5, after_pc, body_pc)
+      } else {
+        reb_patch(inout b, split_pc, 5, body_pc, after_pc)
+      }
+    } else {
+      let opt_count = bq.max_n - bq.min_n
+      let mut j: usize = 0
+      while j < opt_count {
+        let split_pc = reb_emit(inout b, 5, 0, 0)
+        let body_pc = reb_inst_count(b)
+        b.pos = atom_pat_start
+        re_compile_atom(pat, inout b)
+        let after_pc = reb_inst_count(b)
+        if lazy {
+          reb_patch(inout b, split_pc, 5, after_pc, body_pc)
+        } else {
+          reb_patch(inout b, split_pc, 5, body_pc, after_pc)
+        }
+        j = j + 1
+      }
+    }
+    // Suppress unused warning on atom_pat_end while restoring cursor cleanly
+    let _unused_end = atom_pat_end
+    b.pos = after_quant_pos
+  }
+}
+
+fn re_compile_concat(pat: Slice<u8>, inout b: Regex) with { Alloc } {
+  while b.pos < pat.len && b.ok {
+    let c = tok_slice_byte(pat, b.pos)
+    if c == b'|' || c == b')' {
+      break
+    }
+    re_compile_repeat(pat, inout b)
+  }
+}
+
+fn re_compile_alt(pat: Slice<u8>, inout b: Regex) with { Alloc } {
+  let mut branch_start = reb_inst_count(b)
+  re_compile_concat(pat, inout b)
+  if b.pos >= pat.len || tok_slice_byte(pat, b.pos) != b'|' || !b.ok {
+    return
+  }
+  let mut end_jmps = vec32_new()
+  while b.pos < pat.len && tok_slice_byte(pat, b.pos) == b'|' && b.ok {
+    b.pos = b.pos + 1
+    reb_insert_slot(inout b, branch_start)
+    let jmp_pc = reb_emit(inout b, 4, 0, 0)
+    vec32_push(inout end_jmps, jmp_pc)
+    let next_branch = reb_inst_count(b)
+    reb_patch(inout b, branch_start, 5, branch_start + 1, next_branch)
+    branch_start = next_branch
+    re_compile_concat(pat, inout b)
+  }
+  let end_pc = reb_inst_count(b)
+  for i in 0..end_jmps.len {
+    let jpc = vec32_get(end_jmps, i)
+    reb_patch(inout b, jpc, 4, end_pc, 0)
+  }
+  vec32_free(move end_jmps)
+}
+
+fn regex_compile(pattern: Slice<u8>) -> Regex with { Alloc } {
+  let mut b = Regex {
+    ops: BufU32::with_cap(64),
+    cls: BufU64::with_cap(16),
+    pos: 0,
+    ok: true,
+  }
+
+  re_compile_alt(pattern, inout b)
+  if b.pos != pattern.len {
+    b.ok = false
+  }
+  let _m = reb_emit(inout b, 0, 0, 0)
+  b
+}
+
+fn regex_free(move re: Regex) with { Alloc } {
+  re.ops.free()
+  re.cls.free()
+  consume(move re)
+}
+
+fn re_load_op(re: Regex, word_idx: usize) -> u32 {
+  if word_idx < re.ops.len {
+    return re.ops[word_idx]
+  }
+  0
+}
+
+fn re_class_contains(re: Regex, cls_idx: usize, byte_val: u8) -> bool {
+  let word_idx = cls_idx * 4 + (byte_val >> 6)
+  if word_idx >= re.cls.len {
+    return false
+  }
+  let w = re.cls[word_idx]
+  ((w >> (byte_val & 63)) & 1) != 0
+}
+
+// Backtracking VM execution starting at `(start_pc, start_pos)`.
+// When `is_lookahead` is true, `OP_LOOKAHEAD_OK` (7) triggers success;
+// otherwise `OP_MATCH` (0) triggers success.
+fn regex_vm_exec(
+  re: Regex,
+  text: Slice<u8>,
+  start_pc: usize,
+  start_pos: usize,
+  is_lookahead: bool,
+) -> RegexMatch with { Alloc } {
+  if !re.ok {
+    return RegexMatch { matched: false, start: start_pos, end: start_pos }
+  }
+  let mut bt_pc = vec32_with_cap(32)
+  let mut bt_pos = vec32_with_cap(32)
+
+  let mut pc = start_pc
+  let mut pos = start_pos
+  let mut steps: usize = 0
+  let max_steps: usize = 500000
+  let mut found = false
+  let mut end_pos = start_pos
+
+  while steps < max_steps {
+    steps = steps + 1
+    let base = pc * 3
+    let b1 = base + 1
+    let b2 = base + 2
+    if base >= re.ops.len || b1 >= re.ops.len || b2 >= re.ops.len {
+      break
+    }
+    let op = re.ops[base]
+    let a1 = re.ops[b1]
+    let a2 = re.ops[b2]
+
+    if op == 0 {
+      // OP_MATCH
+      found = true
+      end_pos = pos
+      break
+    }
+    if op == 7 {
+      // OP_LOOKAHEAD_OK
+      if is_lookahead {
+        found = true
+        end_pos = pos
+        break
+      }
+      pc = pc + 1
+      continue
+    }
+    if op == 4 {
+      // OP_JMP
+      pc = a1
+      continue
+    }
+    if op == 5 {
+      // OP_SPLIT: try a1 first, push (a2, pos) for backtracking
+      vec32_push(inout bt_pc, a2)
+      vec32_push(inout bt_pos, pos)
+      pc = a1
+      continue
+    }
+    if op == 6 || op == 16 {
+      // OP_NEG_LOOKAHEAD (6) or OP_POS_LOOKAHEAD (16)
+      let sub = regex_vm_exec(re, text, a1, pos, true)
+      let mut ok = sub.matched
+      if op == 6 {
+        ok = !sub.matched
+      }
+      if ok {
+        pc = a2
+        continue
+      }
+      // Lookahead failed -> backtrack
+      if bt_pc.len == 0 {
+        break
+      }
+      pc = tok_vec32_pop(inout bt_pc)
+      pos = tok_vec32_pop(inout bt_pos)
+      continue
+    }
+
+    let mut step_ok = false
+    let mut advance: usize = 0
+
+    if op == 8 {
+      // OP_BOL
+      step_ok = pos == 0
+    } else if op == 9 {
+      // OP_EOL
+      step_ok = pos == text.len
+    } else if pos < text.len {
+      let b = tok_slice_byte(text, pos)
+      if op == 1 {
+        step_ok = b == a1
+      } else if op == 2 {
+        step_ok = b != b'\n'
+      } else if op == 3 {
+        let hit = re_class_contains(re, a1, b)
+        if a2 != 0 {
+          step_ok = !hit
+        } else {
+          step_ok = hit
+        }
+      } else if op == 10 {
+        step_ok = re_is_digit(b)
+      } else if op == 11 {
+        step_ok = !re_is_digit(b)
+      } else if op == 12 {
+        step_ok = re_is_word(b)
+      } else if op == 13 {
+        step_ok = !re_is_word(b)
+      } else if op == 14 {
+        step_ok = re_is_space(b)
+      } else if op == 15 {
+        step_ok = !re_is_space(b)
+      }
+      advance = 1
+    }
+
+    if step_ok {
+      pos = pos + advance
+      pc = pc + 1
+    } else {
+      if bt_pc.len == 0 {
+        break
+      }
+      pc = tok_vec32_pop(inout bt_pc)
+      pos = tok_vec32_pop(inout bt_pos)
+    }
+  }
+
+  vec32_free(move bt_pc)
+  vec32_free(move bt_pos)
+  RegexMatch { matched: found, start: start_pos, end: end_pos }
+}
+
+fn regex_match_at(re: Regex, text: Slice<u8>, start_pos: usize) -> RegexMatch with { Alloc } {
+  regex_vm_exec(re, text, 0, start_pos, false)
+}
+
+fn regex_find_from(re: Regex, text: Slice<u8>, from: usize) -> RegexMatch with { Alloc } {
+  let mut p = from
+  while p <= text.len {
+    let m = regex_match_at(re, text, p)
+    if m.matched {
+      return m
+    }
+    p = p + 1
+  }
+  RegexMatch { matched: false, start: text.len, end: text.len }
+}
+
+fn regex_find(re: Regex, text: Slice<u8>) -> RegexMatch with { Alloc } {
+  regex_find_from(re, text, 0)
+}
+
+fn regex_is_match(re: Regex, text: Slice<u8>) -> bool with { Alloc } {
+  let m = regex_find(re, text)
+  m.matched
+}
+
+fn regex_find_all(re: Regex, text: Slice<u8>) -> VecU32 with { Alloc } {
+  let mut out = vec32_new()
+  let mut p: usize = 0
+  while p <= text.len {
+    let m = regex_find_from(re, text, p)
+    if !m.matched {
+      break
+    }
+    vec32_push(inout out, m.start)
+    vec32_push(inout out, m.end)
+    if m.end > m.start {
+      p = m.end
+    } else {
+      p = m.end + 1
+    }
+  }
+  out
+}
+
+// HuggingFace `Split` behavior constants for `regex_split_into`:
+//   0 = Isolated (emit non-empty unmatched gaps AND matches as separate spans)
+//   1 = Removed  (drop matches; when `invert == true`, drop gaps and keep matches)
+fn hf_split_isolated() -> u32 { 0 }
+fn hf_split_removed() -> u32 { 1 }
+
+// Apply HuggingFace `Split(re, behavior, invert)` to `text[seg_start..seg_end)`.
+fn regex_split_seg_into(
+  re: Regex,
+  text: Slice<u8>,
+  seg_start: usize,
+  seg_end: usize,
+  behavior: u32,
+  invert: bool,
+  inout out: VecU32,
+) with { Alloc } {
+  if seg_end <= seg_start {
+    return
+  }
+  let seg = tok_slice_sub(text, seg_start, seg_end)
+  let mut p: usize = 0
+  let mut last: usize = 0
+  while p <= seg.len {
+    let m = regex_find_from(re, seg, p)
+    if !m.matched {
+      break
+    }
+    if m.start > last {
+      let emit_gap = (behavior == 0) || (behavior == 1 && !invert)
+      if emit_gap {
+        vec32_push(inout out, (seg_start + last) as u32)
+        vec32_push(inout out, (seg_start + m.start) as u32)
+      }
+    }
+    if m.end > m.start {
+      let emit_match = (behavior == 0) || (behavior == 1 && invert)
+      if emit_match {
+        vec32_push(inout out, (seg_start + m.start) as u32)
+        vec32_push(inout out, (seg_start + m.end) as u32)
+      }
+      last = m.end
+      p = m.end
+    } else {
+      last = m.end
+      p = m.end + 1
+    }
+  }
+  if seg.len > last {
+    let emit_gap = (behavior == 0) || (behavior == 1 && !invert)
+    if emit_gap {
+      vec32_push(inout out, (seg_start + last) as u32)
+      vec32_push(inout out, (seg_start + seg.len) as u32)
+    }
+  }
+}
+
+fn regex_split(re: Regex, text: Slice<u8>, behavior: u32, invert: bool) -> VecU32 with { Alloc } {
+  let mut out = vec32_new()
+  regex_split_seg_into(re, text, 0, text.len, behavior, invert, inout out)
+  out
+}

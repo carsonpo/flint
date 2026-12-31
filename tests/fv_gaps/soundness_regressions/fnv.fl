@@ -1,0 +1,13 @@
+fn fill(n: u64) -> u64
+  requires n <= 1000
+  ensures result == n
+{
+  let mut i: u64 = 0
+  while i < n
+    invariant i <= n
+    decreases n - i
+  {
+    i = i + 1
+  }
+  i
+} proof { omega }

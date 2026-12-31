@@ -1,0 +1,102 @@
+// examples/canary_wasm_zip_battery.fl
+// Standalone bare WASM32 `-Oz --no-glue` compression & archive library canary.
+//
+// Exports a clean, zero-import linear-memory ABI backed by Flint's 0-Unsafe
+// `std/compress/deflate.fl` and `std/compress/zip.fl`:
+//   - flint_alloc(size: usize) -> usize
+//   - flint_free(ptr: usize)
+//   - crc32_buf(data: Slice<u8>) -> u32
+//   - deflate_compress_buf(src: Slice<u8>, inout dst: Slice<u8>, level: u32) -> i32
+//   - deflate_decompress_buf(src: Slice<u8>, inout dst: Slice<u8>) -> i32
+//   - zip_entry_count(archive: Slice<u8>) -> i32
+//
+// Build (zero JS glue, zero imports):
+//   flint build examples/canary_wasm_zip_battery.fl --target wasm32 -Oz --no-glue -o battery.wasm
+
+use "std/compress/deflate.fl"
+use "std/compress/zip.fl"
+
+/// Allocate `size` bytes from WASM linear memory (16-byte aligned).
+@export
+fn flint_alloc(size: usize) -> usize with { Alloc } {
+  __mem_alloc(size)
+}
+
+/// Release a previously allocated linear-memory buffer.
+@export
+fn flint_free(ptr: usize) with { Alloc } {
+  __mem_free(ptr)
+}
+
+/// Compute IEEE 802.3 CRC-32 over `data` (polynomial 0xEDB88320).
+/// Standard check vector: crc32_buf("123456789") == 0xCBF43926.
+@export
+fn crc32_buf(data: Slice<u8>) -> u32 {
+  crc32(data)
+}
+
+/// Copy `src` bytes into caller-provided linear-memory slice `dst` (SIMD128 fast path + byte tail).
+fn copy_slice_into(src: Slice<u8>, inout dst: Slice<u8>) -> i32 with { Ffi } {
+  let n = src.len
+  if n > dst.len {
+    return -2 as i32
+  }
+  let mut i: usize = 0
+  while i + 16 <= n && i + 16 <= dst.len {
+    u8x16::load(src, i).store(inout dst, i)
+    i = i + 16
+  }
+  let dp = Ffi.slice_ptr(dst)
+  while i < n {
+    Ffi.write_u8(dp + (i as u64), src[i])
+    i = i + 1
+  }
+  n as i32
+}
+
+/// Compress `src` using raw RFC 1951 DEFLATE at `level` (0..=9) into `dst`.
+/// Returns bytes written (>= 0) on success, or a negative error code:
+///   -1: compression failed
+///   -2: output buffer `dst` too small
+@export
+fn deflate_compress_buf(src: Slice<u8>, inout dst: Slice<u8>, level: u32) -> i32 with { Alloc, Ffi } {
+  let res = deflate_compress(src, level)
+  if !res.ok {
+    deflate_buf_free(move res)
+    return -1 as i32
+  }
+  let written = copy_slice_into(res.buf.as_slice(), inout dst)
+  deflate_buf_free(move res)
+  written
+}
+
+/// Decompress raw RFC 1951 DEFLATE stream `src` into `dst`.
+/// Returns bytes written (>= 0) on success, or a negative error code:
+///   -1: invalid or corrupt DEFLATE stream
+///   -2: output buffer `dst` too small
+@export
+fn deflate_decompress_buf(src: Slice<u8>, inout dst: Slice<u8>) -> i32 with { Alloc, Ffi } {
+  let res = deflate_decompress(src)
+  if !res.ok {
+    deflate_buf_free(move res)
+    return -1 as i32
+  }
+  let written = copy_slice_into(res.buf.as_slice(), inout dst)
+  deflate_buf_free(move res)
+  written
+}
+
+/// Validate a ZIP archive in `archive` and return its entry count (>= 0),
+/// or a negative ZIP error code if the archive is invalid or truncated.
+@export
+fn zip_entry_count(archive: Slice<u8>) -> i32 with { Alloc } {
+  let z = zip_open(archive)
+  if !z.ok {
+    let err = z.err
+    zip_archive_free(move z)
+    return -(err as i32)
+  }
+  let count = zip_count(z)
+  zip_archive_free(move z)
+  count as i32
+}

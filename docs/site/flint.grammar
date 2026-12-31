@@ -1,0 +1,64 @@
+# Flint PEG grammar for Mote's AST syntax highlighter (`syntax.lines`).
+# Matches Flint keywords, MVS ownership modes, algebraic effects, Lean-style proof clauses,
+# primitive/SIMD types, attributes, diagnostic codes, raw strings, byte literals, and comments.
+
+program = item*
+
+item =
+  comment
+  | raw_string2
+  | raw_string1
+  | string
+  | byte_lit
+  | hex
+  | bin
+  | float
+  | int
+  | attr
+  | diag
+  | effect
+  | keyword
+  | constant
+  | type
+  | builtin
+  | call
+  | type_name
+  | ident
+  | op
+  | punct
+  | other
+
+token comment @comment = "//" [^\n]*
+
+token raw_string2 @string = "r##\"" ( !("\"" "##") . )* "\"##"
+token raw_string1 @string = "r#\"" ( !("\"" "#") . )* "\"#"
+token string @string = "\"" ( "\\" . | [^"\\\n] )* "\""
+token byte_lit @string = "b'" ( "\\" . | [^'\\\n] ) "'"
+
+token hex @number = /0[xX][0-9a-fA-F_]+/
+token bin @number = /0[bB][01_]+/
+token float @number = /[0-9][0-9_]*(\.[0-9][0-9_]*([eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)(?:f32|f64)?/
+token int @number = /[0-9][0-9_]*(?:u8|u16|u32|u64|usize|i8|i16|i32|i64|isize|f32|f64)?/
+
+token attr @attribute = /@[A-Za-z_][A-Za-z0-9_]*/
+token diag @constant = /\bF[0-9]{3}\b/
+
+token effect @type = /\b(?:Alloc|Fs|Clock|Env|Args|Net|Thread|Tasks|Ffi|Cuda|Unsafe)\b/
+
+token keyword @keyword = /\b(?:pub|fn|extern|use|as|const|struct|linear|enum|impl|match|let|mut|inout|move|defer|with|provide|requires|ensures|invariant|decreases|forall|theorem|lemma|use_lemma|by_cases|induction|intro|step|assert|sorry|spec|proof|while|for|in|break|continue|if|else|return|scope|spawn|test|check)\b/
+
+token constant @constant = /\b(?:true|false|Some|None|Ok|Err|self|result|omega|simp|Target|Cpu)\b/
+
+token type @type = /\b(?:u8|u16|u32|u64|usize|i8|i16|i32|i64|isize|f32|f64|bool|void|str|Slice|Buf|Box|Option|Result|StrBuf|HashMap|StrHashMap|FastHashMap|FastStrHashMap|Set|StrSet|FastSet|FastStrSet|BTreeMap|BTreeSet|StrBTreeMap|StrBTreeSet|BPlusTree|Deque|BinaryHeap|MinHeap|LinkedList|Mutex|Channel|LinearChannel|FnPtr|AtomicU32|AtomicU64|AtomicBool|i16x8|BufU8|BufU16|BufU32|BufU64|BufI32|BufI64|BufF32|BufF64|u8xN|f32xN|f64xN|u8x16|u8x32|u8x64|f32x4|f32x8|f32x16|f64x4|f64x8|VecU32|VecU64|Bytes|MapU64)\b/
+
+token builtin @function = /\b(?:select|consume|fmt|fmt_ln|cmp_ord|hash_of|fast_hash_of|sip_hash_of|floor|ceil|round|trunc|swizzle|alignr|fma|sqrt|abs|min|max|f32_to_bits|f32_from_bits|f64_to_bits|f64_from_bits|lanes|splat|load|store|hsum|count|count_eq|eq|avg|any_nonzero|has_avx2|has_avx512|now_ns|mmap|print_u64|print_f64|print_str)\b/
+
+token call @function = /[A-Za-z_][A-Za-z0-9_]*/ "("
+token type_name @type = /[A-Z][A-Za-z0-9_]*/
+token ident @name = /[A-Za-z_][A-Za-z0-9_]*/
+
+token op @operator = /::|\.\.=|\.\.|==|!=|<=|>=|&&|\|\||<<|>>|=>|->|[+\-*\/%&|^~<>!=]/
+token punct @punctuation = /[()\[\]{}.,:;]/
+token other = /[^\s]/
+
+skip = /[ \t\r\n]+/

@@ -1,0 +1,7 @@
+// packages/demo/math.fl — Example external package resolved via `[packages]` in `flint.toml`.
+
+fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+  if x < lo { return lo }
+  if x > hi { return hi }
+  x
+}

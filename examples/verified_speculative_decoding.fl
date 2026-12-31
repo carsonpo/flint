@@ -1,0 +1,1792 @@
+// examples/verified_speculative_decoding.fl
+// Formally Verified Greedy Speculative Decoding Equivalence & Exact Speedup over an
+// Arbitrary Deterministic Stateful Target Model `(v, next, arg)` + Exact KV-Cache Rollback.
+//
+// Verified Parameter Bounds:
+//   - Vocabulary size `v`: parameterized `1 <= v <= 1,000,000` (`u32` token IDs `0..v`,
+//     transition table stride `v`, `arg[s] < v`, `draft[i] < v`).
+//   - Target model states `arg.len`: `1 <= arg.len <= 1,000,000` (`next.len == arg.len * v`).
+//   - Sequence length `n`: `1 <= n <= 1,000,000`; lookahead `k`: `1 <= k <= 1,000,000`.
+//   - Exact-speedup draft buffer bound: `n * k <= draft.len <= 1,000,000`.
+//
+// Headline Theorems:
+//   1. Exact Equivalence (`spec_equals_ar`, `spec_equals_ar_checked`):
+//      For ANY vocabulary size `1 <= v <= 1,000,000`, ANY deterministic finite-state target
+//      model (`arg[s] < v` = greedy token in state `s`, `next[s * v + t] < arg.len` = next
+//      state on token `t < v`), ANY initial state `s0 < arg.len`, ANY arbitrary or adversarial
+//      valid draft token sequence (`draft[i] < v`), and ANY lookahead schedule `k_sched[r] >= 1`,
+//      greedy speculative decoding terminates in `1..=n` real `target_batch` calls and produces
+//      the EXACT SAME token sequence and final state as autoregressive greedy decoding
+//      (`forall i in 0..n: spec_out[i] == ar_out[i]` and `spec_st[n] == ar_st[n]`).
+//   2. Metered Target-Batch Execution Trace & Exact Speedup (`target_batch`, `spec_round`,
+//      `spec_decode_const_k`, `spec_decode`, `spec_equals_ar`, `spec_equals_ar_checked`):
+//      Every call to `target_batch` appends an entry to `inout meter: TargetBatchMeter` recording
+//      `(s0, off, k, ds1, bt1)` and increments `meter.calls` by 1, while proving both full `k`-step
+//      rollout `ds[k] == draft_rollout_state(v, next, arg.len, s0, draft, off, k)` and the 1-step
+//      draft rollout witness `ds1 == next[s0 * v + draft[off]]`, `bt1 == arg[ds1]` (which steps
+//      along the DRAFT token even when it mismatches, visiting states that `ar_decode` never visits).
+//      `inout trace: RoundTrace` records the batch emission boundaries `trace.pos[0..=meter.calls]`
+//      and per-token batch provenance `trace.tok_batch[0..n]`.
+//      `spec_decode_const_k`, `spec_decode`, `spec_equals_ar`, and `spec_equals_ar_checked` prove:
+//        - `result == meter.calls` (`1 <= meter.calls <= n`),
+//        - `trace.pos[0] == 0 && trace.pos[meter.calls] == n`,
+//        - For EVERY batch `r in 0..meter.calls` (for ANY draft, matching OR mismatching):
+//            * `meter.s0[r] == spec_st[trace.pos[r]]`, `meter.k[r] == k_sched[r]`,
+//            * `meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]]` and `meter.bt1[r] == arg[meter.ds1[r]]`,
+//            * Maximal acceptance: if `trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < n`,
+//              then the final emitted token mismatches `draft` at the exact first mismatch index,
+//        - For EVERY emitted token `i in 0..n`:
+//            * `trace.tok_batch[i] < meter.calls` and `trace.pos[trace.tok_batch[i]] <= i < trace.pos[trace.tok_batch[i] + 1]`,
+//            * Every accepted token (`i + 1 < trace.pos[trace.tok_batch[i] + 1]`) matches `draft[meter.off[b] + (i - trace.pos[b])]`,
+//        - Uniqueness (`batch_trace_unique`): these per-batch postconditions uniquely determine
+//          `meter.calls` and every boundary `trace.pos[r]` for any draft sequence,
+//        - Exact Speedup: whenever `k_sched` is constant `k >= 1`, `n * k <= draft.len <= 1,000,000`,
+//          and every draft window matches the greedy output, `meter.calls == (n + k) / (k + 1) == ceil(n / (k + 1))`.
+//      Any draft-ignoring implementation (such as `ar_decode` plus a dummy `pos += k + 1` loop,
+//      a 1-token-per-round decoder, or a forged round counter) FAILS verification with `F401`.
+//
+// What IS formally proven (0 `sorry`, 0 `Unsafe`, 0 `@trusted`, strict `flint-check-proof`):
+//   1. No function ever receives a precomputed target answer sequence:
+//      - `ar_decode` computes a greedy autoregressive run `(out, st)` directly from `(v, next, arg)`.
+//      - `target_batch` (`target_batch_states` + `target_batch_tokens`) evaluates the target
+//        model along the DRAFT tokens (`ds[0] = s0`, `ds[j + 1] = next[ds[j] * v + draft[off + j]]`,
+//        `bt[j] = arg[ds[j]]`), right or wrong; after the first wrong draft token, `ds[j]` and
+//        `bt[j]` diverge from the canonical autoregressive trajectory. Each call logs
+//        `(s0, off, k, ds[1], bt[1])` into `TargetBatchMeter` and increments `meter.calls`,
+//        and `target_batch_matches_draft_rollout` proves `ds[k] == draft_rollout_state(...)`.
+//      - `count_matching_prefix` takes ONLY `(draft, bt)`. `accept_prefix` (and its helpers
+//        `copy_accepted_prefix`, `accept_step`) take `(v, next, arg)` solely as specification
+//        parameters to express the greedy-run postcondition; their bodies do NOT read `v`, `next`,
+//        or `arg`. `accept_prefix` stops at the first mismatch `draft != bt`, proves maximal
+//        acceptance count, preserves committed prefix `0..pos`, and proves greedy-run validity.
+//      - `emit_next` emits the single correction/bonus token `bt[m]` at `pos + m` and advances
+//        `st[pos + m + 1] = next[st[pos + m] * v + bt[m]]`.
+//   2. Uniqueness, Metered Per-Batch Trace, Exact Speedup & End-to-End Equivalence (`run_unique`,
+//      `batch_trace_unique`, `spec_round`, `spec_decode_const_k`, `spec_decode`, `spec_equals_ar`,
+//      `spec_equals_ar_checked`):
+//      - `run_unique` proves by Peano `induction n` that any two valid greedy runs from the
+//        same initial state `s0` have identical states and outputs.
+//      - `batch_trace_unique` proves by induction that any two valid per-batch execution traces
+//        for the same output and draft have identical `meter.calls` and identical boundaries `trace.pos[r]`.
+//      - `spec_round` invokes `target_batch` once (advancing `meter.calls` by 1 and recording
+//        `meter.s0`, `meter.off`, `meter.k`, `meter.ds1`, `meter.bt1`, `trace.pos`, `trace.tok_batch`),
+//        proves exact accepted-prefix matching, maximal acceptance, and committed prefix framing (`0..pos`).
+//      - `spec_decode_const_k`, `spec_decode`, `spec_equals_ar`, and `spec_equals_ar_checked`
+//        prove full greedy equivalence, full per-batch trace validity (`result == meter.calls`),
+//        and exact `meter.calls == (n + k) / (k + 1) == ceil(n / (k + 1))` when `k_sched` is
+//        constant `k`, `n * k <= draft.len <= 1,000,000`, and every draft window matches.
+//   3. Exact KV-Cache Rollback (`spec_kv_rollback_len`):
+//      - Proves exact KV-cache length `pos + m + 1` discarding `k - m` rejected speculative
+//        entries without truncating committed prefix `0..pos`.
+//
+// What is NOT proven (explicit modeling boundary):
+//   - Bounded parameters: `1 <= v <= 1,000,000`, `1 <= arg.len <= 1,000,000`, `1 <= n <= 1,000,000`,
+//     and `n * k <= draft.len <= 1,000,000` for the exact-speedup theorem.
+//   - Assumes the target model is deterministic (`arg[s]` and `next[s * v + t]` depend
+//     only on state `s` and token `t`). GPU floating-point batch-size non-determinism
+//     and stochastic rejection sampling (temperature > 0) are outside scope.
+//   - `TargetBatchMeter` and `RoundTrace` fields are ordinary Flint struct fields (no module-private
+//     encapsulation in Flint yet), so the contract enforces unforgeability semantically via the
+//     per-batch acceptance/mismatch partition, per-token provenance, and `(ds1, bt1)` diverged
+//     draft-rollout witness rather than an opaque capability.
+
+// ============================================================================
+// 1. Target-Batch Execution Meter, Rollout Spec, & Uniqueness Theorems
+// ============================================================================
+
+pub struct RoundArgs {
+  pos: usize,
+  rounds: usize,
+  off: usize,
+  k: usize,
+}
+
+pub linear struct BatchBufs {
+  ds: Buf<u64>,
+  bt: Buf<u32>,
+}
+
+impl BatchBufs {
+  fn drop(move self) with { Alloc } {
+    self.ds.free()
+    self.bt.free()
+  }
+}
+
+pub linear struct TargetBatchMeter {
+  calls: usize,
+  s0: Buf<u64>,
+  off: Buf<usize>,
+  k: Buf<usize>,
+  ds1: Buf<u64>,
+  bt1: Buf<u32>,
+}
+
+impl TargetBatchMeter {
+  fn record_batch(
+    inout self, v: usize, next: Slice<u64>, arg: Slice<u32>, draft: Buf<u32>,
+    s0: u64, off: usize, k: usize, ds1: u64, bt1: u32
+  )
+    requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+    requires s0 < arg.len && ds1 < arg.len && k >= 1 && k <= 1000000 && off <= 1000000 && off + k <= draft.len
+    requires ds1 == next[s0 * v + draft[off]] && bt1 == arg[ds1]
+    requires self.calls < 1000000
+    requires self.calls < self.s0.len && self.calls < self.off.len && self.calls < self.k.len
+    requires self.calls < self.ds1.len && self.calls < self.bt1.len
+    requires forall r in 0..self.calls:
+      self.s0[r] < arg.len && self.k[r] >= 1 && self.k[r] <= 1000000 && self.off[r] <= 1000000 && self.off[r] + self.k[r] <= draft.len
+      && self.ds1[r] == next[self.s0[r] * v + draft[self.off[r]]] && self.ds1[r] < arg.len && self.bt1[r] == arg[self.ds1[r]]
+    ensures self.calls == old(self.calls) + 1
+    ensures self.s0.len == old(self.s0.len) && self.off.len == old(self.off.len)
+    ensures self.k.len == old(self.k.len) && self.ds1.len == old(self.ds1.len) && self.bt1.len == old(self.bt1.len)
+    ensures self.s0[old(self.calls)] == s0 && self.off[old(self.calls)] == off && self.k[old(self.calls)] == k
+    ensures self.ds1[old(self.calls)] == ds1 && self.bt1[old(self.calls)] == bt1
+    ensures forall r in 0..old(self.calls):
+      self.s0[r] == old(self.s0[r]) && self.off[r] == old(self.off[r]) && self.k[r] == old(self.k[r])
+    ensures forall r in 0..self.calls:
+      self.s0[r] < arg.len && self.k[r] >= 1 && self.k[r] <= 1000000 && self.off[r] <= 1000000 && self.off[r] + self.k[r] <= draft.len
+      && self.ds1[r] == next[self.s0[r] * v + draft[self.off[r]]] && self.ds1[r] < arg.len && self.bt1[r] == arg[self.ds1[r]]
+  {
+    let c = self.calls
+    self.s0[c] = s0
+    self.off[c] = off
+    self.k[c] = k
+    self.ds1[c] = ds1
+    self.bt1[c] = bt1
+    self.calls = c + 1
+  } proof { omega }
+
+  fn drop(move self) with { Alloc } {
+    self.s0.free()
+    self.off.free()
+    self.k.free()
+    self.ds1.free()
+    self.bt1.free()
+  }
+}
+
+pub linear struct RoundTrace {
+  pos: Buf<usize>,
+  tok_batch: Buf<usize>,
+}
+
+impl RoundTrace {
+  fn set_pos_slot(inout self, c: usize, next_pos: usize)
+    requires c < 1000000 && c + 1 < self.pos.len
+    ensures self.pos.len == old(self.pos.len) && self.tok_batch.len == old(self.tok_batch.len)
+    ensures self.pos[c + 1] == next_pos
+    ensures forall r in 0..(c + 1): self.pos[r] == old(self.pos[r])
+    ensures forall i in 0..self.tok_batch.len: self.tok_batch[i] == old(self.tok_batch[i])
+  {
+    self.pos[c + 1] = next_pos
+  } proof { omega }
+
+  fn fill_tok_slot(inout self, c: usize, pos: usize, next_pos: usize)
+    requires pos < next_pos && next_pos <= self.tok_batch.len && next_pos <= 1000000
+    ensures self.pos.len == old(self.pos.len) && self.tok_batch.len == old(self.tok_batch.len)
+    ensures forall r in 0..self.pos.len: self.pos[r] == old(self.pos[r])
+    ensures forall i in 0..pos: self.tok_batch[i] == old(self.tok_batch[i])
+    ensures forall i in pos..next_pos: self.tok_batch[i] == c
+  {
+    let mut i: usize = pos
+    while i < next_pos
+      invariant pos <= i && i <= next_pos && next_pos <= self.tok_batch.len && next_pos <= 1000000
+      invariant self.tok_batch.len == old(self.tok_batch.len)
+      invariant forall t in 0..pos: self.tok_batch[t] == old(self.tok_batch[t])
+      invariant forall t in pos..i: self.tok_batch[t] == c
+      decreases next_pos - i
+    {
+      self.tok_batch[i] = c
+      i = i + 1
+    }
+  } proof { omega }
+
+  fn record_pos_checked(
+    inout self, c: usize, pos: usize, next_pos: usize, off: usize, k: usize,
+    out: Buf<u32>, st: Buf<u64>, draft: Buf<u32>,
+    m_s0: Buf<u64>, m_off: Buf<usize>, m_k: Buf<usize>
+  )
+    requires c < 1000000 && c + 1 < self.pos.len && self.pos[0] == 0 && self.pos[c] == pos
+    requires pos < next_pos && next_pos <= out.len && next_pos <= pos + k + 1 && out.len <= 1000000 && st.len == out.len + 1
+    requires next_pos <= self.tok_batch.len
+    requires k >= 1 && k <= 1000000 && off <= 1000000 && off + k <= draft.len
+    requires c < m_s0.len && c < m_off.len && c < m_k.len
+    requires m_s0[c] == st[pos] && m_off[c] == off && m_k[c] == k
+    requires (next_pos < pos + k + 1 && next_pos < out.len) => (draft[off + (next_pos - pos - 1)] != out[next_pos - 1])
+    requires forall r in 0..c:
+      self.pos[r] < self.pos[r + 1] && self.pos[r + 1] <= pos && self.pos[r + 1] <= self.pos[r] + m_k[r] + 1
+      && m_s0[r] == st[self.pos[r]] && m_k[r] >= 1 && m_k[r] <= 1000000 && m_off[r] <= 1000000 && m_off[r] + m_k[r] <= draft.len
+      && ((self.pos[r + 1] < self.pos[r] + m_k[r] + 1 && self.pos[r + 1] < out.len)
+          => (draft[m_off[r] + (self.pos[r + 1] - self.pos[r] - 1)] != out[self.pos[r + 1] - 1]))
+    requires forall i in 0..pos:
+      self.tok_batch[i] < c && self.pos[self.tok_batch[i]] <= i && i < self.pos[self.tok_batch[i] + 1]
+      && ((i + 1 < self.pos[self.tok_batch[i] + 1]) => (out[i] == draft[m_off[self.tok_batch[i]] + (i - self.pos[self.tok_batch[i]])]))
+    ensures self.pos.len == old(self.pos.len) && self.tok_batch.len == old(self.tok_batch.len)
+    ensures self.pos[0] == 0 && self.pos[c] == pos && self.pos[c + 1] == next_pos
+    ensures forall r in 0..(c + 1):
+      self.pos[r] < self.pos[r + 1] && self.pos[r + 1] <= next_pos && self.pos[r + 1] <= self.pos[r] + m_k[r] + 1
+      && m_s0[r] == st[self.pos[r]] && m_k[r] >= 1 && m_k[r] <= 1000000 && m_off[r] <= 1000000 && m_off[r] + m_k[r] <= draft.len
+      && ((self.pos[r + 1] < self.pos[r] + m_k[r] + 1 && self.pos[r + 1] < out.len)
+          => (draft[m_off[r] + (self.pos[r + 1] - self.pos[r] - 1)] != out[self.pos[r + 1] - 1]))
+    ensures forall i in 0..pos:
+      self.tok_batch[i] < c + 1 && self.pos[self.tok_batch[i]] <= i && i < self.pos[self.tok_batch[i] + 1]
+      && ((i + 1 < self.pos[self.tok_batch[i] + 1]) => (out[i] == draft[m_off[self.tok_batch[i]] + (i - self.pos[self.tok_batch[i]])]))
+  {
+    self.set_pos_slot(c, next_pos)
+  } proof { omega }
+
+  fn record_tok_checked(
+    inout self, c: usize, pos: usize, next_pos: usize, off: usize,
+    out: Buf<u32>, draft: Buf<u32>, m_off: Buf<usize>
+  )
+    requires c < 1000000 && c + 1 < self.pos.len && self.pos[c] == pos && self.pos[c + 1] == next_pos
+    requires pos < next_pos && next_pos <= out.len && next_pos <= self.tok_batch.len && out.len <= 1000000
+    requires c < m_off.len && m_off[c] == off
+    requires forall t in pos..(next_pos - 1): out[t] == draft[off + (t - pos)]
+    requires forall t in 0..pos:
+      self.tok_batch[t] < c + 1 && self.pos[self.tok_batch[t]] <= t && t < self.pos[self.tok_batch[t] + 1]
+      && ((t + 1 < self.pos[self.tok_batch[t] + 1]) => (out[t] == draft[m_off[self.tok_batch[t]] + (t - self.pos[self.tok_batch[t]])]))
+    ensures self.pos.len == old(self.pos.len) && self.tok_batch.len == old(self.tok_batch.len)
+    ensures forall r in 0..self.pos.len: self.pos[r] == old(self.pos[r])
+    ensures forall t in 0..next_pos:
+      self.tok_batch[t] < c + 1 && self.pos[self.tok_batch[t]] <= t && t < self.pos[self.tok_batch[t] + 1]
+      && ((t + 1 < self.pos[self.tok_batch[t] + 1]) => (out[t] == draft[m_off[self.tok_batch[t]] + (t - self.pos[self.tok_batch[t]])]))
+  {
+    self.fill_tok_slot(c, pos, next_pos)
+  } proof { omega }
+
+  fn record_round_checked(
+    inout self, c: usize, pos: usize, next_pos: usize, off: usize, k: usize,
+    out: Buf<u32>, st: Buf<u64>, draft: Buf<u32>,
+    m_s0: Buf<u64>, m_off: Buf<usize>, m_k: Buf<usize>
+  )
+    requires c < 1000000 && c + 1 < self.pos.len && self.pos[0] == 0 && self.pos[c] == pos
+    requires pos < next_pos && next_pos <= out.len && next_pos <= pos + k + 1 && out.len <= 1000000 && st.len == out.len + 1
+    requires next_pos <= self.tok_batch.len
+    requires k >= 1 && k <= 1000000 && off <= 1000000 && off + k <= draft.len
+    requires c < m_s0.len && c < m_off.len && c < m_k.len
+    requires m_s0[c] == st[pos] && m_off[c] == off && m_k[c] == k
+    requires (next_pos < pos + k + 1 && next_pos < out.len) => (draft[off + (next_pos - pos - 1)] != out[next_pos - 1])
+    requires forall t in pos..(next_pos - 1): out[t] == draft[off + (t - pos)]
+    requires forall r in 0..c:
+      self.pos[r] < self.pos[r + 1] && self.pos[r + 1] <= pos && self.pos[r + 1] <= self.pos[r] + m_k[r] + 1
+      && m_s0[r] == st[self.pos[r]] && m_k[r] >= 1 && m_k[r] <= 1000000 && m_off[r] <= 1000000 && m_off[r] + m_k[r] <= draft.len
+      && ((self.pos[r + 1] < self.pos[r] + m_k[r] + 1 && self.pos[r + 1] < out.len)
+          => (draft[m_off[r] + (self.pos[r + 1] - self.pos[r] - 1)] != out[self.pos[r + 1] - 1]))
+    requires forall i in 0..pos:
+      self.tok_batch[i] < c && self.pos[self.tok_batch[i]] <= i && i < self.pos[self.tok_batch[i] + 1]
+      && ((i + 1 < self.pos[self.tok_batch[i] + 1]) => (out[i] == draft[m_off[self.tok_batch[i]] + (i - self.pos[self.tok_batch[i]])]))
+    ensures self.pos.len == old(self.pos.len) && self.tok_batch.len == old(self.tok_batch.len)
+    ensures self.pos[0] == 0 && self.pos[c] == pos && self.pos[c + 1] == next_pos
+    ensures forall r in 0..(c + 1):
+      self.pos[r] < self.pos[r + 1] && self.pos[r + 1] <= next_pos && self.pos[r + 1] <= self.pos[r] + m_k[r] + 1
+      && m_s0[r] == st[self.pos[r]] && m_k[r] >= 1 && m_k[r] <= 1000000 && m_off[r] <= 1000000 && m_off[r] + m_k[r] <= draft.len
+      && ((self.pos[r + 1] < self.pos[r] + m_k[r] + 1 && self.pos[r + 1] < out.len)
+          => (draft[m_off[r] + (self.pos[r + 1] - self.pos[r] - 1)] != out[self.pos[r + 1] - 1]))
+    ensures forall i in 0..next_pos:
+      self.tok_batch[i] < c + 1 && self.pos[self.tok_batch[i]] <= i && i < self.pos[self.tok_batch[i] + 1]
+      && ((i + 1 < self.pos[self.tok_batch[i] + 1]) => (out[i] == draft[m_off[self.tok_batch[i]] + (i - self.pos[self.tok_batch[i]])]))
+  {
+    self.record_pos_checked(c, pos, next_pos, off, k, out, st, draft, m_s0, m_off, m_k)
+    self.record_tok_checked(c, pos, next_pos, off, out, draft, m_off)
+  } proof { omega }
+
+  fn drop(move self) with { Alloc } {
+    self.pos.free()
+    self.tok_batch.free()
+  }
+}
+
+// Pure specification of the final state produced by rolling the target transition table
+// `next` along all `step` draft tokens `draft[off .. off + step]` from `s0`, even past
+// any mismatch (where `ar_decode` diverges and never visits these states).
+pub spec fn draft_rollout_state(
+  v: usize, next: Slice<u64>, num_states: usize, s0: u64, draft: Buf<u32>, off: usize, step: usize
+) -> u64
+  requires v >= 1 && v <= 1000000 && num_states >= 1 && num_states <= 1000000 && next.len == num_states * v
+  requires (forall x in 0..next.len: next[x] < num_states) && (forall i in 0..draft.len: draft[i] < v)
+  requires s0 < num_states && step <= 1000000 && off <= 1000000 && off + step <= draft.len
+  ensures result < num_states
+  decreases step
+{
+  if step == 0 {
+    s0
+  } else {
+    next[(draft_rollout_state(v, next, num_states, s0, draft, off, step - 1) as usize) * v + (draft[off + step - 1] as usize)]
+  }
+}
+
+pub theorem run_unique(
+  v: usize, n: usize, next: Slice<u64>, arg: Slice<u32>,
+  o1: Slice<u32>, s1: Slice<u64>, o2: Slice<u32>, s2: Slice<u64>
+)
+  requires o1.len >= n && o2.len >= n && s1.len >= n + 1 && s2.len >= n + 1
+  requires s1[0] == s2[0]
+  requires forall i in 0..n: o1[i] == arg[s1[i]] && s1[i + 1] == next[s1[i] * v + o1[i]]
+  requires forall i in 0..n: o2[i] == arg[s2[i]] && s2[i + 1] == next[s2[i] * v + o2[i]]
+  ensures s1[n] == s2[n] && (forall i in 0..n: o1[i] == o2[i])
+{
+  induction n { omega } step {
+    assert s1[n] == s2[n]
+    assert o1[n] == o2[n]
+    omega
+  }
+}
+
+lemma spec_ceil_rounds_exact(rounds: usize, n: usize, k: usize)
+  requires n >= 1 && k >= 1 && rounds >= 1 && n <= 1000000 && k <= 1000000 && rounds <= 1000000
+  requires (rounds - 1) * (k + 1) < n && n <= rounds * (k + 1)
+  ensures rounds == (n + k) / (k + 1)
+{ omega }
+
+lemma spec_no_all_match(
+  n: usize, k: usize, r: usize, j: usize, draft: Slice<u32>, out: Slice<u32>
+)
+  requires r < n && j < k && r * (k + 1) + j < n && out.len == n
+  requires draft[r * k + j] != out[r * (k + 1) + j]
+  ensures (forall rr in 0..n: forall jj in 0..k:
+    (rr * (k + 1) + jj < n) => (draft[rr * k + jj] == out[rr * (k + 1) + jj])) => (0 == 1)
+{ omega }
+
+// Verified sound & complete check for constant lookahead `k_sched[r] == k_sched[0]`.
+fn is_const_k_sched(k_sched: Buf<usize>, n: usize) -> usize
+  requires n >= 1 && n <= 1000000 && k_sched.len >= n
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall r in 0..n: k_sched[r] == k_sched[0])
+  ensures (forall r in 0..n: k_sched[r] == k_sched[0]) => (result == 1)
+{
+  if k_sched.len == 0 { return 0 }
+  let k0 = k_sched[0]
+  let mut r: usize = 0
+  while r < n && r < k_sched.len
+    invariant r <= n && n >= 1 && n <= 1000000 && k_sched.len >= n && k0 == k_sched[0]
+    invariant forall j in 0..r: k_sched[j] == k_sched[0]
+    decreases n - r
+  {
+    if k_sched[r] != k0 { return 0 }
+    r = r + 1
+  }
+  1
+} proof { omega }
+
+pub theorem spec_round_speedup_thm(
+  pos: usize, n: usize, off: usize, k: usize, m: usize, draft: Slice<u32>, bt: Slice<u32>
+)
+  requires pos < n && k >= 1 && m <= k && pos + m < n && off + k <= draft.len && k + 1 <= bt.len
+  requires forall j in 0..m: draft[off + j] == bt[j]
+  requires (m < k && pos + m + 1 < n) => (draft[off + m] != bt[m])
+  requires forall j in 0..k: draft[off + j] == bt[j]
+  ensures (pos + k < n) => (m == k && m + 1 == k + 1)
+  ensures (pos + k >= n) => (pos + m + 1 == n)
+{ omega }
+
+pub theorem spec_rounds_progress_bound(rounds: usize, n: usize, pos_trace: Slice<usize>)
+  requires rounds < pos_trace.len && pos_trace[0] == 0
+  requires forall r in 0..rounds: pos_trace[r] + 1 <= pos_trace[r + 1] && pos_trace[r + 1] <= n
+  ensures pos_trace[rounds] >= rounds && pos_trace[rounds] <= n && rounds <= n
+{ induction rounds { omega } step { omega } }
+
+lemma batch_step_unique_m(
+  p: usize, n: usize, off: usize, k: usize, m1: usize, m2: usize, draft: Slice<u32>, out: Slice<u32>
+)
+  requires n <= 1000000 && k >= 1 && k <= 1000000 && off <= 1000000 && off + k <= draft.len && out.len == n
+  requires m1 <= k && p + m1 < n && m2 <= k && p + m2 < n
+  requires forall j in 0..m1: out[p + j] == draft[off + j]
+  requires (m1 < k && p + m1 + 1 < n) => (draft[off + m1] != out[p + m1])
+  requires forall j in 0..m2: out[p + j] == draft[off + j]
+  requires (m2 < k && p + m2 + 1 < n) => (draft[off + m2] != out[p + m2])
+  ensures m1 == m2
+{ omega }
+
+// Proves that for ANY fixed output `out[0..n]` and ANY draft (matching, partial, or
+// adversarial), the per-batch accepted-prefix & maximal-acceptance trace invariants
+// uniquely determine every single batch boundary `p1[r] == p2[r]`.
+pub theorem batch_pos_unique(
+  n: usize, k: usize, r: usize, draft: Slice<u32>, out: Slice<u32>,
+  p1: Slice<usize>, c1: usize, p2: Slice<usize>, c2: usize
+)
+  requires n >= 1 && n <= 1000000 && k >= 1 && k <= 1000000 && out.len == n && draft.len >= n * k && draft.len <= 1000000
+  requires c1 >= 1 && c1 <= n && c2 >= 1 && c2 <= n && p1.len >= c1 + 1 && p2.len >= c2 + 1
+  requires r <= c1 && r <= c2 && p1[0] == 0 && p2[0] == 0
+  requires forall t in 0..c1:
+    p1[t] < p1[t + 1] && p1[t + 1] <= n && p1[t + 1] <= p1[t] + k + 1
+  requires forall t in 0..c1: forall j in 0..(p1[t + 1] - p1[t] - 1):
+    out[p1[t] + j] == draft[t * k + j]
+  requires forall t in 0..c1:
+    (p1[t + 1] < p1[t] + k + 1 && p1[t + 1] < n) => (draft[t * k + (p1[t + 1] - p1[t] - 1)] != out[p1[t + 1] - 1])
+  requires forall t in 0..c2:
+    p2[t] < p2[t + 1] && p2[t + 1] <= n && p2[t + 1] <= p2[t] + k + 1
+  requires forall t in 0..c2: forall j in 0..(p2[t + 1] - p2[t] - 1):
+    out[p2[t] + j] == draft[t * k + j]
+  requires forall t in 0..c2:
+    (p2[t + 1] < p2[t] + k + 1 && p2[t + 1] < n) => (draft[t * k + (p2[t + 1] - p2[t] - 1)] != out[p2[t + 1] - 1])
+  ensures p1[r] == p2[r]
+{
+  induction r { omega } step {
+    assert p1[r] == p2[r]
+    use_lemma batch_step_unique_m(p1[r], n, r * k, k, p1[r + 1] - p1[r] - 1, p2[r + 1] - p2[r] - 1, draft, out)
+    omega
+  }
+}
+
+lemma pos_trace_strict_lt(a: usize, b: usize, p: Slice<usize>)
+  requires a < b && b < p.len
+  requires forall t in 0..b: p[t] < p[t + 1]
+  ensures p[a] < p[b]
+{
+  induction b { omega } step {
+    by_cases a == b { omega } else { omega }
+  }
+}
+
+// Uniqueness of `target_batch` call count: any two valid constant-`k` per-batch traces
+// covering `out[0..n]` MUST execute the exact same number of `target_batch` calls (`c1 == c2`).
+pub theorem batch_trace_unique(
+  n: usize, k: usize, draft: Slice<u32>, out: Slice<u32>,
+  p1: Slice<usize>, c1: usize, p2: Slice<usize>, c2: usize
+)
+  requires n >= 1 && n <= 1000000 && k >= 1 && k <= 1000000 && out.len == n && draft.len >= n * k && draft.len <= 1000000
+  requires c1 >= 1 && c1 <= n && c2 >= 1 && c2 <= n && p1.len >= c1 + 1 && p2.len >= c2 + 1
+  requires p1[0] == 0 && p1[c1] == n && p2[0] == 0 && p2[c2] == n
+  requires forall t in 0..c1:
+    p1[t] < p1[t + 1] && p1[t + 1] <= n && p1[t + 1] <= p1[t] + k + 1
+  requires forall t in 0..c1: forall j in 0..(p1[t + 1] - p1[t] - 1):
+    out[p1[t] + j] == draft[t * k + j]
+  requires forall t in 0..c1:
+    (p1[t + 1] < p1[t] + k + 1 && p1[t + 1] < n) => (draft[t * k + (p1[t + 1] - p1[t] - 1)] != out[p1[t + 1] - 1])
+  requires forall t in 0..c2:
+    p2[t] < p2[t + 1] && p2[t + 1] <= n && p2[t + 1] <= p2[t] + k + 1
+  requires forall t in 0..c2: forall j in 0..(p2[t + 1] - p2[t] - 1):
+    out[p2[t] + j] == draft[t * k + j]
+  requires forall t in 0..c2:
+    (p2[t + 1] < p2[t] + k + 1 && p2[t + 1] < n) => (draft[t * k + (p2[t + 1] - p2[t] - 1)] != out[p2[t + 1] - 1])
+  ensures c1 == c2
+{
+  by_cases c1 < c2 {
+    use_lemma batch_pos_unique(n, k, c1, draft, out, p1, c1, p2, c2)
+    use_lemma pos_trace_strict_lt(c1, c2, p2)
+    omega
+  } else {
+    by_cases c2 < c1 {
+      use_lemma batch_pos_unique(n, k, c2, draft, out, p1, c1, p2, c2)
+      use_lemma pos_trace_strict_lt(c2, c1, p1)
+      omega
+    } else {
+      omega
+    }
+  }
+}
+
+// ============================================================================
+// 2. Verified KV-Cache Rollback Exactness & Draft Window Offset
+// ============================================================================
+
+pub fn spec_kv_rollback_len(pos: usize, k: usize, accepted: usize, n: usize) -> usize
+  requires k >= 1 && accepted <= k && pos + accepted < n && n <= 1000000 && k <= 1000000
+  ensures result == pos + accepted + 1 && result > pos && result <= n
+  ensures (pos + k) - (k - accepted) + 1 == result
+  ensures (accepted < k) => (k - accepted >= 1 && result <= pos + k)
+  ensures (accepted == k) => (k - accepted == 0 && result == pos + k + 1)
+{
+  let rejected = k - accepted
+  let kept = (pos + k) - rejected
+  kept + 1
+} proof { omega }
+
+fn spec_choose_draft_off(draft_off: usize, k: usize, pool_len: usize) -> usize
+  requires k >= 1 && k <= pool_len && draft_off <= pool_len
+  ensures result <= pool_len && k <= pool_len - result
+{
+  if k <= pool_len - draft_off { return draft_off }
+  0
+} proof { omega }
+
+// ============================================================================
+// 3. Autoregressive Baseline & Split Speculative Decoding Primitives
+// ============================================================================
+
+fn write_st_slot(v: usize, p: usize, s_next: u64, inout st: Buf<u64>)
+  requires p + 1 < st.len
+  ensures st.len == old(st).len && st[p + 1] == s_next
+  ensures forall i in 0..(p + 1): st[i] == old(st)[i]
+  ensures forall i in 0..(p + 1): st[i] * v == old(st)[i] * v
+{
+  st[p + 1] = s_next
+} proof { omega }
+
+lemma write_step_extend(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, p: usize, s: u64, t: u32, s_next: u64,
+  out1: Slice<u32>, st1: Slice<u64>
+)
+  requires p < out1.len && st1.len == out1.len + 1
+  requires st1[p] == s && out1[p] == t && st1[p + 1] == s_next && t == arg[s] && s_next == next[s * v + t]
+  requires forall i in 0..p: out1[i] == arg[st1[i]] && st1[i + 1] == next[st1[i] * v + out1[i]]
+  ensures forall i in 0..(p + 1): out1[i] == arg[st1[i]] && st1[i + 1] == next[st1[i] * v + out1[i]]
+{
+  assert forall i in 0..(p + 1): (i == p) => (st1[i] * v == s * v)
+  omega
+}
+
+lemma batch_step_extend(
+  v: usize, next: Slice<u64>, j: usize, s_cur: u64, tok: u32, s_next: u64,
+  draft: Slice<u32>, off: usize, ds: Slice<u64>
+)
+  requires j + 1 < ds.len && off + j < draft.len
+  requires ds[j] == s_cur && tok == draft[off + j] && ds[j + 1] == s_next && s_next == next[s_cur * v + tok]
+  requires forall i in 0..j: ds[i + 1] == next[ds[i] * v + draft[off + i]]
+  ensures forall i in 0..(j + 1): ds[i + 1] == next[ds[i] * v + draft[off + i]]
+{
+  assert forall i in 0..(j + 1): (i == j) => (ds[i] * v == s_cur * v)
+  omega
+}
+
+// Emits a single verified token `t == arg[s]` at position `p` and advances `st[p + 1] = next[s * v + t]`.
+pub fn emit_next(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, p: usize, s: u64, t: u32,
+  inout out: Buf<u32>, inout st: Buf<u64>
+)
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires p < out.len && out.len <= 1000000 && st.len == out.len + 1 && st[p] == s && s < arg.len && t == arg[s]
+  requires forall i in 0..p: out[i] == arg[st[i]]
+  requires forall i in 0..p: st[i + 1] == next[st[i] * v + out[i]]
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0] && st[p + 1] < arg.len
+  ensures out[p] == t && (forall i in 0..p: out[i] == old(out)[i])
+  ensures forall i in 0..(p + 1): st[i] == old(st)[i]
+  ensures forall i in 0..(p + 1): out[i] == arg[st[i]]
+  ensures forall i in 0..(p + 1): st[i + 1] == next[st[i] * v + out[i]]
+{
+  let q = (s as usize) * v + (t as usize)
+  out[p] = t
+  let s_next = next[q]
+  write_st_slot(v, p, s_next, inout st)
+  use_lemma write_step_extend(v, next, arg, p, s, t, s_next, out, st)
+} proof { omega }
+
+// Standard autoregressive greedy decoder: emits 1 token per step from `(v, next, arg)`.
+pub fn ar_decode(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, n: usize, inout out: Buf<u32>, inout st: Buf<u64>
+)
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires n <= 1000000 && out.len == n && st.len == n + 1 && st[0] < arg.len
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0]
+  ensures forall i in 0..n: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+{
+  let mut i: usize = 0
+  while i < n
+    invariant i <= n && n <= 1000000 && out.len == n && st.len == n + 1 && out.len == old(out).len && st.len == old(st).len
+    invariant v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+    invariant (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+    invariant st[0] == old(st)[0] && st[i] < arg.len
+    invariant forall k in 0..i: out[k] == arg[st[k]]
+    invariant forall k in 0..i: st[k + 1] == next[st[k] * v + out[k]]
+    decreases n - i
+  {
+    let s = st[i]; let su = s as usize
+    emit_next(v, next, arg, i, s, arg[su], inout out, inout st)
+    i = i + 1
+  }
+} proof { omega }
+
+fn target_batch_state_step(
+  v: usize, next: Slice<u64>, num_states: usize, j: usize, s_cur: u64, tok: u32,
+  draft: Buf<u32>, off: usize, inout ds: Buf<u64>
+)
+  requires v >= 1 && v <= 1000000 && num_states >= 1 && num_states <= 1000000 && next.len == num_states * v
+  requires forall x in 0..next.len: next[x] < num_states
+  requires j + 1 < ds.len && j <= 1000000 && off <= 1000000 && off + j < draft.len
+  requires ds[j] == s_cur && s_cur < num_states && tok == draft[off + j] && tok < v
+  requires forall i in 0..(j + 1): ds[i] < num_states
+  requires forall i in 0..j: ds[i + 1] == next[ds[i] * v + draft[off + i]]
+  ensures ds.len == old(ds).len && ds[0] == old(ds)[0] && ds[j + 1] < num_states
+  ensures forall i in 0..(j + 2): ds[i] < num_states
+  ensures forall i in 0..(j + 1): ds[i + 1] == next[ds[i] * v + draft[off + i]]
+{
+  let q = (s_cur as usize) * v + (tok as usize)
+  let s_next = next[q]
+  write_st_slot(v, j, s_next, inout ds)
+  use_lemma batch_step_extend(v, next, j, s_cur, tok, s_next, draft, off, ds)
+} proof { omega }
+
+lemma rollout_step_extend(
+  v: usize, next: Slice<u64>, num_states: usize, s0: u64, draft: Buf<u32>, off: usize,
+  j: usize, s_cur: u64, tok: u32, s_next: u64
+)
+  requires v >= 1 && v <= 1000000 && num_states >= 1 && num_states <= 1000000 && next.len == num_states * v
+  requires (forall x in 0..next.len: next[x] < num_states) && (forall i in 0..draft.len: draft[i] < v)
+  requires s0 < num_states && j < 1000000 && off <= 1000000 && off + j + 1 <= draft.len
+  requires s_cur < num_states && tok < v && tok == draft[off + j]
+  requires s_cur == draft_rollout_state(v, next, num_states, s0, draft, off, j)
+  requires s_next == next[s_cur * v + tok]
+  ensures s_next == draft_rollout_state(v, next, num_states, s0, draft, off, j + 1)
+{
+  assert draft_rollout_state(v, next, num_states, s0, draft, off, j) * v == s_cur * v
+  omega
+}
+
+// Proves that any `target_batch` state buffer `ds` computes the exact recursive
+// `step`-step draft rollout `draft_rollout_state(v, next, num_states, s0, draft, off, step)`.
+pub theorem target_batch_matches_draft_rollout(
+  v: usize, next: Slice<u64>, num_states: usize, s0: u64, draft: Buf<u32>, off: usize,
+  step: usize, ds: Slice<u64>
+)
+  requires v >= 1 && v <= 1000000 && num_states >= 1 && num_states <= 1000000 && next.len == num_states * v
+  requires (forall x in 0..next.len: next[x] < num_states) && (forall i in 0..draft.len: draft[i] < v)
+  requires s0 < num_states && step <= 1000000 && off <= 1000000 && off + step <= draft.len && step < ds.len
+  requires ds[0] == s0
+  requires forall i in 0..(step + 1): ds[i] < num_states
+  requires forall i in 0..step: ds[i + 1] == next[ds[i] * v + draft[off + i]]
+  ensures ds[step] == draft_rollout_state(v, next, num_states, s0, draft, off, step)
+{
+  induction step { omega } step {
+    assert ds[step] == draft_rollout_state(v, next, num_states, s0, draft, off, step)
+    use_lemma rollout_step_extend(v, next, num_states, s0, draft, off, step, ds[step], draft[off + step], ds[step + 1])
+    omega
+  }
+}
+
+// Batched target pass (states): advances `ds[j + 1] = next[ds[j] * v + draft[off + j]]`
+// along the DRAFT tokens, right or wrong.
+fn target_batch_states(
+  v: usize, next: Slice<u64>, num_states: usize, s0: u64, draft: Buf<u32>, off: usize, k: usize, inout ds: Buf<u64>
+)
+  requires v >= 1 && v <= 1000000 && num_states >= 1 && num_states <= 1000000 && next.len == num_states * v
+  requires (forall x in 0..next.len: next[x] < num_states) && (forall i in 0..draft.len: draft[i] < v)
+  requires s0 < num_states && k >= 1 && k <= 1000000 && off <= 1000000 && off + k <= draft.len && ds.len >= k + 1
+  ensures ds.len == old(ds).len && ds[0] == s0
+  ensures forall j in 0..(k + 1): ds[j] < num_states
+  ensures forall j in 0..k: ds[j + 1] == next[ds[j] * v + draft[off + j]]
+{
+  ds[0] = s0
+  let mut j: usize = 0
+  while j < k
+    invariant j <= k && k >= 1 && k <= 1000000 && off <= 1000000 && off + k <= draft.len
+    invariant ds.len >= k + 1 && ds.len == old(ds).len
+    invariant v >= 1 && v <= 1000000 && num_states >= 1 && num_states <= 1000000 && next.len == num_states * v
+    invariant (forall x in 0..next.len: next[x] < num_states) && (forall i in 0..draft.len: draft[i] < v)
+    invariant ds[0] == s0 && ds[j] < num_states
+    invariant forall i in 0..(j + 1): ds[i] < num_states
+    invariant forall i in 0..j: ds[i + 1] == next[ds[i] * v + draft[off + i]]
+    decreases k - j
+  {
+    let s_cur = ds[j]
+    target_batch_state_step(v, next, num_states, j, s_cur, draft[off + j], draft, off, inout ds)
+    j = j + 1
+  }
+} proof { omega }
+
+// Batched target pass (greedy argmax logits): evaluates `bt[j] = arg[ds[j]]` for `j in 0..=k`.
+fn target_batch_tokens(arg: Slice<u32>, k: usize, ds: Buf<u64>, inout bt: Buf<u32>)
+  requires arg.len >= 1 && arg.len <= 1000000 && k >= 1 && k <= 1000000 && ds.len >= k + 1 && bt.len >= k + 1
+  requires forall j in 0..(k + 1): ds[j] < arg.len
+  ensures bt.len == old(bt).len
+  ensures forall j in 0..(k + 1): bt[j] == arg[ds[j]]
+{
+  let mut j: usize = 0
+  while j < k + 1
+    invariant j <= k + 1 && k >= 1 && k <= 1000000 && ds.len >= k + 1 && bt.len >= k + 1 && bt.len == old(bt).len
+    invariant arg.len >= 1 && arg.len <= 1000000 && (forall i in 0..(k + 1): ds[i] < arg.len)
+    invariant forall i in 0..j: bt[i] == arg[ds[i]]
+    decreases k + 1 - j
+  {
+    let s = ds[j] as usize
+    bt[j] = arg[s]
+    j = j + 1
+  }
+} proof { omega }
+
+// Full batched target verification pass along draft tokens `draft[off..off+k]`:
+// computes `ds[j + 1] == next[ds[j] * v + draft[off + j]]` (matching `draft_rollout_state`
+// by `target_batch_matches_draft_rollout`) and `bt[j] == arg[ds[j]]`, records
+// `(s0, off, k, ds[1], bt[1])` into `inout meter: TargetBatchMeter`, and increments `meter.calls`.
+pub fn target_batch(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, s0: u64, draft: Buf<u32>, off: usize, k: usize,
+  inout bufs: BatchBufs, inout meter: TargetBatchMeter
+)
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires forall i in 0..draft.len: draft[i] < v
+  requires s0 < arg.len && k >= 1 && k <= 1000000 && off <= 1000000 && off + k <= draft.len
+  requires bufs.ds.len >= k + 1 && bufs.bt.len >= k + 1
+  requires meter.calls < 1000000
+  requires meter.calls < meter.s0.len && meter.calls < meter.off.len && meter.calls < meter.k.len
+  requires meter.calls < meter.ds1.len && meter.calls < meter.bt1.len
+  requires forall r in 0..meter.calls:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len) && bufs.ds[0] == s0
+  ensures forall j in 0..(k + 1): bufs.ds[j] < arg.len && bufs.bt[j] == arg[bufs.ds[j]]
+  ensures forall j in 0..k: bufs.ds[j + 1] == next[bufs.ds[j] * v + draft[off + j]]
+  ensures meter.calls == old(meter.calls) + 1
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures meter.s0[old(meter.calls)] == s0 && meter.off[old(meter.calls)] == off && meter.k[old(meter.calls)] == k
+  ensures forall r in 0..old(meter.calls):
+    meter.s0[r] == old(meter.s0[r]) && meter.off[r] == old(meter.off[r]) && meter.k[r] == old(meter.k[r])
+  ensures forall r in 0..meter.calls:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+{
+  target_batch_states(v, next, arg.len, s0, draft, off, k, inout bufs.ds)
+  target_batch_tokens(arg, k, bufs.ds, inout bufs.bt)
+  meter.record_batch(v, next, arg, draft, s0, off, k, bufs.ds[1], bufs.bt[1])
+} proof { omega }
+
+// Counts longest matching draft prefix against `bt` up to `min(k, max_acc)`:
+// takes ONLY `(draft, bt)` — never the model tables and never any precomputed answer.
+pub fn count_matching_prefix(draft: Buf<u32>, off: usize, k: usize, max_acc: usize, bt: Buf<u32>) -> usize
+  requires k >= 1 && k <= 1000000 && max_acc <= 1000000 && off <= 1000000 && off + k <= draft.len && bt.len >= k + 1
+  ensures result <= k && result <= max_acc
+  ensures forall t in 0..result: draft[off + t] == bt[t]
+  ensures (result < k && result < max_acc) => (draft[off + result] != bt[result])
+{
+  let mut j: usize = 0
+  while j < k && j < max_acc
+    invariant j <= k && j <= max_acc && k >= 1 && k <= 1000000 && max_acc <= 1000000
+    invariant off <= 1000000 && off + k <= draft.len && bt.len >= k + 1
+    invariant forall t in 0..j: draft[off + t] == bt[t]
+    decreases k - j
+  {
+    if draft[off + j] != bt[j] { return j }
+    j = j + 1
+  }
+  j
+} proof { omega }
+
+// Copies one accepted draft token and its batched next state into `(out, st)` without touching `0..p`.
+// `(v, next, arg)` are passed solely as specification parameters; the body does NOT read them.
+fn accept_step(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, p: usize, s_cur: u64, tok: u32, s_next: u64,
+  inout out: Buf<u32>, inout st: Buf<u64>
+)
+  requires p < out.len && out.len <= 1000000 && st.len == out.len + 1
+  requires st[p] == s_cur && tok == arg[s_cur] && s_next == next[s_cur * v + tok]
+  requires forall i in 0..p: out[i] == arg[st[i]]
+  requires forall i in 0..p: st[i + 1] == next[st[i] * v + out[i]]
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0] && out[p] == tok && st[p + 1] == s_next
+  ensures forall i in 0..p: out[i] == old(out)[i]
+  ensures forall i in 0..(p + 1): st[i] == old(st)[i]
+  ensures forall i in 0..(p + 1): out[i] == arg[st[i]]
+  ensures forall i in 0..(p + 1): st[i + 1] == next[st[i] * v + out[i]]
+{
+  out[p] = tok
+  write_st_slot(v, p, s_next, inout st)
+  use_lemma write_step_extend(v, next, arg, p, s_cur, tok, s_next, out, st)
+} proof { omega }
+
+lemma draft_match_extend(pos: usize, off: usize, j: usize, out1: Slice<u32>, draft: Slice<u32>)
+  requires pos <= 1000000 && off <= 1000000 && j <= 1000000
+  requires pos + j < out1.len && off + j < draft.len
+  requires out1[pos + j] == draft[off + j]
+  requires forall i in pos..(pos + j): out1[i] == draft[off + (i - pos)]
+  ensures forall i in pos..(pos + j + 1): out1[i] == draft[off + (i - pos)]
+{ omega }
+
+// Copies `m` verified matching draft tokens `(draft[off..off+m], ds[1..=m])` into `(out, st)`.
+// `(v, next, arg)` are passed solely as specification parameters; the body does NOT read them.
+fn copy_accepted_prefix(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, pos: usize, draft: Buf<u32>, off: usize, m: usize,
+  ds: Buf<u64>, bt: Buf<u32>, inout out: Buf<u32>, inout st: Buf<u64>
+)
+  requires pos + m < out.len && out.len <= 1000000 && st.len == out.len + 1
+  requires m <= 1000000 && off <= 1000000 && off + m <= draft.len && ds.len >= m + 1 && bt.len >= m + 1
+  requires ds[0] == st[pos]
+  requires forall a in 0..m: draft[off + a] == bt[a]
+  requires forall a in 0..m: bt[a] == arg[ds[a]]
+  requires forall a in 0..m: ds[a + 1] == next[ds[a] * v + draft[off + a]]
+  requires forall i in 0..pos: out[i] == arg[st[i]]
+  requires forall i in 0..pos: st[i + 1] == next[st[i] * v + out[i]]
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0] && st[pos + m] == ds[m]
+  ensures forall i in 0..pos: out[i] == old(out)[i]
+  ensures forall i in 0..(pos + 1): st[i] == old(st)[i]
+  ensures forall i in pos..(pos + m): out[i] == draft[off + (i - pos)]
+  ensures forall i in 0..(pos + m): out[i] == arg[st[i]]
+  ensures forall i in 0..(pos + m): st[i + 1] == next[st[i] * v + out[i]]
+{
+  let mut j: usize = 0
+  while j < m
+    invariant j <= m && pos + m < out.len && out.len <= 1000000 && st.len == out.len + 1
+    invariant m <= 1000000 && off <= 1000000 && off + m <= draft.len && ds.len >= m + 1 && bt.len >= m + 1
+    invariant out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0] && st[pos + j] == ds[j]
+    invariant forall a in 0..m: draft[off + a] == bt[a]
+    invariant forall a in 0..m: bt[a] == arg[ds[a]]
+    invariant forall a in 0..m: ds[a + 1] == next[ds[a] * v + draft[off + a]]
+    invariant forall i in 0..pos: out[i] == old(out)[i]
+    invariant forall i in 0..(pos + 1): st[i] == old(st)[i]
+    invariant forall i in pos..(pos + j): out[i] == draft[off + (i - pos)]
+    invariant forall i in 0..(pos + j): out[i] == arg[st[i]]
+    invariant forall i in 0..(pos + j): st[i + 1] == next[st[i] * v + out[i]]
+    decreases m - j
+  {
+    accept_step(v, next, arg, pos + j, ds[j], draft[off + j], ds[j + 1], inout out, inout st)
+    use_lemma draft_match_extend(pos, off, j, out, draft)
+    j = j + 1
+  }
+} proof { omega }
+
+// Prefix acceptance: `(v, next, arg)` are passed solely as specification parameters for the
+// contract; the body does NOT read `v`, `next`, or `arg` (it inspects only `draft`, `ds`, `bt`).
+// Stops at the first mismatch `draft != bt`, proves exact maximal acceptance count, preserves
+// committed prefix `0..pos`, tracks `st[pos + m] == ds[m]`, and proves greedy-run validity.
+pub fn accept_prefix(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, pos: usize, draft: Buf<u32>, off: usize, k: usize,
+  ds: Buf<u64>, bt: Buf<u32>, inout out: Buf<u32>, inout st: Buf<u64>
+) -> usize
+  requires pos < out.len && out.len <= 1000000 && st.len == out.len + 1
+  requires k >= 1 && k <= 1000000 && off <= 1000000 && off + k <= draft.len && ds.len >= k + 1 && bt.len >= k + 1
+  requires ds[0] == st[pos]
+  requires forall a in 0..(k + 1): bt[a] == arg[ds[a]]
+  requires forall a in 0..k: ds[a + 1] == next[ds[a] * v + draft[off + a]]
+  requires forall i in 0..pos: out[i] == arg[st[i]]
+  requires forall i in 0..pos: st[i + 1] == next[st[i] * v + out[i]]
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0]
+  ensures result <= k && pos + result < out.len && st[pos + result] == ds[result]
+  ensures forall i in 0..pos: out[i] == old(out)[i]
+  ensures forall i in 0..(pos + 1): st[i] == old(st)[i]
+  ensures forall t in 0..result: draft[off + t] == bt[t]
+  ensures forall i in pos..(pos + result): out[i] == draft[off + (i - pos)]
+  ensures (result < k && pos + result + 1 < out.len) => (draft[off + result] != bt[result])
+  ensures forall i in 0..(pos + result): out[i] == arg[st[i]]
+  ensures forall i in 0..(pos + result): st[i + 1] == next[st[i] * v + out[i]]
+{
+  let max_acc = (out.len - 1) - pos
+  let m = count_matching_prefix(draft, off, k, max_acc, bt)
+  copy_accepted_prefix(v, next, arg, pos, draft, off, m, ds, bt, inout out, inout st)
+  m
+} proof { omega }
+
+// ============================================================================
+// 4. Metered Split Round Step, Multi-Round Loop & Speedup + Equivalence
+// ============================================================================
+
+pub fn spec_batch_and_accept(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, pos: usize, draft: Buf<u32>, off: usize, k: usize,
+  inout out: Buf<u32>, inout st: Buf<u64>, inout bufs: BatchBufs, inout meter: TargetBatchMeter
+) -> usize
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires forall i in 0..draft.len: draft[i] < v
+  requires pos < out.len && out.len <= 1000000 && st.len == out.len + 1 && st[pos] < arg.len
+  requires k >= 1 && k <= 1000000 && off <= 1000000 && off + k <= draft.len && bufs.ds.len >= k + 1 && bufs.bt.len >= k + 1
+  requires meter.calls < 1000000
+  requires meter.calls < meter.s0.len && meter.calls < meter.off.len && meter.calls < meter.k.len
+  requires meter.calls < meter.ds1.len && meter.calls < meter.bt1.len
+  requires forall i in 0..pos: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  requires forall r in 0..meter.calls:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0]
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+  ensures result <= k && pos + result < out.len
+  ensures bufs.ds[result] == st[pos + result] && bufs.ds[result] < arg.len && bufs.bt[result] == arg[bufs.ds[result]]
+  ensures forall i in 0..pos: out[i] == old(out)[i]
+  ensures forall i in 0..(pos + 1): st[i] == old(st)[i]
+  ensures forall t in 0..result: draft[off + t] == bufs.bt[t]
+  ensures forall i in pos..(pos + result): out[i] == draft[off + (i - pos)]
+  ensures (result < k && pos + result + 1 < out.len) => (draft[off + result] != bufs.bt[result])
+  ensures forall i in 0..(pos + result): out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  ensures meter.calls == old(meter.calls) + 1
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures meter.s0[old(meter.calls)] == st[pos] && meter.off[old(meter.calls)] == off && meter.k[old(meter.calls)] == k
+  ensures forall r in 0..old(meter.calls):
+    meter.s0[r] == old(meter.s0[r]) && meter.off[r] == old(meter.off[r]) && meter.k[r] == old(meter.k[r])
+  ensures forall r in 0..meter.calls:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+{
+  let s0 = st[pos]
+  target_batch(v, next, arg, s0, draft, off, k, inout bufs, inout meter)
+  accept_prefix(v, next, arg, pos, draft, off, k, bufs.ds, bufs.bt, inout out, inout st)
+} proof { omega }
+
+// Core speculative round: executes 1 real `target_batch` call (advancing `meter.calls` by 1
+// and recording `(s0, off, k, ds[1], bt[1])`), copies the maximal matching draft prefix,
+// emits the correction/bonus token, and computes the exact KV-cache rollback length.
+fn spec_round_emit(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, ra: RoundArgs,
+  draft: Buf<u32>, inout out: Buf<u32>, inout st: Buf<u64>,
+  inout bufs: BatchBufs, inout meter: TargetBatchMeter
+) -> usize
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires forall i in 0..draft.len: draft[i] < v
+  requires ra.pos < out.len && out.len <= 1000000 && st.len == out.len + 1 && st[ra.pos] < arg.len
+  requires ra.k >= 1 && ra.k <= 1000000 && ra.off <= 1000000 && ra.off + ra.k <= draft.len && bufs.ds.len >= ra.k + 1 && bufs.bt.len >= ra.k + 1
+  requires meter.calls == ra.rounds && ra.rounds < 1000000
+  requires ra.rounds < meter.s0.len && ra.rounds < meter.off.len && ra.rounds < meter.k.len
+  requires ra.rounds < meter.ds1.len && ra.rounds < meter.bt1.len
+  requires forall i in 0..ra.pos: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  requires forall r in 0..ra.rounds:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0]
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+  ensures result > ra.pos && result <= out.len && result <= ra.pos + ra.k + 1 && st[result] < arg.len
+  ensures meter.calls == ra.rounds + 1
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures meter.s0[ra.rounds] == st[ra.pos] && meter.off[ra.rounds] == ra.off && meter.k[ra.rounds] == ra.k
+  ensures (result < ra.pos + ra.k + 1 && result < out.len) => (draft[ra.off + (result - ra.pos - 1)] != out[result - 1])
+  ensures forall i in 0..ra.pos: out[i] == old(out)[i] && st[i] == old(st)[i]
+  ensures forall i in ra.pos..(result - 1): out[i] == draft[ra.off + (i - ra.pos)]
+  ensures forall i in 0..result: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  ensures forall r in 0..ra.rounds:
+    meter.s0[r] == old(meter.s0[r]) && meter.off[r] == old(meter.off[r]) && meter.k[r] == old(meter.k[r])
+  ensures forall r in 0..(ra.rounds + 1):
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+{
+  let n = out.len
+  let m = spec_batch_and_accept(v, next, arg, ra.pos, draft, ra.off, ra.k, inout out, inout st, inout bufs, inout meter)
+  let sm = bufs.ds[m]
+  let tm = bufs.bt[m]
+  emit_next(v, next, arg, ra.pos + m, sm, tm, inout out, inout st)
+  spec_kv_rollback_len(ra.pos, ra.k, m, n)
+} proof { omega }
+
+// Preserves the pre-round `RoundTrace` invariants across `spec_round_emit` before `trace` is updated.
+fn spec_round_emit_for_trace(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, ra: RoundArgs,
+  draft: Buf<u32>, inout out: Buf<u32>, inout st: Buf<u64>, inout bufs: BatchBufs,
+  inout meter: TargetBatchMeter, trace: RoundTrace
+) -> usize
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires forall i in 0..draft.len: draft[i] < v
+  requires ra.pos < out.len && out.len <= 1000000 && st.len == out.len + 1 && st[ra.pos] < arg.len
+  requires ra.k >= 1 && ra.k <= 1000000 && ra.off <= 1000000 && ra.off + ra.k <= draft.len && bufs.ds.len >= ra.k + 1 && bufs.bt.len >= ra.k + 1
+  requires meter.calls == ra.rounds && ra.rounds <= ra.pos && ra.rounds + 1 < trace.pos.len && trace.tok_batch.len >= out.len
+  requires ra.rounds < meter.s0.len && ra.rounds < meter.off.len && ra.rounds < meter.k.len
+  requires ra.rounds < meter.ds1.len && ra.rounds < meter.bt1.len
+  requires forall i in 0..ra.pos: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  requires forall r in 0..ra.rounds:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  requires forall r in 0..ra.rounds:
+    trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= ra.pos && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+    && meter.s0[r] == st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < out.len)
+        => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != out[trace.pos[r + 1] - 1]))
+  requires forall i in 0..ra.pos:
+    trace.tok_batch[i] < ra.rounds && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+    && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0]
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+  ensures result > ra.pos && result <= out.len && result <= ra.pos + ra.k + 1 && st[result] < arg.len
+  ensures meter.calls == ra.rounds + 1
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures meter.s0[ra.rounds] == st[ra.pos] && meter.off[ra.rounds] == ra.off && meter.k[ra.rounds] == ra.k
+  ensures (result < ra.pos + ra.k + 1 && result < out.len) => (draft[ra.off + (result - ra.pos - 1)] != out[result - 1])
+  ensures forall i in 0..ra.pos: out[i] == old(out)[i]
+  ensures forall r in 0..ra.rounds: meter.off[r] == old(meter.off[r]) && meter.k[r] == old(meter.k[r])
+  ensures forall i in ra.pos..(result - 1): out[i] == draft[ra.off + (i - ra.pos)]
+  ensures forall i in 0..result: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  ensures forall r in 0..(ra.rounds + 1):
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  ensures forall r in 0..ra.rounds:
+    trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= ra.pos && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+    && meter.s0[r] == st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < out.len)
+        => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != out[trace.pos[r + 1] - 1]))
+  ensures forall i in 0..ra.pos:
+    trace.tok_batch[i] < ra.rounds && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+    && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+{
+  spec_round_emit(v, next, arg, ra, draft, inout out, inout st, inout bufs, inout meter)
+} proof { omega }
+
+pub fn spec_round(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, ra: RoundArgs,
+  draft: Buf<u32>, inout out: Buf<u32>, inout st: Buf<u64>, inout bufs: BatchBufs,
+  inout meter: TargetBatchMeter, inout trace: RoundTrace
+) -> usize
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires forall i in 0..draft.len: draft[i] < v
+  requires ra.pos < out.len && out.len <= 1000000 && st.len == out.len + 1 && st[ra.pos] < arg.len
+  requires ra.k >= 1 && ra.k <= 1000000 && ra.off <= 1000000 && ra.off + ra.k <= draft.len && bufs.ds.len >= ra.k + 1 && bufs.bt.len >= ra.k + 1
+  requires meter.calls == ra.rounds && ra.rounds <= ra.pos && ra.rounds + 1 < trace.pos.len
+  requires trace.pos[0] == 0 && trace.pos[ra.rounds] == ra.pos && trace.tok_batch.len >= out.len
+  requires ra.rounds < meter.s0.len && ra.rounds < meter.off.len && ra.rounds < meter.k.len
+  requires ra.rounds < meter.ds1.len && ra.rounds < meter.bt1.len
+  requires forall i in 0..ra.pos: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  requires forall r in 0..ra.rounds:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  requires forall r in 0..ra.rounds:
+    trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= ra.pos && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+    && meter.s0[r] == st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < out.len)
+        => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != out[trace.pos[r + 1] - 1]))
+  requires forall i in 0..ra.pos:
+    trace.tok_batch[i] < ra.rounds && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+    && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0]
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+  ensures result > ra.pos && result <= out.len && result <= ra.pos + ra.k + 1 && st[result] < arg.len
+  ensures meter.calls == ra.rounds + 1
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures trace.pos.len == old(trace.pos.len) && trace.tok_batch.len == old(trace.tok_batch.len)
+  ensures trace.pos[0] == 0 && trace.pos[ra.rounds + 1] == result
+  ensures meter.off[ra.rounds] == ra.off && meter.k[ra.rounds] == ra.k
+  ensures (result < ra.pos + ra.k + 1 && result < out.len) => (draft[ra.off + (result - ra.pos - 1)] != out[result - 1])
+  ensures forall i in 0..ra.pos: out[i] == old(out)[i]
+  ensures forall r in 0..ra.rounds: meter.off[r] == old(meter.off[r]) && meter.k[r] == old(meter.k[r])
+  ensures forall i in 0..result: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  ensures forall r in 0..(ra.rounds + 1):
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  ensures forall r in 0..(ra.rounds + 1):
+    trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= result && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+    && meter.s0[r] == st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < out.len)
+        => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != out[trace.pos[r + 1] - 1]))
+  ensures forall i in 0..result:
+    trace.tok_batch[i] < ra.rounds + 1 && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+    && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+{
+  let next_pos = spec_round_emit_for_trace(
+    v, next, arg, ra, draft, inout out, inout st, inout bufs, inout meter, trace
+  )
+  trace.record_round_checked(
+    ra.rounds, ra.pos, next_pos, ra.off, ra.k, out, st, draft, meter.s0, meter.off, meter.k
+  )
+  next_pos
+} proof { omega }
+
+lemma const_k_off_extend(rounds: usize, k: usize, m_off: Slice<usize>, m_k: Slice<usize>)
+  requires rounds < 1000000 && k >= 1 && k <= 1000000 && rounds < m_off.len && rounds < m_k.len
+  requires m_off[rounds] == rounds * k && m_k[rounds] == k
+  requires forall r in 0..rounds: m_off[r] == r * k && m_k[r] == k
+  ensures forall r in 0..(rounds + 1): m_off[r] == r * k && m_k[r] == k
+{
+  assert forall r in 0..(rounds + 1): (r == rounds) => (r * k == rounds * k)
+  omega
+}
+
+fn note_const_k_off(rounds: usize, k: usize, m_off: Buf<usize>, m_k: Buf<usize>)
+  requires rounds < 1000000 && k >= 1 && k <= 1000000 && rounds < m_off.len && rounds < m_k.len
+  requires m_off[rounds] == rounds * k && m_k[rounds] == k
+  requires forall r in 0..rounds: m_off[r] == r * k && m_k[r] == k
+  ensures forall r in 0..(rounds + 1): m_off[r] == r * k && m_k[r] == k
+{
+  use_lemma const_k_off_extend(rounds, k, m_off, m_k)
+} proof { omega }
+
+fn check_round_full(
+  n: usize, k: usize, calls: usize, r: usize, p0: usize, p1: usize,
+  draft: Buf<u32>, out: Buf<u32>, pos_trace: Buf<usize>, m_off: Buf<usize>, m_k: Buf<usize>
+) -> usize
+  requires n >= 1 && n <= 1000000 && k >= 1 && k <= 1000000 && out.len == n && draft.len >= n * k && draft.len <= 1000000
+  requires calls >= 1 && calls <= n && r < calls && pos_trace.len >= calls + 1 && m_off.len >= calls && m_k.len >= calls
+  requires pos_trace[r] == p0 && pos_trace[r + 1] == p1 && p0 == r * (k + 1)
+  requires m_off[r] == r * k && m_k[r] == k
+  requires p0 < p1 && p1 <= n && p1 <= p0 + k + 1
+  requires (p1 < p0 + k + 1 && p1 < n) => (draft[m_off[r] + (p1 - p0 - 1)] != out[p1 - 1])
+  ensures result == 0 || result == 1
+  ensures (result == 0) => (
+    (forall rr in 0..n: forall jj in 0..k:
+      (rr * (k + 1) + jj < n) => (draft[rr * k + jj] == out[rr * (k + 1) + jj])) => (0 == 1)
+  )
+  ensures (result == 1) => ((p1 < n) => (p1 == (r + 1) * (k + 1)))
+  ensures (result == 1) => ((p1 == n) => (r * (k + 1) < n && n <= (r + 1) * (k + 1)))
+{
+  if p1 < n && p1 < p0 + k + 1 {
+    let j = (p1 - p0) - 1
+    use_lemma spec_no_all_match(n, k, r, j, draft, out)
+    return 0
+  }
+  1
+} proof { omega }
+
+// Derives the exact ceiling speedup `calls == (n + k) / (k + 1)` directly from the metered
+// per-batch execution trace whenever every draft window matches the emitted greedy output.
+fn prove_trace_speedup(
+  n: usize, k: usize, calls: usize, draft: Buf<u32>, out: Buf<u32>,
+  pos_trace: Buf<usize>, m_off: Buf<usize>, m_k: Buf<usize>
+)
+  requires n >= 1 && n <= 1000000 && k >= 1 && k <= 1000000 && out.len == n && draft.len >= n * k && draft.len <= 1000000
+  requires calls >= 1 && calls <= n && pos_trace.len >= calls + 1 && pos_trace[0] == 0 && pos_trace[calls] == n
+  requires m_off.len >= calls && m_k.len >= calls
+  requires forall r in 0..calls: m_off[r] == r * k && m_k[r] == k
+  requires forall r in 0..calls:
+    pos_trace[r] < pos_trace[r + 1] && pos_trace[r + 1] <= n && pos_trace[r + 1] <= pos_trace[r] + m_k[r] + 1
+    && ((pos_trace[r + 1] < pos_trace[r] + m_k[r] + 1 && pos_trace[r + 1] < n)
+        => (draft[m_off[r] + (pos_trace[r + 1] - pos_trace[r] - 1)] != out[pos_trace[r + 1] - 1]))
+  ensures (forall r in 0..n: forall j in 0..k:
+    (r * (k + 1) + j < n) => (draft[r * k + j] == out[r * (k + 1) + j]))
+    => (calls == (n + k) / (k + 1))
+{
+  let mut r: usize = 0
+  let mut exp: usize = 0
+  while r < calls
+    invariant r <= calls && calls >= 1 && calls <= n && n >= 1 && n <= 1000000 && k >= 1 && k <= 1000000
+    invariant out.len == n && draft.len >= n * k && draft.len <= 1000000
+    invariant pos_trace.len >= calls + 1 && m_off.len >= calls && m_k.len >= calls
+    invariant exp == r * (k + 1)
+    invariant (r < calls) => (pos_trace[r] == exp && pos_trace[r] < n)
+    invariant (r == calls) => ((calls - 1) * (k + 1) < n && n <= calls * (k + 1))
+    invariant forall t in 0..calls: m_off[t] == t * k && m_k[t] == k
+    invariant forall t in 0..calls:
+      pos_trace[t] < pos_trace[t + 1] && pos_trace[t + 1] <= n && pos_trace[t + 1] <= pos_trace[t] + m_k[t] + 1
+      && ((pos_trace[t + 1] < pos_trace[t] + m_k[t] + 1 && pos_trace[t + 1] < n)
+          => (draft[m_off[t] + (pos_trace[t + 1] - pos_trace[t] - 1)] != out[pos_trace[t + 1] - 1]))
+    decreases calls - r
+  {
+    let p0 = pos_trace[r]
+    let p1 = pos_trace[r + 1]
+    if check_round_full(n, k, calls, r, p0, p1, draft, out, pos_trace, m_off, m_k) == 0 {
+      return
+    }
+    exp = exp + (k + 1)
+    r = r + 1
+  }
+  use_lemma spec_ceil_rounds_exact(calls, n, k)
+} proof { omega }
+
+// Constant-lookahead speculative decoding loop (`k_sched[r] == k`, `n * k <= draft.len <= 1,000,000`):
+// proves exact greedy equivalence, full metered per-batch trace tied directly to real `target_batch`
+// calls (`result == meter.calls`, per-token batch provenance `trace.tok_batch`, accepted prefix, maximal
+// acceptance, and diverged draft transition `(ds1, bt1)`), AND exact `meter.calls == (n + k) / (k + 1)`
+// whenever every draft window matches.
+pub fn spec_decode_const_k(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, draft: Buf<u32>, k: usize,
+  inout out: Buf<u32>, inout st: Buf<u64>, inout bufs: BatchBufs,
+  inout meter: TargetBatchMeter, inout trace: RoundTrace
+) -> usize
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires forall i in 0..draft.len: draft[i] < v
+  requires out.len >= 1 && out.len <= 1000000 && st.len == out.len + 1 && st[0] < arg.len
+  requires k >= 1 && k <= 1000000 && draft.len >= out.len * k && draft.len <= 1000000
+  requires k + 1 <= bufs.ds.len && k + 1 <= bufs.bt.len
+  requires meter.calls == 0 && trace.pos.len >= out.len + 1 && trace.tok_batch.len >= out.len
+  requires meter.s0.len >= out.len && meter.off.len >= out.len && meter.k.len >= out.len
+  requires meter.ds1.len >= out.len && meter.bt1.len >= out.len
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0]
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+  ensures trace.pos.len == old(trace.pos.len) && trace.tok_batch.len == old(trace.tok_batch.len)
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures result == meter.calls && meter.calls >= 1 && meter.calls <= out.len
+  ensures trace.pos[0] == 0 && trace.pos[meter.calls] == out.len
+  ensures forall r in 0..meter.calls:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  ensures forall r in 0..meter.calls:
+    trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= out.len && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+    && meter.s0[r] == st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < out.len)
+        => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != out[trace.pos[r + 1] - 1]))
+  ensures forall r in 0..meter.calls: meter.off[r] == r * k && meter.k[r] == k
+  ensures forall i in 0..out.len: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  ensures forall i in 0..out.len:
+    trace.tok_batch[i] < meter.calls && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+    && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+  ensures (forall r in 0..out.len: forall j in 0..k:
+    (r * (k + 1) + j < out.len) => (draft[r * k + j] == out[r * (k + 1) + j]))
+    => (meter.calls == (out.len + k) / (k + 1))
+{
+  let n = out.len
+  trace.pos[0] = 0
+  let mut pos: usize = 0; let mut rounds: usize = 0; let mut draft_off: usize = 0
+  while pos < n
+    invariant pos <= n && n == out.len && n >= 1 && n <= 1000000 && out.len == old(out).len
+    invariant st.len == n + 1 && st.len == old(st).len && st[0] == old(st)[0] && st[pos] < arg.len
+    invariant v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+    invariant (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+    invariant forall i in 0..draft.len: draft[i] < v
+    invariant k >= 1 && k <= 1000000 && draft.len >= n * k && draft.len <= 1000000
+    invariant bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len) && k + 1 <= bufs.ds.len && k + 1 <= bufs.bt.len
+    invariant trace.pos.len == old(trace.pos.len) && trace.tok_batch.len == old(trace.tok_batch.len)
+    invariant meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+    invariant meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+    invariant trace.pos.len >= n + 1 && trace.tok_batch.len >= n
+    invariant meter.s0.len >= n && meter.off.len >= n && meter.k.len >= n && meter.ds1.len >= n && meter.bt1.len >= n
+    invariant meter.calls == rounds && rounds <= pos && ((pos > 0) => (rounds >= 1)) && draft_off == rounds * k && draft_off <= draft.len
+    invariant trace.pos[0] == 0 && trace.pos[rounds] == pos
+    invariant forall r in 0..rounds:
+      meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+      && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+    invariant forall r in 0..rounds:
+      trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= pos && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+      && meter.s0[r] == st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+      && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < n)
+          => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != out[trace.pos[r + 1] - 1]))
+    invariant forall r in 0..rounds: meter.off[r] == r * k && meter.k[r] == k
+    invariant forall i in 0..pos: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+    invariant forall i in 0..pos:
+      trace.tok_batch[i] < rounds && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+      && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+    decreases n - pos
+  {
+    let ra = RoundArgs { pos: pos, rounds: rounds, off: draft_off, k: k }
+    pos = spec_round(v, next, arg, ra, draft, inout out, inout st, inout bufs, inout meter, inout trace)
+    note_const_k_off(rounds, k, meter.off, meter.k)
+    draft_off = draft_off + k
+    rounds = rounds + 1
+  }
+  prove_trace_speedup(out.len, k, meter.calls, draft, out, trace.pos, meter.off, meter.k)
+  meter.calls
+} proof { omega }
+
+fn note_k_sched_match(rounds: usize, k: usize, m_k: Buf<usize>, k_sched: Buf<usize>)
+  requires rounds < 1000000 && rounds < m_k.len && rounds < k_sched.len
+  requires m_k[rounds] == k && k_sched[rounds] == k
+  requires forall r in 0..rounds: m_k[r] == k_sched[r]
+  ensures forall r in 0..(rounds + 1): m_k[r] == k_sched[r]
+{} proof { omega }
+
+// General arbitrary-schedule speculative decoding loop (`k_sched[r] >= 1`, wrapping draft pool):
+// proves exact greedy equivalence and complete metered per-batch trace tied to real `target_batch` calls.
+fn spec_decode_general(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, draft: Buf<u32>, k_sched: Buf<usize>,
+  inout out: Buf<u32>, inout st: Buf<u64>, inout bufs: BatchBufs,
+  inout meter: TargetBatchMeter, inout trace: RoundTrace
+) -> usize
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires forall i in 0..draft.len: draft[i] < v
+  requires out.len >= 1 && out.len <= 1000000 && st.len == out.len + 1 && st[0] < arg.len
+  requires draft.len >= 1 && draft.len <= 1000000 && k_sched.len >= out.len
+  requires forall r in 0..out.len: k_sched[r] >= 1 && k_sched[r] <= draft.len && k_sched[r] + 1 <= bufs.ds.len && k_sched[r] + 1 <= bufs.bt.len
+  requires meter.calls == 0 && trace.pos.len >= out.len + 1 && trace.tok_batch.len >= out.len
+  requires meter.s0.len >= out.len && meter.off.len >= out.len && meter.k.len >= out.len
+  requires meter.ds1.len >= out.len && meter.bt1.len >= out.len
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0]
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+  ensures trace.pos.len == old(trace.pos.len) && trace.tok_batch.len == old(trace.tok_batch.len)
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures result == meter.calls && meter.calls >= 1 && meter.calls <= out.len
+  ensures trace.pos[0] == 0 && trace.pos[meter.calls] == out.len
+  ensures forall r in 0..meter.calls:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  ensures forall r in 0..meter.calls:
+    trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= out.len && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+    && meter.s0[r] == st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < out.len)
+        => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != out[trace.pos[r + 1] - 1]))
+  ensures forall r in 0..meter.calls: meter.k[r] == k_sched[r]
+  ensures forall i in 0..out.len: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  ensures forall i in 0..out.len:
+    trace.tok_batch[i] < meter.calls && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+    && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+{
+  let n = out.len
+  trace.pos[0] = 0
+  let mut pos: usize = 0; let mut rounds: usize = 0; let mut draft_off: usize = 0
+  while pos < n
+    invariant pos <= n && n == out.len && n >= 1 && n <= 1000000 && out.len == old(out).len
+    invariant st.len == n + 1 && st.len == old(st).len && st[0] == old(st)[0] && st[pos] < arg.len
+    invariant v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+    invariant (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+    invariant forall i in 0..draft.len: draft[i] < v
+    invariant draft.len >= 1 && draft.len <= 1000000 && draft_off <= draft.len && k_sched.len >= n
+    invariant bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+    invariant forall r in 0..n: k_sched[r] >= 1 && k_sched[r] <= draft.len && k_sched[r] + 1 <= bufs.ds.len && k_sched[r] + 1 <= bufs.bt.len
+    invariant trace.pos.len == old(trace.pos.len) && trace.tok_batch.len == old(trace.tok_batch.len)
+    invariant meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+    invariant meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+    invariant trace.pos.len >= n + 1 && trace.tok_batch.len >= n
+    invariant meter.s0.len >= n && meter.off.len >= n && meter.k.len >= n && meter.ds1.len >= n && meter.bt1.len >= n
+    invariant meter.calls == rounds && rounds <= pos && ((pos > 0) => (rounds >= 1))
+    invariant trace.pos[0] == 0 && trace.pos[rounds] == pos
+    invariant forall r in 0..rounds:
+      meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+      && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+    invariant forall r in 0..rounds:
+      trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= pos && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+      && meter.s0[r] == st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+      && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < n)
+          => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != out[trace.pos[r + 1] - 1]))
+    invariant forall r in 0..rounds: meter.k[r] == k_sched[r]
+    invariant forall i in 0..pos: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+    invariant forall i in 0..pos:
+      trace.tok_batch[i] < rounds && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+      && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+    decreases n - pos
+  {
+    let k = k_sched[rounds]
+    let off = spec_choose_draft_off(draft_off, k, draft.len)
+    let ra = RoundArgs { pos: pos, rounds: rounds, off: off, k: k }
+    pos = spec_round(v, next, arg, ra, draft, inout out, inout st, inout bufs, inout meter, inout trace)
+    note_k_sched_match(rounds, k, meter.k, k_sched)
+    draft_off = off + k
+    rounds = rounds + 1
+  }
+  meter.calls
+} proof { omega }
+
+pub fn spec_decode(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, draft: Buf<u32>, k_sched: Buf<usize>,
+  inout out: Buf<u32>, inout st: Buf<u64>, inout bufs: BatchBufs,
+  inout meter: TargetBatchMeter, inout trace: RoundTrace
+) -> usize
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires forall i in 0..draft.len: draft[i] < v
+  requires out.len >= 1 && out.len <= 1000000 && st.len == out.len + 1 && st[0] < arg.len
+  requires draft.len >= 1 && draft.len <= 1000000 && k_sched.len >= out.len
+  requires forall r in 0..out.len: k_sched[r] >= 1 && k_sched[r] <= draft.len && k_sched[r] + 1 <= bufs.ds.len && k_sched[r] + 1 <= bufs.bt.len
+  requires meter.calls == 0 && trace.pos.len >= out.len + 1 && trace.tok_batch.len >= out.len
+  requires meter.s0.len >= out.len && meter.off.len >= out.len && meter.k.len >= out.len
+  requires meter.ds1.len >= out.len && meter.bt1.len >= out.len
+  ensures out.len == old(out).len && st.len == old(st).len && st[0] == old(st)[0]
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+  ensures trace.pos.len == old(trace.pos.len) && trace.tok_batch.len == old(trace.tok_batch.len)
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures result == meter.calls && meter.calls >= 1 && meter.calls <= out.len
+  ensures trace.pos[0] == 0 && trace.pos[meter.calls] == out.len
+  ensures forall r in 0..meter.calls:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  ensures forall r in 0..meter.calls:
+    trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= out.len && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+    && meter.s0[r] == st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < out.len)
+        => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != out[trace.pos[r + 1] - 1]))
+  ensures forall r in 0..meter.calls: meter.k[r] == k_sched[r]
+  ensures forall i in 0..out.len: out[i] == arg[st[i]] && st[i + 1] == next[st[i] * v + out[i]]
+  ensures forall i in 0..out.len:
+    trace.tok_batch[i] < meter.calls && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+    && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+  // Exact speedup theorem directly on metered `target_batch` call count `meter.calls`:
+  ensures (
+    (forall r in 0..out.len: k_sched[r] == k_sched[0])
+    && draft.len >= out.len * k_sched[0]
+    && (forall r in 0..out.len: forall j in 0..k_sched[0]:
+          (r * (k_sched[0] + 1) + j < out.len) => (draft[r * k_sched[0] + j] == out[r * (k_sched[0] + 1) + j]))
+  ) => (meter.calls == (out.len + k_sched[0]) / (k_sched[0] + 1))
+{
+  let n = out.len
+  let k0 = k_sched[0]
+  assert k0 >= 1 && k0 <= 1000000
+  let const_k = is_const_k_sched(k_sched, n)
+  if const_k == 1 && draft.len >= n * k0 {
+    return spec_decode_const_k(v, next, arg, draft, k0, inout out, inout st, inout bufs, inout meter, inout trace)
+  }
+  spec_decode_general(v, next, arg, draft, k_sched, inout out, inout st, inout bufs, inout meter, inout trace)
+} proof { omega }
+
+pub fn spec_equals_ar(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, draft: Buf<u32>, k_sched: Buf<usize>,
+  inout spec_out: Buf<u32>, inout spec_st: Buf<u64>, inout ar_out: Buf<u32>, inout ar_st: Buf<u64>,
+  inout bufs: BatchBufs, inout meter: TargetBatchMeter, inout trace: RoundTrace
+) -> usize
+  requires v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+  requires (forall x in 0..next.len: next[x] < arg.len) && (forall a in 0..arg.len: arg[a] < v)
+  requires forall i in 0..draft.len: draft[i] < v
+  requires spec_out.len >= 1 && spec_out.len <= 1000000 && ar_out.len == spec_out.len
+  requires spec_st.len == spec_out.len + 1 && ar_st.len == spec_out.len + 1 && spec_st[0] == ar_st[0] && spec_st[0] < arg.len
+  requires draft.len >= 1 && draft.len <= 1000000 && k_sched.len >= spec_out.len
+  requires forall r in 0..spec_out.len: k_sched[r] >= 1 && k_sched[r] <= draft.len && k_sched[r] + 1 <= bufs.ds.len && k_sched[r] + 1 <= bufs.bt.len
+  requires meter.calls == 0 && trace.pos.len >= spec_out.len + 1 && trace.tok_batch.len >= spec_out.len
+  requires meter.s0.len >= spec_out.len && meter.off.len >= spec_out.len && meter.k.len >= spec_out.len
+  requires meter.ds1.len >= spec_out.len && meter.bt1.len >= spec_out.len
+  ensures spec_out.len == old(spec_out).len && ar_out.len == old(ar_out).len
+  ensures spec_st.len == old(spec_st).len && ar_st.len == old(ar_st).len
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+  ensures trace.pos.len == old(trace.pos.len) && trace.tok_batch.len == old(trace.tok_batch.len)
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures result == meter.calls && meter.calls >= 1 && meter.calls <= spec_out.len && spec_st[spec_out.len] == ar_st[spec_out.len]
+  ensures trace.pos[0] == 0 && trace.pos[meter.calls] == spec_out.len
+  ensures forall r in 0..meter.calls:
+    meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]]
+  ensures forall r in 0..meter.calls:
+    trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= spec_out.len && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+    && meter.s0[r] == spec_st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+    && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < spec_out.len)
+        => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != spec_out[trace.pos[r + 1] - 1]))
+  ensures forall r in 0..meter.calls: meter.k[r] == k_sched[r]
+  ensures forall i in 0..spec_out.len: spec_out[i] == ar_out[i]
+  ensures forall i in 0..spec_out.len:
+    trace.tok_batch[i] < meter.calls && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+    && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (spec_out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])]))
+  ensures (
+    (forall r in 0..spec_out.len: k_sched[r] == k_sched[0])
+    && draft.len >= spec_out.len * k_sched[0]
+    && (forall r in 0..spec_out.len: forall j in 0..k_sched[0]:
+          (r * (k_sched[0] + 1) + j < spec_out.len) => (draft[r * k_sched[0] + j] == spec_out[r * (k_sched[0] + 1) + j]))
+  ) => (meter.calls == (spec_out.len + k_sched[0]) / (k_sched[0] + 1))
+{
+  let n = spec_out.len
+  ar_decode(v, next, arg, n, inout ar_out, inout ar_st)
+  let rounds = spec_decode(v, next, arg, draft, k_sched, inout spec_out, inout spec_st, inout bufs, inout meter, inout trace)
+  use_lemma run_unique(v, n, next, arg, spec_out, spec_st, ar_out, ar_st)
+  rounds
+} proof { omega }
+
+// ============================================================================
+// 5. Verified Sound & Complete Runtime Validators and Checked Entrypoints
+// ============================================================================
+
+pub fn verify_model(v: usize, next: Slice<u64>, arg: Slice<u32>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+    && (forall x in 0..next.len: next[x] < arg.len)
+    && (forall s in 0..arg.len: arg[s] < v)
+  )
+  ensures (
+    v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+    && (forall x in 0..next.len: next[x] < arg.len)
+    && (forall s in 0..arg.len: arg[s] < v)
+  ) => (result == 1)
+{
+  if v == 0 || v > 1000000 || arg.len == 0 || arg.len > 1000000 || next.len != arg.len * v { return 0 }
+  let mut x: usize = 0
+  while x < next.len
+    invariant x <= next.len && v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+    invariant forall i in 0..x: next[i] < arg.len
+    decreases next.len - x
+  { if next[x] >= (arg.len as u64) { return 0 }; x = x + 1 }
+  let mut s: usize = 0
+  while s < arg.len
+    invariant s <= arg.len && v >= 1 && v <= 1000000 && arg.len >= 1 && arg.len <= 1000000 && next.len == arg.len * v
+    invariant forall i in 0..next.len: next[i] < arg.len
+    invariant forall i in 0..s: arg[i] < v
+    decreases arg.len - s
+  { if (arg[s] as usize) >= v { return 0 }; s = s + 1 }
+  1
+} proof { omega }
+
+pub fn verify_draft_tokens(v: usize, draft: Buf<u32>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall i in 0..draft.len: draft[i] < v)
+  ensures (forall i in 0..draft.len: draft[i] < v) => (result == 1)
+{
+  let mut i: usize = 0
+  while i < draft.len
+    invariant i <= draft.len
+    invariant forall j in 0..i: draft[j] < v
+    decreases draft.len - i
+  { if (draft[i] as usize) >= v { return 0 }; i = i + 1 }
+  1
+} proof { omega }
+
+pub fn verify_k_sched(k_sched: Buf<usize>, n: usize, pool_len: usize, ds_len: usize, bt_len: usize) -> u64
+  requires n <= k_sched.len && pool_len <= 1000000 && ds_len <= 1000001 && bt_len <= 1000001
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall r in 0..n: k_sched[r] >= 1 && k_sched[r] <= pool_len && k_sched[r] + 1 <= ds_len && k_sched[r] + 1 <= bt_len)
+  ensures (forall r in 0..n: k_sched[r] >= 1 && k_sched[r] <= pool_len && k_sched[r] + 1 <= ds_len && k_sched[r] + 1 <= bt_len) => (result == 1)
+{
+  let mut r: usize = 0
+  while r < n
+    invariant r <= n && n <= k_sched.len && pool_len <= 1000000 && ds_len <= 1000001 && bt_len <= 1000001
+    invariant forall j in 0..r: k_sched[j] >= 1 && k_sched[j] <= pool_len && k_sched[j] + 1 <= ds_len && k_sched[j] + 1 <= bt_len
+    decreases n - r
+  {
+    let k = k_sched[r]
+    if k < 1 || k > pool_len || k + 1 > ds_len || k + 1 > bt_len { return 0 }
+    r = r + 1
+  }
+  1
+} proof { omega }
+
+pub fn slices_equal_u32(a: Slice<u32>, b: Slice<u32>) -> u64
+  requires a.len == b.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall i in 0..a.len: a[i] == b[i])
+  ensures (forall i in 0..a.len: a[i] == b[i]) => (result == 1)
+{
+  let mut i: usize = 0
+  while i < a.len
+    invariant i <= a.len && a.len == b.len && (forall j in 0..i: a[j] == b[j])
+    decreases a.len - i
+  { if a[i] != b[i] { return 0 }; i = i + 1 }
+  1
+} proof { omega }
+
+pub fn spec_equals_ar_checked(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, draft: Buf<u32>, k_sched: Buf<usize>,
+  inout spec_out: Buf<u32>, inout spec_st: Buf<u64>, inout ar_out: Buf<u32>, inout ar_st: Buf<u64>,
+  inout bufs: BatchBufs, inout meter: TargetBatchMeter, inout trace: RoundTrace
+) -> usize
+  ensures spec_out.len == old(spec_out).len && ar_out.len == old(ar_out).len
+  ensures spec_st.len == old(spec_st).len && ar_st.len == old(ar_st).len
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len)
+  ensures trace.pos.len == old(trace.pos.len) && trace.tok_batch.len == old(trace.tok_batch.len)
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures (result > 0) => (
+    spec_out.len >= 1 && ar_out.len == spec_out.len && result == meter.calls && meter.calls <= spec_out.len
+    && spec_st[spec_out.len] == ar_st[spec_out.len]
+    && trace.pos[0] == 0 && trace.pos[meter.calls] == spec_out.len
+    && (forall r in 0..meter.calls:
+      meter.s0[r] < arg.len && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+      && meter.ds1[r] == next[meter.s0[r] * v + draft[meter.off[r]]] && meter.ds1[r] < arg.len && meter.bt1[r] == arg[meter.ds1[r]])
+    && (forall r in 0..meter.calls:
+      trace.pos[r] < trace.pos[r + 1] && trace.pos[r + 1] <= spec_out.len && trace.pos[r + 1] <= trace.pos[r] + meter.k[r] + 1
+      && meter.s0[r] == spec_st[trace.pos[r]] && meter.k[r] >= 1 && meter.k[r] <= 1000000 && meter.off[r] <= 1000000 && meter.off[r] + meter.k[r] <= draft.len
+      && ((trace.pos[r + 1] < trace.pos[r] + meter.k[r] + 1 && trace.pos[r + 1] < spec_out.len)
+          => (draft[meter.off[r] + (trace.pos[r + 1] - trace.pos[r] - 1)] != spec_out[trace.pos[r + 1] - 1])))
+    && (forall r in 0..meter.calls: meter.k[r] == k_sched[r])
+    && (forall i in 0..spec_out.len: spec_out[i] == ar_out[i])
+    && (forall i in 0..spec_out.len:
+      trace.tok_batch[i] < meter.calls && trace.pos[trace.tok_batch[i]] <= i && i < trace.pos[trace.tok_batch[i] + 1]
+      && ((i + 1 < trace.pos[trace.tok_batch[i] + 1]) => (spec_out[i] == draft[meter.off[trace.tok_batch[i]] + (i - trace.pos[trace.tok_batch[i]])])))
+    && (
+      (
+        (forall r in 0..spec_out.len: k_sched[r] == k_sched[0])
+        && draft.len >= spec_out.len * k_sched[0]
+        && (forall r in 0..spec_out.len: forall j in 0..k_sched[0]:
+              (r * (k_sched[0] + 1) + j < spec_out.len) => (draft[r * k_sched[0] + j] == spec_out[r * (k_sched[0] + 1) + j]))
+      ) => (meter.calls == (spec_out.len + k_sched[0]) / (k_sched[0] + 1))
+    )
+  )
+{
+  let n = spec_out.len
+  if n == 0 || n > 1000000 || ar_out.len != n || spec_st.len != n + 1 || ar_st.len != n + 1 { return 0 }
+  if draft.len == 0 || draft.len > 1000000 || k_sched.len < n || bufs.ds.len > 1000001 || bufs.bt.len > 1000001 { return 0 }
+  if meter.calls != 0 || trace.pos.len < n + 1 || trace.tok_batch.len < n { return 0 }
+  if meter.s0.len < n || meter.off.len < n || meter.k.len < n || meter.ds1.len < n || meter.bt1.len < n { return 0 }
+  if verify_model(v, next, arg) == 0 { return 0 }
+  if verify_draft_tokens(v, draft) == 0 { return 0 }
+  if spec_st.len == 0 || ar_st.len == 0 { return 0 }
+  if spec_st[0] != ar_st[0] || spec_st[0] >= (arg.len as u64) { return 0 }
+  if verify_k_sched(k_sched, n, draft.len, bufs.ds.len, bufs.bt.len) == 0 { return 0 }
+  spec_equals_ar(v, next, arg, draft, k_sched, inout spec_out, inout spec_st, inout ar_out, inout ar_st, inout bufs, inout meter, inout trace)
+} proof { omega }
+
+pub fn target_batch_checked(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, s0: u64, draft: Buf<u32>, off: usize, k: usize,
+  inout bufs: BatchBufs, inout meter: TargetBatchMeter
+) -> u64
+  ensures bufs.ds.len == old(bufs.ds.len) && bufs.bt.len == old(bufs.bt.len) && (result == 0 || result == 1)
+  ensures meter.s0.len == old(meter.s0.len) && meter.off.len == old(meter.off.len)
+  ensures meter.k.len == old(meter.k.len) && meter.ds1.len == old(meter.ds1.len) && meter.bt1.len == old(meter.bt1.len)
+  ensures (result == 1) => (meter.calls == 1)
+{
+  if meter.calls != 0 { return 0 }
+  if verify_model(v, next, arg) == 0 { return 0 }
+  if verify_draft_tokens(v, draft) == 0 { return 0 }
+  if s0 >= (arg.len as u64) || k == 0 || k > 1000000 || off > 1000000 || off + k > draft.len { return 0 }
+  if bufs.ds.len < k + 1 || bufs.bt.len < k + 1 { return 0 }
+  if meter.s0.len == 0 || meter.off.len == 0 || meter.k.len == 0 || meter.ds1.len == 0 || meter.bt1.len == 0 { return 0 }
+  target_batch(v, next, arg, s0, draft, off, k, inout bufs, inout meter)
+  1
+} proof { omega }
+
+// ============================================================================
+// 6. Runnable Stateful-Model Equivalence Suite (ARM64 + WASM32 + x86-64)
+// ============================================================================
+
+fn build_model(num_states: usize, v: usize, inout next: Buf<u64>, inout arg: Buf<u32>) with { Alloc } {
+  let mut s: usize = 0
+  while s < num_states {
+    let tok: usize = if v > 65536 { (70000 + s * 7919) % v } else { (s * 37 + 11) % 251 }
+    arg.push(tok as u32)
+    let mut t: usize = 0
+    while t < v { next.push(((s * 13 + t * 7 + 5) % num_states) as u64); t = t + 1 }
+    s = s + 1
+  }
+}
+
+fn push_const_k(inout ks: Buf<usize>, n: usize, k: usize) with { Alloc } {
+  let mut i: usize = 0; while i < n { ks.push(k); i = i + 1 }
+}
+
+// Test-harness helper only: builds controlled oracle/partial/adversarial draft inputs.
+fn sim_ar(v: usize, next: Slice<u64>, arg: Slice<u32>, s0: u64, n: usize, inout ref_out: Buf<u32>) with { Alloc } {
+  let mut s: usize = s0 as usize; let mut i: usize = 0
+  while i < n && s < arg.len {
+    let t = arg[s]; ref_out.push(t)
+    let q = s * v + (t as usize)
+    if q < next.len { s = next[q] as usize }
+    i = i + 1
+  }
+}
+
+fn new_batch_bufs(max_k: usize) -> BatchBufs with { Alloc } {
+  BatchBufs {
+    ds: BufU64::zeros(max_k + 1),
+    bt: BufU32::zeros(max_k + 1),
+  }
+}
+
+fn new_batch_meter(n: usize) -> TargetBatchMeter with { Alloc } {
+  TargetBatchMeter {
+    calls: 0,
+    s0: Buf<u64>::zeros(n),
+    off: Buf<usize>::zeros(n),
+    k: Buf<usize>::zeros(n),
+    ds1: Buf<u64>::zeros(n),
+    bt1: Buf<u32>::zeros(n),
+  }
+}
+
+fn new_round_trace(n: usize) -> RoundTrace with { Alloc } {
+  RoundTrace {
+    pos: Buf<usize>::zeros(n + 1),
+    tok_batch: Buf<usize>::zeros(n),
+  }
+}
+
+fn run_case(
+  v: usize, next: Slice<u64>, arg: Slice<u32>, s0: u64, n: usize, draft: Buf<u32>, ks: Buf<usize>, max_k: usize
+) -> u64 with { Alloc } {
+  let mut spec_out = BufU32::zeros(n); let mut spec_st = BufU64::zeros(n + 1)
+  let mut ar_out = BufU32::zeros(n); let mut ar_st = BufU64::zeros(n + 1)
+  let mut bufs = new_batch_bufs(max_k)
+  let mut meter = new_batch_meter(n)
+  let mut trace = new_round_trace(n)
+  if spec_st.len > 0 { spec_st[0] = s0 }
+  if ar_st.len > 0 { ar_st[0] = s0 }
+  let rounds = spec_equals_ar_checked(v, next, arg, draft, ks, inout spec_out, inout spec_st, inout ar_out, inout ar_st, inout bufs, inout meter, inout trace)
+  let eq = slices_equal_u32(spec_out.as_slice(), ar_out.as_slice())
+  let st_eq: u64 = if n < spec_st.len && n < ar_st.len && spec_st[n] == ar_st[n] { 1 } else { 0 }
+  let mut log_ok: u64 = if rounds > 0 && rounds == meter.calls && 0 < trace.pos.len && meter.calls < trace.pos.len && trace.pos[0] == 0 && trace.pos[meter.calls] == n { 1 } else { 0 }
+  let mut r: usize = 0
+  while r < meter.calls && log_ok == 1 {
+    if r + 1 < trace.pos.len && r < meter.s0.len {
+      let p0 = trace.pos[r]
+      let p1 = trace.pos[r + 1]
+      if p0 >= p1 || p0 >= spec_st.len {
+        log_ok = 0
+      } else if meter.s0[r] != spec_st[p0] {
+        log_ok = 0
+      }
+    } else {
+      log_ok = 0
+    }
+    r = r + 1
+  }
+  let calls_u64 = meter.calls as u64
+  spec_out.free(); spec_st.free(); ar_out.free(); ar_st.free(); bufs.drop()
+  meter.drop(); trace.drop()
+  if rounds > 0 && eq == 1 && st_eq == 1 && log_ok == 1 { 1000 + calls_u64 } else { 0 }
+}
+
+fn push_ref(inout d: Buf<u32>, r: Slice<u32>, idx: usize) with { Alloc } {
+  if idx < r.len { d.push(r[idx]) } else { d.push(0) }
+}
+
+fn push_wrong(inout d: Buf<u32>, r: Slice<u32>, idx: usize, v: usize) with { Alloc } {
+  if idx < r.len && v > 0 { d.push((((r[idx] as usize) + 1) % v) as u32) } else { d.push(1) }
+}
+
+fn run_suite_case(cid: u64) -> u64 with { Alloc } {
+  let mut next = BufU64::new(); let mut arg = BufU32::new()
+  let mut draft = BufU32::new(); let mut ks = Buf<usize>::new(); let mut ref_out = BufU32::new()
+  let mut res: u64 = 0
+
+  if cid == 9 { // Real ~100k vocabulary (v=100277, num_states=4 -> next.len=401,108, u32 tokens > 65535)
+    let v: usize = 100277
+    build_model(4, v, inout next, inout arg)
+    sim_ar(v, next.as_slice(), arg.as_slice(), 1, 15, inout ref_out)
+    let rs = ref_out.as_slice()
+    // Verify token IDs actually exceed u16::MAX (65535) and out-of-vocab draft is rejected.
+    let high_ok: u64 = if 0 < rs.len && rs[0] > 65535 { 1 } else { 0 }
+    let mut bad_d = BufU32::new(); bad_d.push(100277)
+    let oov_ok: u64 = if verify_draft_tokens(v, bad_d) == 0 { 1 } else { 0 }
+    bad_d.free()
+    // Non-wrapping oracle draft (draft.len == 15 * 4 == 60 -> hits spec_decode_const_k, 3 rounds)
+    let mut r: usize = 0
+    while r < 3 {
+      let mut j: usize = 0; while j < 4 { push_ref(inout draft, rs, r * 5 + j); j = j + 1 }
+      r = r + 1
+    }
+    while draft.len < 60 { draft.push(70000) }
+    push_const_k(inout ks, 15, 4)
+    let rc = run_case(v, next.as_slice(), arg.as_slice(), 1, 15, draft, ks, 4)
+    res = if high_ok == 1 && oov_ok == 1 { rc } else { 0 }
+    next.free(); arg.free(); draft.free(); ks.free(); ref_out.free()
+    return res
+  }
+
+  let v: usize = 256
+  build_model(32, v, inout next, inout arg)
+
+  if cid == 1 { // 100% wrong adversarial draft (n=12, K=4 -> 12 rounds, 1 token/round)
+    sim_ar(v, next.as_slice(), arg.as_slice(), 3, 12, inout ref_out)
+    let mut r: usize = 0
+    while r < 12 {
+      push_wrong(inout draft, ref_out.as_slice(), r, v); push_wrong(inout draft, ref_out.as_slice(), r + 1, v)
+      push_wrong(inout draft, ref_out.as_slice(), r + 2, v); push_wrong(inout draft, ref_out.as_slice(), r + 3, v)
+      r = r + 1
+    }
+    push_const_k(inout ks, 12, 4)
+    res = run_case(v, next.as_slice(), arg.as_slice(), 3, 12, draft, ks, 4)
+  } else if cid == 2 { // 100% matching oracle draft (n=15, K=4 -> 3 rounds, 5 tokens/round)
+    sim_ar(v, next.as_slice(), arg.as_slice(), 5, 15, inout ref_out)
+    let mut r: usize = 0
+    while r < 3 {
+      let mut j: usize = 0; while j < 4 { push_ref(inout draft, ref_out.as_slice(), r * 5 + j); j = j + 1 }
+      r = r + 1
+    }
+    push_const_k(inout ks, 15, 4)
+    res = run_case(v, next.as_slice(), arg.as_slice(), 5, 15, draft, ks, 4)
+  } else if cid == 3 { // Partial matches K=4 (n=14 -> accept 1, 2, 0, 3, 3 -> 5 rounds)
+    sim_ar(v, next.as_slice(), arg.as_slice(), 7, 14, inout ref_out)
+    let rs = ref_out.as_slice()
+    push_ref(inout draft, rs, 0); push_wrong(inout draft, rs, 1, v); push_wrong(inout draft, rs, 2, v); push_wrong(inout draft, rs, 3, v)
+    push_ref(inout draft, rs, 2); push_ref(inout draft, rs, 3); push_wrong(inout draft, rs, 4, v); push_wrong(inout draft, rs, 5, v)
+    push_wrong(inout draft, rs, 5, v); push_ref(inout draft, rs, 6); push_ref(inout draft, rs, 7); push_ref(inout draft, rs, 8)
+    push_ref(inout draft, rs, 6); push_ref(inout draft, rs, 7); push_ref(inout draft, rs, 8); push_wrong(inout draft, rs, 9, v)
+    push_ref(inout draft, rs, 10); push_ref(inout draft, rs, 11); push_ref(inout draft, rs, 12); push_ref(inout draft, rs, 13)
+    push_const_k(inout ks, 14, 4)
+    res = run_case(v, next.as_slice(), arg.as_slice(), 7, 14, draft, ks, 4)
+  } else if cid == 4 { // Varying lookahead K=[1,2,4,8,2,...] (n=20 -> 5 rounds)
+    sim_ar(v, next.as_slice(), arg.as_slice(), 11, 20, inout ref_out)
+    let rs = ref_out.as_slice()
+    push_ref(inout draft, rs, 0)
+    push_ref(inout draft, rs, 2); push_wrong(inout draft, rs, 3, v)
+    let mut j: usize = 4; while j < 8 { push_ref(inout draft, rs, j); j = j + 1 }
+    let mut j2: usize = 9; while j2 < 17 { push_ref(inout draft, rs, j2); j2 = j2 + 1 }
+    push_ref(inout draft, rs, 18); push_ref(inout draft, rs, 19)
+    ks.push(1); ks.push(2); ks.push(4); ks.push(8); ks.push(2); push_const_k(inout ks, 15, 1)
+    res = run_case(v, next.as_slice(), arg.as_slice(), 11, 20, draft, ks, 8)
+  } else if cid == 5 { // Tail boundary (n=7 < K=8, oracle draft -> 1 round, no overrun)
+    sim_ar(v, next.as_slice(), arg.as_slice(), 2, 7, inout ref_out)
+    let mut j: usize = 0; while j < 7 { push_ref(inout draft, ref_out.as_slice(), j); j = j + 1 }
+    draft.push(99)
+    push_const_k(inout ks, 7, 8)
+    res = run_case(v, next.as_slice(), arg.as_slice(), 2, 7, draft, ks, 8)
+  } else if cid == 6 { // Single-token n=1, wrong draft K=3 -> 1 round
+    sim_ar(v, next.as_slice(), arg.as_slice(), 9, 1, inout ref_out)
+    push_wrong(inout draft, ref_out.as_slice(), 0, v); draft.push(1); draft.push(2); ks.push(3)
+    res = run_case(v, next.as_slice(), arg.as_slice(), 9, 1, draft, ks, 3)
+  } else if cid == 7 { // Single-token n=1, matching draft K=3 -> 1 round
+    sim_ar(v, next.as_slice(), arg.as_slice(), 9, 1, inout ref_out)
+    push_ref(inout draft, ref_out.as_slice(), 0); draft.push(1); draft.push(2); ks.push(3)
+    res = run_case(v, next.as_slice(), arg.as_slice(), 9, 1, draft, ks, 3)
+  } else { // Oscillating adversarial draft + verify `target_batch` diverges after mismatch (n=10 -> 5 rounds)
+    sim_ar(v, next.as_slice(), arg.as_slice(), 4, 10, inout ref_out)
+    let rs = ref_out.as_slice()
+    let mut d_div = BufU32::new(); push_wrong(inout d_div, rs, 0, v); push_ref(inout d_div, rs, 1); push_ref(inout d_div, rs, 2)
+    let mut bufs0 = new_batch_bufs(3)
+    let mut meter0 = new_batch_meter(1)
+    let tb_ok = target_batch_checked(v, next.as_slice(), arg.as_slice(), 4, d_div, 0, 3, inout bufs0, inout meter0)
+    // Slot 0 matches true AR[0], while slot 1 was evaluated from a diverged state so bt0[1] != rs[1]!
+    let div_ok: u64 = if tb_ok == 1 && meter0.calls == 1 && 1 < bufs0.bt.len && 1 < rs.len && bufs0.bt[0] == rs[0] && bufs0.bt[1] != rs[1] { 1 } else { 0 }
+    d_div.free(); bufs0.drop(); meter0.drop()
+    push_wrong(inout draft, rs, 0, v); push_wrong(inout draft, rs, 1, v); push_wrong(inout draft, rs, 2, v)
+    push_ref(inout draft, rs, 1); push_ref(inout draft, rs, 2)
+    push_wrong(inout draft, rs, 4, v); push_wrong(inout draft, rs, 5, v); push_wrong(inout draft, rs, 6, v)
+    push_ref(inout draft, rs, 5); push_ref(inout draft, rs, 6); push_ref(inout draft, rs, 7)
+    push_wrong(inout draft, rs, 9, v); push_wrong(inout draft, rs, 9, v)
+    ks.push(3); ks.push(2); ks.push(3); ks.push(3); ks.push(2); push_const_k(inout ks, 5, 1)
+    let r = run_case(v, next.as_slice(), arg.as_slice(), 4, 10, draft, ks, 3)
+    res = if div_ok == 1 { r } else { 0 }
+  }
+
+  next.free(); arg.free(); draft.free(); ks.free(); ref_out.free()
+  res
+}
+
+fn main() with { Fs } {
+  provide { Alloc } {
+    let mut cid: u64 = 1
+    while cid <= 9 { Fs.print_u64(run_suite_case(cid)); cid = cid + 1 }
+  }
+}

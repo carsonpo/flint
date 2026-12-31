@@ -1,0 +1,401 @@
+// packages/verified_weights/py_api.fl
+// `@export` C/Python ABI entrypoint for `flint build --emit py`:
+// End-to-end formally verified zero-copy Safetensors + GGUF v2/v3 loaders.
+// 0 `Unsafe`, 0 `@trusted`, 0 `sorry`.
+
+use "pkg:safetensors/safetensors.fl"
+use "pkg:verified_weights/proofs.fl"
+use "pkg:verified_weights/gguf.fl"
+
+pub struct VerifiedStTensor {
+  dtype: u64,
+  ndim: usize,
+  dim0: u64,
+  dim1: u64,
+  dim2: u64,
+  dim3: u64,
+  abs_start: u64,
+  abs_end: u64,
+  byte_size: u64,
+  ok: bool,
+}
+
+fn vst_tensor_none() -> VerifiedStTensor {
+  VerifiedStTensor {
+    dtype: 0,
+    ndim: 0,
+    dim0: 0,
+    dim1: 0,
+    dim2: 0,
+    dim3: 0,
+    abs_start: 0,
+    abs_end: 0,
+    byte_size: 0,
+    ok: false,
+  }
+}
+
+fn vw_heapsort_st_indices(inout order: Buf<u64>, starts: Slice<u64>, ends: Slice<u64>) {
+  let n = order.len
+  if n <= 1 {
+    return
+  }
+  let mut start = n / 2
+  while start > 0 {
+    start = start - 1
+    let mut root = start
+    while true {
+      let left = root * 2 + 1
+      if left >= n { break }
+      let mut swap_i = root
+      if swap_i < order.len && left < order.len {
+        let a = order[swap_i] as usize
+        let b = order[left] as usize
+        if a < starts.len && b < starts.len && a < ends.len && b < ends.len {
+          if starts[a] < starts[b] || (starts[a] == starts[b] && ends[a] < ends[b]) {
+            swap_i = left
+          }
+        }
+      }
+      let right = left + 1
+      if right < n && swap_i < order.len && right < order.len {
+        let a = order[swap_i] as usize
+        let b = order[right] as usize
+        if a < starts.len && b < starts.len && a < ends.len && b < ends.len {
+          if starts[a] < starts[b] || (starts[a] == starts[b] && ends[a] < ends[b]) {
+            swap_i = right
+          }
+        }
+      }
+      if swap_i == root { break }
+      if root < order.len && swap_i < order.len {
+        let tmp = order[root]
+        order[root] = order[swap_i]
+        order[swap_i] = tmp
+      }
+      root = swap_i
+    }
+  }
+  let mut end = n - 1
+  while end > 0 {
+    if end < order.len && 0 < order.len {
+      let tmp = order[end]
+      order[end] = order[0]
+      order[0] = tmp
+    }
+    let mut root: usize = 0
+    while true {
+      let left = root * 2 + 1
+      if left >= end { break }
+      let mut swap_i = root
+      if swap_i < order.len && left < order.len {
+        let a = order[swap_i] as usize
+        let b = order[left] as usize
+        if a < starts.len && b < starts.len && a < ends.len && b < ends.len {
+          if starts[a] < starts[b] || (starts[a] == starts[b] && ends[a] < ends[b]) {
+            swap_i = left
+          }
+        }
+      }
+      let right = left + 1
+      if right < end && swap_i < order.len && right < order.len {
+        let a = order[swap_i] as usize
+        let b = order[right] as usize
+        if a < starts.len && b < starts.len && a < ends.len && b < ends.len {
+          if starts[a] < starts[b] || (starts[a] == starts[b] && ends[a] < ends[b]) {
+            swap_i = right
+          }
+        }
+      }
+      if swap_i == root { break }
+      if root < order.len && swap_i < order.len {
+        let tmp = order[root]
+        order[root] = order[swap_i]
+        order[swap_i] = tmp
+      }
+      root = swap_i
+    }
+    end = end - 1
+  }
+}
+
+// ============================================================================
+// Exported Verified Safetensors API (enforces `[QED]` complete-coverage + disjointness + optional alignment)
+// ============================================================================
+
+@export
+pub fn vw_st_verify_raw_frame(raw: Slice<u8>) -> u64 {
+  st_verify_raw_frame(raw)
+}
+
+@export
+pub fn vw_st_open(raw: Slice<u8>, require_align: u64) -> SafeTensors with { Alloc } {
+  let mut st = st_parse(raw)
+  if !st.valid {
+    return st
+  }
+  let n = st.count
+  let mut raw_starts = BufU64::new()
+  defer { raw_starts.free() }
+  let mut raw_ends = BufU64::new()
+  defer { raw_ends.free() }
+  let mut raw_elems = BufU64::new()
+  defer { raw_elems.free() }
+  let mut raw_bits = BufU64::new()
+  defer { raw_bits.free() }
+  let mut raw_shape_offs = BufU64::new()
+  defer { raw_shape_offs.free() }
+  let mut raw_ndims = BufU64::new()
+  defer { raw_ndims.free() }
+
+  let mut is_sorted = true
+  let mut prev_s: u64 = 0
+  let mut prev_e: u64 = 0
+  let mut i: usize = 0
+  while i < n {
+    let info = st_tensor_at(st, i)
+    if !info.ok || info.data_start > info.data_end {
+      st.valid = false
+      return st
+    }
+    let dbits = dtype_bit_size(info.dtype)
+    let numel = st_tensor_numel(st, info)
+    if i > 0 && (info.data_start < prev_s || (info.data_start == prev_s && info.data_end < prev_e)) {
+      is_sorted = false
+    }
+    prev_s = info.data_start
+    prev_e = info.data_end
+    raw_starts.push(info.data_start)
+    raw_ends.push(info.data_end)
+    raw_elems.push(numel)
+    raw_bits.push(dbits)
+    raw_shape_offs.push(info.shape_off as u64)
+    raw_ndims.push(info.ndim as u64)
+    i = i + 1
+  }
+
+  // 1. `[QED]` table-level arbitrary-rank shape product & sub-byte bit-span proof
+  let shapes_ok = st_verify_table_shapes(
+    st.shapes.as_slice(),
+    raw_shape_offs.as_slice(),
+    raw_ndims.as_slice(),
+    raw_starts.as_slice(),
+    raw_ends.as_slice(),
+    raw_elems.as_slice(),
+    raw_bits.as_slice(),
+  )
+  if shapes_ok == 0 {
+    st.valid = false
+    return st
+  }
+
+  // 2. `[QED]` complete zero-hole coverage, bounds, disjointness & optional dtype alignment
+  //    (with `[QED]` bijection permutation certificate `vw_verify_ranges_permutation` whenever sorted!)
+  let mut ok_v: u64 = 0
+  if is_sorted {
+    ok_v = st_verify_end_to_end(
+      raw,
+      raw_starts.as_slice(),
+      raw_ends.as_slice(),
+      raw_elems.as_slice(),
+      raw_bits.as_slice(),
+      require_align,
+    )
+  } else {
+    let mut order = BufU64::new()
+    defer { order.free() }
+    for k in 0..n {
+      order.push(k as u64)
+    }
+    vw_heapsort_st_indices(inout order, raw_starts.as_slice(), raw_ends.as_slice())
+    let mut inv_order = BufU64::zeros(n)
+    defer { inv_order.free() }
+    let mut ss = BufU64::new()
+    defer { ss.free() }
+    let mut se = BufU64::new()
+    defer { se.free() }
+    let mut sc = BufU64::new()
+    defer { sc.free() }
+    let mut sd = BufU64::new()
+    defer { sd.free() }
+    for k in 0..order.len {
+      let idx = order[k] as usize
+      if idx < inv_order.len {
+        inv_order[idx] = k as u64
+      }
+      if idx < raw_starts.len && idx < raw_ends.len && idx < raw_elems.len && idx < raw_bits.len {
+        ss.push(raw_starts[idx])
+        se.push(raw_ends[idx])
+        sc.push(raw_elems[idx])
+        sd.push(raw_bits[idx])
+      }
+    }
+    if ss.len == n && se.len == n && sc.len == n && sd.len == n && inv_order.len == n {
+      let perm_ok = vw_verify_ranges_permutation(
+        order.as_slice(),
+        inv_order.as_slice(),
+        raw_starts.as_slice(),
+        raw_ends.as_slice(),
+        ss.as_slice(),
+        se.as_slice(),
+      )
+      if perm_ok == 1 {
+        ok_v = st_verify_end_to_end(
+          raw,
+          ss.as_slice(),
+          se.as_slice(),
+          sc.as_slice(),
+          sd.as_slice(),
+          require_align,
+        )
+      }
+    }
+  }
+  if ok_v == 0 {
+    st.valid = false
+  }
+  st
+}
+
+@export
+pub fn vw_st_is_valid(st: SafeTensors) -> bool {
+  st.valid
+}
+
+@export
+pub fn vw_st_count(st: SafeTensors) -> usize {
+  if !st.valid { return 0 }
+  st.count
+}
+
+@export
+pub fn vw_st_data_base(st: SafeTensors) -> u64 {
+  if !st.valid { return 0 }
+  st.data_base as u64
+}
+
+@export
+pub fn vw_st_find(st: SafeTensors, name: Slice<u8>) -> VerifiedStTensor {
+  if !st.valid {
+    return vst_tensor_none()
+  }
+  let info = st_find(st, name)
+  if !info.ok {
+    return vst_tensor_none()
+  }
+  let base = st.data_base as u64
+  VerifiedStTensor {
+    dtype: info.dtype,
+    ndim: info.ndim,
+    dim0: info.dim0,
+    dim1: info.dim1,
+    dim2: info.dim2,
+    dim3: info.dim3,
+    abs_start: base + info.data_start,
+    abs_end: base + info.data_end,
+    byte_size: info.data_end - info.data_start,
+    ok: true,
+  }
+}
+
+@export
+pub fn vw_st_tensor_at(st: SafeTensors, idx: usize) -> VerifiedStTensor {
+  if !st.valid {
+    return vst_tensor_none()
+  }
+  let info = st_tensor_at(st, idx)
+  if !info.ok {
+    return vst_tensor_none()
+  }
+  let base = st.data_base as u64
+  VerifiedStTensor {
+    dtype: info.dtype,
+    ndim: info.ndim,
+    dim0: info.dim0,
+    dim1: info.dim1,
+    dim2: info.dim2,
+    dim3: info.dim3,
+    abs_start: base + info.data_start,
+    abs_end: base + info.data_end,
+    byte_size: info.data_end - info.data_start,
+    ok: true,
+  }
+}
+
+@export
+pub fn vw_st_shape_dim(st: SafeTensors, idx: usize, axis: usize) -> u64 {
+  if !st.valid {
+    return 0
+  }
+  let info = st_tensor_at(st, idx)
+  st_shape_dim(st, info, axis)
+}
+
+@export
+pub fn vw_st_free(move st: SafeTensors) with { Alloc } {
+  st_free(move st)
+}
+
+// ============================================================================
+// Exported Verified GGUF v2/v3 API
+// ============================================================================
+
+@export
+pub fn vw_gguf_verify_header_frame(raw: Slice<u8>) -> u64 {
+  gguf_verify_header_frame(raw)
+}
+
+@export
+pub fn vw_gguf_open(raw: Slice<u8>) -> GgufFile with { Alloc } {
+  gguf_open(raw)
+}
+
+@export
+pub fn vw_gguf_is_valid(gf: GgufFile) -> bool {
+  gf.valid
+}
+
+@export
+pub fn vw_gguf_version(gf: GgufFile) -> u32 {
+  if !gf.valid { return 0 }
+  gf.version
+}
+
+@export
+pub fn vw_gguf_count(gf: GgufFile) -> usize {
+  if !gf.valid { return 0 }
+  gf.tensor_count
+}
+
+@export
+pub fn vw_gguf_kv_count(gf: GgufFile) -> usize {
+  if !gf.valid { return 0 }
+  gf.kv_count
+}
+
+@export
+pub fn vw_gguf_alignment(gf: GgufFile) -> u64 {
+  if !gf.valid { return 0 }
+  gf.alignment
+}
+
+@export
+pub fn vw_gguf_data_base(gf: GgufFile) -> u64 {
+  if !gf.valid { return 0 }
+  gf.data_base
+}
+
+@export
+pub fn vw_gguf_find(gf: GgufFile, name: Slice<u8>) -> GgufTensorInfo {
+  gguf_find(gf, name)
+}
+
+@export
+pub fn vw_gguf_tensor_at(gf: GgufFile, idx: usize) -> GgufTensorInfo {
+  gguf_tensor_at(gf, idx)
+}
+
+@export
+pub fn vw_gguf_free(move gf: GgufFile) with { Alloc } {
+  gguf_free(move gf)
+}

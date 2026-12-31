@@ -1,0 +1,71 @@
+// bench_tokenizer.fl — Real-world bulk BPE tokenization benchmark (`CoreBPE`, `cl100k_base`).
+// Input file layout (mmapped identically by Flint and Rust):
+//   [0..8]:             little-endian u64 `vocab_len`
+//   [8..8+vocab_len]:   `.tiktoken` vocab (`<base64_bytes> <rank>\n`)
+//   [8+vocab_len..end]: multi-MiB text/code/JSON corpus
+// Prints:
+//   <token_count>
+//   <fnv1a_over_u32_tokens>
+//   <kernel_ns>
+
+use "std/mem.fl"
+use "std/vec.fl"
+use "pkg:tokenizer/bpe.fl"
+
+fn read_le_u64(buf: Slice<u8>, off: usize) -> u64 {
+  let mut acc: u64 = 0
+  for k in 0..8 {
+    let idx = off + k
+    if idx < buf.len {
+      let b: u64 = buf[idx]
+      acc = acc | (b << (k * 8))
+    }
+  }
+  acc
+}
+
+fn main() with { Alloc, Clock, Fs, Env } {
+  let path = Args.file_path()
+  let data = Fs.mmap(path)
+  if data.len < 8 {
+    Fs.print_u64(0)
+    Fs.print_u64(0)
+    Fs.print_u64(0)
+    return
+  }
+
+  let vocab_len: usize = read_le_u64(data, 0)
+  let vocab_slice = tok_slice_sub(data, 8, 8 + vocab_len)
+  let corpus_slice = tok_slice_sub(data, 8 + vocab_len, data.len)
+
+  let mut tok = core_bpe_new()
+  let _ = tok_load_tiktoken(inout tok, vocab_slice)
+
+  // Warmup on first 4 KiB
+  let mut warm_end: usize = 8 + vocab_len + 4096
+  if warm_end > data.len {
+    warm_end = data.len
+  }
+  let warm_slice = tok_slice_sub(data, 8 + vocab_len, warm_end)
+  let w_ids = core_bpe_encode_ordinary(tok, warm_slice)
+  vec32_free(move w_ids)
+
+  // Timed bulk tokenization of full corpus
+  let t0 = Clock.now_ns()
+  let ids = core_bpe_encode_ordinary(tok, corpus_slice)
+  let t1 = Clock.now_ns()
+
+  let mut h: u64 = 0xcbf29ce484222325
+  for i in 0..ids.len {
+    let tid: u64 = vec32_get(ids, i)
+    h = (h ^ tid) * 0x100000001b3
+  }
+  let n_toks: u64 = ids.len
+
+  vec32_free(move ids)
+  core_bpe_free(move tok)
+
+  Fs.print_u64(n_toks)
+  Fs.print_u64(h)
+  Fs.print_u64(t1 - t0)
+}

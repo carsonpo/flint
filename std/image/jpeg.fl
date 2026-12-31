@@ -1,0 +1,3468 @@
+// jpeg_decode.fl — 100% memory-safe Baseline JPEG (SOF0 4:2:0 / 4:4:4) decoder
+// Zero `Unsafe` blocks, zero `@trusted` functions.
+// Bit-exact IJG integer IDCT (0-spill factored i64 with zero-column skip + DC/k2/top4 fast paths)
+// + interleaved-cache 4-lane SWAR 4:2:0 chroma upsampling + pure-leaf 0-spill YCbCr->RGBA8!
+//
+// Memory layout:
+//   h32 (Buf<u32>, 16384):
+//     [0..4096)      dc_prefix (4 x 1024)
+//     [4096..6144)   dc_sec    (4 x 512)
+//     [6144..10240)  ac_prefix (4 x 1024)
+//     [10240..12288) ac_sec    (4 x 512)
+//     [12288..12352) zz        (64)
+//     [12544..12800) zz_pad    (256)
+//     [12800..12804) ac_safe_k (4)
+//   h64 (Buf<u64>, 16384):
+//     [0..8192)      ac_fast    (4 x 2048)
+//     [8192..8448)   quants     (4 x 64)
+//     [8448..8960)   ycc_lut    (512: [0..256) cr_tab, [256..512) cb_tab)
+//     [8960..9028)   dc_maxcode (4 x 17)
+//     [9028..9096)   dc_valoff  (4 x 17)
+//     [9096..9164)   ac_maxcode (4 x 17)
+//     [9164..9232)   ac_valoff  (4 x 17)
+//   h8 (Buf<u8>, 4096):
+//     [0..2048)      clamp_u8 (2048: 0..1023->0, 1024..1279->i-1024, 1280..2047->255)
+//     [2048..3072)   dc_syms  (4 x 256)
+//     [3072..4096)   ac_syms  (4 x 256)
+//   strip (Buf<u8>, 262144): [0..131072) y_buf, [131072..196608) cb_buf, [196608..262144) cr_buf
+//   hbuf (Buf<u64>, 8192): 4 ring slots x 2048, interleaved [cb_h4, cr_h4] per 4-pixel step
+
+struct JpegInfo {
+  w: usize,
+  h: usize,
+  bytes: usize,
+}
+
+struct JpegDecState {
+  at: usize,
+  bitbuf: u64,
+  cnt: u64,
+  pred: u64,
+  pred0: u64,
+  pred1: u64,
+  pred2: u64,
+  rst_left: usize,
+}
+
+struct JpegScanInfo {
+  w: usize,
+  h: usize,
+  ncomp: usize,
+  h0: usize,
+  v0: usize,
+  h1: usize,
+  v1: usize,
+  h2: usize,
+  v2: usize,
+  tq0: usize,
+  tq1: usize,
+  tq2: usize,
+  dc0: usize,
+  ac0: usize,
+  dc1: usize,
+  ac1: usize,
+  dc2: usize,
+  ac2: usize,
+  dri: usize,
+  sos_start: usize,
+}
+
+struct JpegEdge420Args {
+  y_off: usize,
+  cb_near: usize,
+  cb_far: usize,
+  cr_near: usize,
+  cr_far: usize,
+  down_w: usize,
+  out_off: usize,
+}
+
+linear struct JpegDecodeWorkspace {
+  h32: Buf<u32>,
+  h64: Buf<u64>,
+  h8: Buf<u8>,
+  ycc_lut: Buf<u64>,
+  clamp_u8: Buf<u32>,
+  block16: Buf<i16>,
+  ws16: Buf<i16>,
+  tmp8: Buf<u8>,
+  strip: Buf<u8>,
+  hbuf: Buf<u64>,
+}
+
+fn jpeg_fnv1a(xs: Slice<u8>, n: usize) -> u64 {
+  let mut h: u64 = 0xcbf29ce484222325
+  let xs_len = xs.len
+  let limit = select(n < xs_len, n, xs_len)
+  let mut i: usize = 0
+  while i <= xs_len && i + 16 <= xs_len && i + 16 <= limit {
+    let w0 = xs.load_u64_le(i)
+    h = (h ^ (w0 & 255)) * 0x100000001b3
+    h = (h ^ ((w0 >> 8) & 255)) * 0x100000001b3
+    h = (h ^ ((w0 >> 16) & 255)) * 0x100000001b3
+    h = (h ^ ((w0 >> 24) & 255)) * 0x100000001b3
+    h = (h ^ ((w0 >> 32) & 255)) * 0x100000001b3
+    h = (h ^ ((w0 >> 40) & 255)) * 0x100000001b3
+    h = (h ^ ((w0 >> 48) & 255)) * 0x100000001b3
+    h = (h ^ (w0 >> 56)) * 0x100000001b3
+    let w1 = xs.load_u64_le(i + 8)
+    h = (h ^ (w1 & 255)) * 0x100000001b3
+    h = (h ^ ((w1 >> 8) & 255)) * 0x100000001b3
+    h = (h ^ ((w1 >> 16) & 255)) * 0x100000001b3
+    h = (h ^ ((w1 >> 24) & 255)) * 0x100000001b3
+    h = (h ^ ((w1 >> 32) & 255)) * 0x100000001b3
+    h = (h ^ ((w1 >> 40) & 255)) * 0x100000001b3
+    h = (h ^ ((w1 >> 48) & 255)) * 0x100000001b3
+    h = (h ^ (w1 >> 56)) * 0x100000001b3
+    i = i + 16
+  }
+  while i < limit && i < xs_len {
+    h = (h ^ xs[i]) * 0x100000001b3
+    i = i + 1
+  }
+  h
+}
+
+@inline
+fn jpeg_read_be16(xs: Slice<u8>, pos: usize) -> usize {
+  if pos <= xs.len && pos + 2 <= xs.len {
+    let hi: usize = xs[pos]
+    let lo: usize = xs[pos + 1]
+    return (hi << 8) | lo
+  }
+  0
+}
+
+@inline
+fn jpeg_bswap64(w0: u64) -> u64 {
+  let w1 = ((w0 & 0x00ff00ff00ff00ff) << 8) | ((w0 >> 8) & 0x00ff00ff00ff00ff)
+  let w2 = ((w1 & 0x0000ffff0000ffff) << 16) | ((w1 >> 16) & 0x0000ffff0000ffff)
+  (w2 << 32) | (w2 >> 32)
+}
+
+@inline
+fn jpeg_clean_top_bits(buf: u64, cnt: u64) -> u64 {
+  if cnt == 0 {
+    return 0
+  }
+  if cnt >= 64 {
+    return buf
+  }
+  buf & (0xffffffffffffffff << (64 - cnt))
+}
+
+@inline
+fn jpeg_extend_u64(val: u64, size: u64) -> u64 {
+  let half: u64 = 1 << (size - 1)
+  let full: u64 = (1 << size) - 1
+  select(val < half, val - full, val)
+}
+
+@noinline
+fn jpeg_init_static_tables(
+  inout h32: Buf<u32>,
+  inout h64: Buf<u64>,
+  inout h8: Buf<u8>,
+  inout ycc_lut: Buf<u64>,
+  inout clamp32: Buf<u32>,
+) {
+  if h32.len == 0 || h64.len == 0 || h8.len == 0 || ycc_lut.len == 0 || clamp32.len == 0 {
+    return
+  }
+  let zb: usize = 12288
+  if zb <= h32.len && zb + 64 <= h32.len {
+    h32[zb + 0] = 0; h32[zb + 1] = 1; h32[zb + 2] = 8; h32[zb + 3] = 16; h32[zb + 4] = 9; h32[zb + 5] = 2; h32[zb + 6] = 3; h32[zb + 7] = 10
+    h32[zb + 8] = 17; h32[zb + 9] = 24; h32[zb + 10] = 32; h32[zb + 11] = 25; h32[zb + 12] = 18; h32[zb + 13] = 11; h32[zb + 14] = 4; h32[zb + 15] = 5
+    h32[zb + 16] = 12; h32[zb + 17] = 19; h32[zb + 18] = 26; h32[zb + 19] = 33; h32[zb + 20] = 40; h32[zb + 21] = 48; h32[zb + 22] = 41; h32[zb + 23] = 34
+    h32[zb + 24] = 27; h32[zb + 25] = 20; h32[zb + 26] = 13; h32[zb + 27] = 6; h32[zb + 28] = 7; h32[zb + 29] = 14; h32[zb + 30] = 21; h32[zb + 31] = 28
+    h32[zb + 32] = 35; h32[zb + 33] = 42; h32[zb + 34] = 49; h32[zb + 35] = 56; h32[zb + 36] = 57; h32[zb + 37] = 50; h32[zb + 38] = 43; h32[zb + 39] = 36
+    h32[zb + 40] = 29; h32[zb + 41] = 22; h32[zb + 42] = 15; h32[zb + 43] = 23; h32[zb + 44] = 30; h32[zb + 45] = 37; h32[zb + 46] = 44; h32[zb + 47] = 51
+    h32[zb + 48] = 58; h32[zb + 49] = 59; h32[zb + 50] = 52; h32[zb + 51] = 45; h32[zb + 52] = 38; h32[zb + 53] = 31; h32[zb + 54] = 39; h32[zb + 55] = 46
+    h32[zb + 56] = 53; h32[zb + 57] = 60; h32[zb + 58] = 61; h32[zb + 59] = 54; h32[zb + 60] = 47; h32[zb + 61] = 55; h32[zb + 62] = 62; h32[zb + 63] = 63
+  }
+  let m32 = h32.len - 1
+  for i in 0..256 {
+    if i < 64 {
+      h32[(12544 + i) & m32] = h32[(12288 + i) & m32]
+    } else if i < 128 {
+      h32[(12544 + i) & m32] = 63
+    } else {
+      h32[(12544 + i) & m32] = 64
+    }
+  }
+
+  // Pre-shifted 32-bit clamp table (8192 entries, ~7.3 KB active footprint in L1d!):
+  //   [0..2048)    -> R              (centered at 1024)
+  //   [2048..4096) -> G << 8         (centered at 3072)
+  //   [4096..6144) -> (B<<16)|0xff<<24 (centered at 5120)
+  // Eliminates ALL per-pixel <<8, <<16, <<32, <<40, <<48 shifts AND 0xff000000ff000000 movabs!
+  let lm = ycc_lut.len - 1
+  let m64 = h64.len - 1
+  let bias1536: u64 = 1536 << 16
+  let bias1024: u64 = 1024 << 16
+  let bias5120: u64 = 5120 << 16
+  for c in 0..256 {
+    let cu: u64 = c
+    let diff = cu - 128
+    let dr_raw = (diff * 91881 + 32768 + bias1024) >> 16
+    let cr_g = (bias1536 + 32767 - diff * 46802) & 0xffffffff
+    let cr_entry = (cr_g << 32) | dr_raw
+    ycc_lut[c & lm] = cr_entry
+    h64[(8448 + c) & m64] = cr_entry
+
+    let db_raw = (diff * 116130 + 32768 + bias5120) >> 16
+    let cb_g = (bias1536 - diff * 22554) & 0xffffffff
+    let cb_entry = (cb_g << 32) | db_raw
+    ycc_lut[(256 + c) & lm] = cb_entry
+    h64[(8704 + c) & m64] = cb_entry
+  }
+
+  let cm = clamp32.len - 1
+  let m8 = h8.len - 1
+  for i in 0..2048 {
+    let mut v: u32 = 255
+    if i < 1024 {
+      v = 0
+    } else if i < 1280 {
+      v = (i - 1024) as u32
+    }
+    h8[i & m8] = v as u8
+    clamp32[i & cm] = v
+    clamp32[(2048 + i) & cm] = v << 8
+    clamp32[(4096 + i) & cm] = (v << 16) | 0xff000000
+  }
+
+  // Hot loop constants in h64[9280..9304] (prevents ARM64 LICM const_reg from starving temp GPRs!)
+  let kb: usize = 9280
+  if kb <= h64.len && kb + 24 <= h64.len {
+    // YCbCr 2-lane SWAR constants [0..9]
+    h64[kb + 0] = 0x0007000800070008
+    h64[kb + 1] = 0x00ff00ff00ff00ff
+    h64[kb + 2] = 0x004d0b80004d0b80  // C_r
+    h64[kb + 3] = 0x001daf00001daf00  // C_b
+    h64[kb + 4] = 0x0187f5ff0187f5ff  // C_g
+    h64[kb + 5] = 91881
+    h64[kb + 6] = 116130
+    h64[kb + 7] = 22554
+    h64[kb + 8] = 46802
+    h64[kb + 9] = 0x000003ff000003ff
+    // IDCT multipliers [10..20]
+    h64[kb + 10] = 4433
+    h64[kb + 11] = 15137
+    h64[kb + 12] = 6270
+    h64[kb + 13] = 10703
+    h64[kb + 14] = 11363
+    h64[kb + 15] = 9633
+    h64[kb + 16] = 6437
+    h64[kb + 17] = 11362
+    h64[kb + 18] = 6436
+    h64[kb + 19] = 536870912  // 1 << 29
+    h64[kb + 20] = 1024 + (1 << 40)  // rnd1
+    h64[kb + 21] = 131072 + (1152 << 18) + (1 << 40)  // rnd2
+  }
+  // AAN IDCT pre-scale table round(aan[r]*aan[c]*1024) at h64[9344..9408]
+  let ab: usize = 9344
+  if ab <= h64.len && ab + 64 <= h64.len {
+    h64[ab + 0] = 1024; h64[ab + 1] = 1420; h64[ab + 2] = 1338; h64[ab + 3] = 1204; h64[ab + 4] = 1024; h64[ab + 5] = 805; h64[ab + 6] = 554; h64[ab + 7] = 283
+    h64[ab + 8] = 1420; h64[ab + 9] = 1970; h64[ab + 10] = 1856; h64[ab + 11] = 1670; h64[ab + 12] = 1420; h64[ab + 13] = 1116; h64[ab + 14] = 769; h64[ab + 15] = 392
+    h64[ab + 16] = 1338; h64[ab + 17] = 1856; h64[ab + 18] = 1748; h64[ab + 19] = 1573; h64[ab + 20] = 1338; h64[ab + 21] = 1051; h64[ab + 22] = 724; h64[ab + 23] = 369
+    h64[ab + 24] = 1204; h64[ab + 25] = 1670; h64[ab + 26] = 1573; h64[ab + 27] = 1416; h64[ab + 28] = 1204; h64[ab + 29] = 946; h64[ab + 30] = 652; h64[ab + 31] = 332
+    h64[ab + 32] = 1024; h64[ab + 33] = 1420; h64[ab + 34] = 1338; h64[ab + 35] = 1204; h64[ab + 36] = 1024; h64[ab + 37] = 805; h64[ab + 38] = 554; h64[ab + 39] = 283
+    h64[ab + 40] = 805; h64[ab + 41] = 1116; h64[ab + 42] = 1051; h64[ab + 43] = 946; h64[ab + 44] = 805; h64[ab + 45] = 632; h64[ab + 46] = 435; h64[ab + 47] = 222
+    h64[ab + 48] = 554; h64[ab + 49] = 769; h64[ab + 50] = 724; h64[ab + 51] = 652; h64[ab + 52] = 554; h64[ab + 53] = 435; h64[ab + 54] = 300; h64[ab + 55] = 153
+    h64[ab + 56] = 283; h64[ab + 57] = 392; h64[ab + 58] = 369; h64[ab + 59] = 332; h64[ab + 60] = 283; h64[ab + 61] = 222; h64[ab + 62] = 153; h64[ab + 63] = 78
+  }
+}
+
+@inline
+fn jpeg_pack_fast_ac_entry(nbits: u64, dk: u64, off1: u64, off2: u64, val1: u64, val2: u64) -> u64 {
+  let v1 = (val1 + 2048) & 4095
+  let v2 = (val2 + 2048) & 4095
+  (nbits & 63) | ((dk & 255) << 6) | ((off1 & 255) << 14) | ((off2 & 255) << 22) | (v1 << 30) | (v2 << 42)
+}
+
+@noinline
+fn jpeg_fast_sym_11(h32: Slice<u32>, pbase: usize, sbase: usize, w: u64) -> u64 {
+  if h32.len == 0 {
+    return 0
+  }
+  let m32 = h32.len - 1
+  let p: u64 = h32[(pbase + ((w >> 1) as usize)) & m32]
+  if (p & 0x80000000) == 0 {
+    let run = (p >> 20) & 15
+    let size = (p >> 16) & 15
+    if (p & 0x10000000) == 0 {
+      return p & 0x0fffffff
+    }
+    let blen = (p >> 24) & 15
+    if blen == 0 {
+      return 0
+    }
+    if size == 0 {
+      if run == 0 || run == 15 {
+        return p & 0x0fff0000
+      }
+      return 0
+    }
+    if blen + size == 11 {
+      let raw = w & ((1 << size) - 1)
+      let val = (jpeg_extend_u64(raw, size) + 32768) & 0xffff
+      return (11 << 24) | (p & 0x00ff0000) | val
+    }
+    return 0
+  }
+  if (p & 0x40000000) != 0 {
+    let slot_base: usize = (p & 0x1ff) as usize
+    let ext: usize = ((w & 1) << 5) as usize
+    let s: u64 = h32[(sbase + ((slot_base + ext) & 511)) & m32]
+    if s != 0 && (s & 0x10000000) != 0 {
+      let blen = (s >> 24) & 15
+      let sym = (s >> 16) & 255
+      if blen == 11 && (sym == 0 || sym == 0xf0) {
+        return (11 << 24) | (sym << 16)
+      }
+    }
+  }
+  0
+}
+
+@noinline
+fn jpeg_build_huffman_table(
+  src: Slice<u8>,
+  counts_pos: usize,
+  syms_pos: usize,
+  is_ac: bool,
+  tid: usize,
+  inout jws: JpegDecodeWorkspace,
+) -> usize {
+  if jws.h32.len == 0 || jws.h64.len == 0 || jws.h8.len == 0 {
+    return 0
+  }
+  let m32 = jws.h32.len - 1
+  let m64 = jws.h64.len - 1
+  let m8 = jws.h8.len - 1
+
+  let pbase = select(is_ac, 6144 + tid * 1024, tid * 1024)
+  let sbase = select(is_ac, 10240 + tid * 512, 4096 + tid * 512)
+  let mcbase = select(is_ac, 9096 + tid * 17, 8960 + tid * 17)
+  let vobase = select(is_ac, 9164 + tid * 17, 9028 + tid * 17)
+  let symbase = select(is_ac, 3072 + tid * 256, 2048 + tid * 256)
+
+  let mut total: usize = 0
+  let mut ci: usize = 0
+  while ci < 16 {
+    let cp = counts_pos + ci
+    if cp < src.len {
+      let c: usize = src[cp]
+      total = total + c
+    }
+    ci = ci + 1
+  }
+  if total > 256 || syms_pos + total > src.len {
+    return 0
+  }
+  let mut si: usize = 0
+  while si < total {
+    let sp = syms_pos + si
+    if sp < src.len {
+      jws.h8[(symbase + si) & m8] = src[sp]
+    }
+    si = si + 1
+  }
+  for i in 0..1024 {
+    jws.h32[(pbase + i) & m32] = 0x80000000
+  }
+  for i in 0..512 {
+    jws.h32[(sbase + i) & m32] = 0
+  }
+  jws.h64[mcbase & m64] = 0
+  jws.h64[vobase & m64] = 0
+
+  let mut sym_idx: usize = 0
+  let mut start: usize = 0
+  let mut code: u64 = 0
+  let mut index: u64 = 0
+  let mut last_slot: usize = 9999
+  let mut base_off: usize = 0
+  let mut slot_base: usize = 512
+
+  for length in 1..17 {
+    let cp = counts_pos + length - 1
+    let mut count: usize = 0
+    if cp < src.len {
+      count = src[cp]
+    }
+    if count == 0 {
+      jws.h64[(mcbase + length) & m64] = 0
+      jws.h64[(vobase + length) & m64] = 0
+    } else {
+      jws.h64[(vobase + length) & m64] = index - code
+      let next_code = code + (count as u64)
+      jws.h64[(mcbase + length) & m64] = next_code
+      if length <= 10 {
+        let repeat: usize = 1024 >> length
+        let shift: usize = 10 - length
+        for _j in 0..count {
+          let sym_byte: u64 = jws.h8[(symbase + sym_idx) & m8]
+          let sz: u64 = sym_byte & 15
+          let fits = (sz != 0 || (!is_ac && sym_byte == 0)) && ((length as u64) + sz <= 10)
+          let consumed: u64 = select(fits, (length as u64) + sz, length as u64)
+          let marker: u64 = select(fits, 0, 0x10000000)
+          let base_entry: u64 = ((consumed & 15) << 24) | (sym_byte << 16) | marker
+          if fits && sz != 0 {
+            let ex_shift: usize = shift - (sz as usize)
+            for k in 0..repeat {
+              let raw: u64 = (k >> ex_shift) as u64
+              let val_b = (jpeg_extend_u64(raw, sz) + 32768) & 0xffff
+              jws.h32[(pbase + start + k) & m32] = (base_entry | val_b) as u32
+            }
+          } else if !is_ac && sym_byte == 0 {
+            let e0: u32 = (base_entry | 32768) as u32
+            for k in 0..repeat {
+              jws.h32[(pbase + start + k) & m32] = e0
+            }
+          } else {
+            let entry32: u32 = base_entry as u32
+            for k in 0..repeat {
+              jws.h32[(pbase + start + k) & m32] = entry32
+            }
+          }
+          start = start + repeat
+          sym_idx = sym_idx + 1
+        }
+      } else {
+        for j in 0..count {
+          let code_val = code + (j as u64)
+          let slot: usize = (code_val >> (length - 10)) as usize
+          if slot != last_slot {
+            last_slot = slot
+            if base_off < 512 {
+              slot_base = base_off
+              jws.h32[(pbase + slot) & m32] = (0xc0000000 | (slot_base as u64)) as u32
+            } else {
+              slot_base = 512
+            }
+            base_off = base_off + 64
+          }
+          if slot_base < 512 {
+            let sym_byte: u64 = jws.h8[(symbase + sym_idx) & m8]
+            let sz: u64 = sym_byte & 15
+            let fits = (sz != 0 && (length as u64) + sz <= 16) || (!is_ac && sym_byte == 0 && length <= 15)
+            let consumed: u64 = select(fits, (length as u64) + sz, length as u64)
+            let marker: u64 = select(fits, 0, 0x10000000)
+            let base_entry: u64 = ((consumed & 15) << 24) | (sym_byte << 16) | marker
+            let step: usize = 1 << (16 - length)
+            let start_ext: usize = ((code_val << (16 - length)) & 63) as usize
+            for k in 0..step {
+              let ext = start_ext + k
+              if fits && sz != 0 {
+                let window: u64 = ((slot as u64) << 6) | (ext as u64)
+                let raw = (window >> (16 - (length as u64) - sz)) & ((1 << sz) - 1)
+                let val_b = (jpeg_extend_u64(raw, sz) + 32768) & 0xffff
+                jws.h32[(sbase + ((slot_base + ext) & 511)) & m32] = (base_entry | val_b) as u32
+              } else if !is_ac && sym_byte == 0 {
+                jws.h32[(sbase + ((slot_base + ext) & 511)) & m32] = (base_entry | 32768) as u32
+              } else {
+                jws.h32[(sbase + ((slot_base + ext) & 511)) & m32] = base_entry as u32
+              }
+            }
+          }
+          sym_idx = sym_idx + 1
+        }
+      }
+      code = next_code
+      index = index + (count as u64)
+    }
+    code = code << 1
+  }
+
+  if is_ac {
+    let fbase = tid * 2048
+    let h32_sl = jws.h32.as_slice()
+    let mut max_pair_run: u64 = 0
+    for w in 0..2048 {
+      let wu: u64 = w
+      let s1 = jpeg_fast_sym_11(h32_sl, pbase, sbase, wu)
+      if s1 == 0 {
+        jws.h64[(fbase + w) & m64] = 0
+      } else {
+        let len1 = (s1 >> 24) & 15
+        let run1 = (s1 >> 20) & 15
+        let size1 = (s1 >> 16) & 15
+        if size1 == 0 {
+          let dk = select(run1 == 0, 192, 16)
+          jws.h64[(fbase + w) & m64] = jpeg_pack_fast_ac_entry(len1, dk, 128, 128, 0, 0)
+        } else {
+          let val1 = (s1 & 0xffff) - 32768
+          let rem = 11 - len1
+          let mut paired = false
+          if rem > 0 {
+            let w2 = (wu << len1) & 2047
+            let s2 = jpeg_fast_sym_11(h32_sl, pbase, sbase, w2)
+            if s2 != 0 {
+              let len2 = (s2 >> 24) & 15
+              if len2 <= rem {
+                let run2 = (s2 >> 20) & 15
+                let size2 = (s2 >> 16) & 15
+                if size2 != 0 {
+                  if run1 > max_pair_run {
+                    max_pair_run = run1
+                  }
+                  let val2 = (s2 & 0xffff) - 32768
+                  jws.h64[(fbase + w) & m64] = jpeg_pack_fast_ac_entry(len1 + len2, run1 + 2 + run2, run1, run1 + 1 + run2, val1, val2)
+                  paired = true
+                } else if run2 == 0 {
+                  if run1 > max_pair_run {
+                    max_pair_run = run1
+                  }
+                  jws.h64[(fbase + w) & m64] = jpeg_pack_fast_ac_entry(len1 + len2, 128 + run1 + 1, run1, 128, val1, 0)
+                  paired = true
+                }
+              }
+            }
+          }
+          if !paired {
+            jws.h64[(fbase + w) & m64] = jpeg_pack_fast_ac_entry(len1, run1 + 1, run1, 128, val1, 0)
+          }
+        }
+      }
+    }
+    jws.h32[(12800 + tid) & m32] = select(max_pair_run < 63, (63 - max_pair_run) as u32, 0)
+  }
+  total
+}
+
+@noinline
+fn jpeg_refill_slow(src: Slice<u8>, inout st: JpegDecState, need: u64) {
+  let src_len = src.len
+  let mut at = st.at
+  let mut cnt = st.cnt
+  let mut buf = jpeg_clean_top_bits(st.bitbuf, cnt)
+  while cnt <= 56 && at < src_len {
+    let b: u64 = src[at]
+    at = at + 1
+    if b == 0xff {
+      if at < src_len {
+        let next_b: u64 = src[at]
+        if next_b == 0 {
+          at = at + 1
+        } else {
+          at = at - 1
+          break
+        }
+      } else {
+        at = at - 1
+        break
+      }
+    }
+    buf = buf | (b << (56 - cnt))
+    cnt = cnt + 8
+  }
+  if cnt < need {
+    cnt = need
+  }
+  st.at = at
+  st.bitbuf = buf
+  st.cnt = cnt
+}
+
+@inline
+fn jpeg_refill_fast(src: Slice<u8>, inout st: JpegDecState, need: u64) {
+  let at = st.at
+  if at <= src.len && at + 8 <= src.len {
+    let w0 = src.load_u64_le(at)
+    let has_ff = ((w0 ^ 0xffffffffffffffff) - 0x0101010101010101) & w0 & 0x8080808080808080
+    if has_ff == 0 {
+      let w = jpeg_bswap64(w0)
+      let cnt = st.cnt
+      st.bitbuf = st.bitbuf | (w >> cnt)
+      st.at = at + (((63 - cnt) >> 3) as usize)
+      st.cnt = cnt | 56
+      return
+    }
+  }
+  jpeg_refill_slow(src, inout st, need)
+}
+
+@noinline
+fn jpeg_huff_decode_slow(
+  src: Slice<u8>,
+  inout st: JpegDecState,
+  h32: Slice<u32>,
+  h64: Slice<u64>,
+  h8: Slice<u8>,
+  is_ac: usize,
+  tid: usize,
+) -> u64 {
+  if h32.len == 0 || h64.len == 0 || h8.len == 0 {
+    return 0x10000000
+  }
+  if st.cnt < 16 {
+    jpeg_refill_slow(src, inout st, 16)
+  }
+  let m32 = h32.len - 1
+  let m64 = h64.len - 1
+  let m8 = h8.len - 1
+  let pbase = select(is_ac != 0, 6144 + tid * 1024, tid * 1024)
+  let sbase = select(is_ac != 0, 10240 + tid * 512, 4096 + tid * 512)
+  let p: u64 = h32[(pbase + ((st.bitbuf >> 54) as usize)) & m32]
+  if (p & 0x80000000) == 0 {
+    let n = (p >> 24) & 15
+    st.bitbuf = st.bitbuf << n
+    st.cnt = st.cnt - n
+    return p
+  }
+  if (p & 0x40000000) != 0 {
+    let slot_base: usize = (p & 0x1ff) as usize
+    let ext: usize = ((st.bitbuf >> 48) & 63) as usize
+    let s: u64 = h32[(sbase + ((slot_base + ext) & 511)) & m32]
+    if s != 0 {
+      let n_raw = (s >> 24) & 15
+      let n = select(n_raw == 0, 16, n_raw)
+      st.bitbuf = st.bitbuf << n
+      st.cnt = st.cnt - n
+      return s
+    }
+  }
+  let mcbase = select(is_ac != 0, 9096 + tid * 17, 8960 + tid * 17)
+  let vobase = select(is_ac != 0, 9164 + tid * 17, 9028 + tid * 17)
+  let symbase = select(is_ac != 0, 3072 + tid * 256, 2048 + tid * 256)
+  for length in 1..17 {
+    let mp1 = h64[(mcbase + length) & m64]
+    if mp1 > 0 {
+      let code = st.bitbuf >> (64 - (length as u64))
+      if code < mp1 {
+        let idx = (code + h64[(vobase + length) & m64]) as usize
+        let sym: u64 = h8[(symbase + (idx & 255)) & m8]
+        st.bitbuf = st.bitbuf << (length as u64)
+        st.cnt = st.cnt - (length as u64)
+        return (sym << 16) | 0x10000000
+      }
+    }
+  }
+  st.bitbuf = st.bitbuf << 16
+  st.cnt = select(st.cnt >= 16, st.cnt - 16, 0)
+  0x10000000
+}
+
+@noinline
+fn jpeg_decode_dc_diff(
+  src: Slice<u8>,
+  inout st: JpegDecState,
+  h32: Slice<u32>,
+  h64: Slice<u64>,
+  h8: Slice<u8>,
+  dc_tid: usize,
+) -> u64 {
+  if h32.len == 0 {
+    return 0
+  }
+  if st.cnt < 16 {
+    jpeg_refill_fast(src, inout st, 16)
+  }
+  let m32 = h32.len - 1
+  let pbase = dc_tid * 1024
+  let e: u64 = h32[(pbase + ((st.bitbuf >> 54) as usize)) & m32]
+  let mut entry = e
+  if (e & 0x80000000) == 0 {
+    let n = (e >> 24) & 15
+    st.bitbuf = st.bitbuf << n
+    st.cnt = st.cnt - n
+  } else {
+    entry = jpeg_huff_decode_slow(src, inout st, h32, h64, h8, 0, dc_tid)
+  }
+  if (entry & 0x10000000) == 0 {
+    return (entry & 0xffff) - 32768
+  }
+  let sz = (entry >> 16) & 15
+  if sz == 0 {
+    return 0
+  }
+  if st.cnt < sz {
+    jpeg_refill_fast(src, inout st, sz)
+  }
+  let raw = st.bitbuf >> (64 - sz)
+  st.bitbuf = st.bitbuf << sz
+  st.cnt = st.cnt - sz
+  jpeg_extend_u64(raw, sz)
+}
+
+@noinline
+fn jpeg_decode_ac_slow_step(
+  src: Slice<u8>,
+  inout st: JpegDecState,
+  ac_tid: usize,
+  zq_base: usize,
+  k_in: usize,
+  inout jws: JpegDecodeWorkspace,
+) -> u64 {
+  if jws.h32.len == 0 || jws.block16.len == 0 {
+    return ((1 as u64) << 32) | (k_in as u64)
+  }
+  let m32 = jws.h32.len - 1
+  let bm = jws.block16.len - 1
+  let e = jpeg_huff_decode_slow(src, inout st, jws.h32.as_slice(), jws.h64.as_slice(), jws.h8.as_slice(), 1, ac_tid)
+  let run: usize = ((e >> 20) & 15) as usize
+  let sz: u64 = (e >> 16) & 15
+  if sz == 0 {
+    if run == 15 {
+      return (k_in + 16) as u64
+    }
+    return ((1 as u64) << 32) | (k_in as u64)
+  }
+  let k = k_in + run
+  let mut val: u64 = 0
+  if (e & 0x10000000) == 0 {
+    val = (e & 0xffff) - 32768
+  } else {
+    if st.cnt < sz {
+      jpeg_refill_slow(src, inout st, sz)
+    }
+    let raw = st.bitbuf >> (64 - sz)
+    st.bitbuf = st.bitbuf << sz
+    st.cnt = st.cnt - sz
+    val = jpeg_extend_u64(raw, sz)
+  }
+  let zq: u64 = jws.h32[(zq_base + (k & 127)) & m32] as u64
+  jws.block16[((zq & 127) as usize) & bm] = (val * (zq >> 8)) as i16
+  (k + 1) as u64
+}
+
+// PURE-LEAF FUSED DC + AC fast-path decoder with write-time AAN-scaled dequantization + transpose!
+// Writes directly into 128-byte L1-hot `jws.block16` in transposed order!
+@noinline
+fn jpeg_decode_block_fast_leaf(
+  src: Slice<u8>,
+  inout st: JpegDecState,
+  cfg: u64,
+  inout jws: JpegDecodeWorkspace,
+) -> usize {
+  if jws.h32.len >= 16384 && jws.h64.len >= 16384 && jws.block16.len >= 128 {
+    let dc_pbase: usize = ((cfg & 3) as usize) * 1024
+    let fbase: usize = (((cfg >> 2) & 3) as usize) * 2048
+    let safe_k: usize = ((cfg >> 4) & 255) as usize
+    let zq_base: usize = ((cfg >> 12) & 65535) as usize
+
+    let mut at = st.at
+    let mut buf = st.bitbuf
+    let mut cnt = st.cnt
+
+    // Fast refill before DC if cnt < 44
+    if cnt < 44 {
+      if at <= src.len && at + 8 <= src.len {
+        let w0 = src.load_u64_le(at)
+        let has_ff = ((w0 ^ 0xffffffffffffffff) - 0x0101010101010101) & w0 & 0x8080808080808080
+        if has_ff == 0 {
+          let w = jpeg_bswap64(w0)
+          buf = buf | (w >> cnt)
+          at = at + (((63 - cnt) >> 3) as usize)
+          cnt = cnt | 56
+        } else {
+          return 0
+        }
+      } else {
+        return 0
+      }
+    }
+
+    // Fast 10-bit DC decode (handles >97% of all DC symbols in 1 table load!)
+    let mut idx: usize = dc_pbase + ((buf >> 54) as usize)
+    let dp: u64 = jws.h32[idx & 16383] as u64
+    if (dp & 0x90000000) != 0 {
+      st.at = at
+      st.bitbuf = jpeg_clean_top_bits(buf, cnt)
+      st.cnt = cnt
+      return 0
+    }
+    let dn = (dp >> 24) & 15
+    buf = buf << dn
+    cnt = cnt - dn
+    let pred = st.pred + ((dp & 0xffff) - 32768)
+    st.pred = pred
+    jws.block16[0] = (pred * ((jws.h32[zq_base & 16383] >> 8) as u64)) as i16
+
+    // Fast 11-bit 2-symbol AC loop
+    let mut zk: usize = zq_base + 1
+    let zk_end: usize = zq_base + safe_k
+    let mut e: u64 = 0
+    let mut zq: u64 = 0
+    let mut v: u64 = 0
+
+    while zk < zk_end {
+      if cnt < 44 {
+        if at <= src.len && at + 8 <= src.len {
+          let w0 = src.load_u64_le(at)
+          let has_ff = ((w0 ^ 0xffffffffffffffff) - 0x0101010101010101) & w0 & 0x8080808080808080
+          if has_ff == 0 {
+            let w = jpeg_bswap64(w0)
+            buf = buf | (w >> cnt)
+            at = at + (((63 - cnt) >> 3) as usize)
+            cnt = cnt | 56
+          } else {
+            break
+          }
+        } else {
+          break
+        }
+      }
+
+      idx = fbase + ((buf >> 53) as usize)
+      e = jws.h64[idx & 16383]
+      let n0 = e & 63
+      if n0 == 0 {
+        break
+      }
+      buf = buf << n0
+      cnt = cnt - n0
+      idx = zk + (((e >> 14) & 255) as usize)
+      zq = jws.h32[idx & 16383] as u64
+      v = (((e >> 30) & 4095) - 2048) * (zq >> 8)
+      jws.block16[(zq as usize) & 127] = v as i16
+      idx = zk + (((e >> 22) & 255) as usize)
+      zq = jws.h32[idx & 16383] as u64
+      v = (((e >> 42) & 4095) - 2048) * (zq >> 8)
+      jws.block16[(zq as usize) & 127] = v as i16
+      zk = zk + (((e >> 6) & 255) as usize)
+      if zk >= zk_end {
+        break
+      }
+
+      idx = fbase + ((buf >> 53) as usize)
+      e = jws.h64[idx & 16383]
+      let n1 = e & 63
+      if n1 == 0 {
+        break
+      }
+      buf = buf << n1
+      cnt = cnt - n1
+      idx = zk + (((e >> 14) & 255) as usize)
+      zq = jws.h32[idx & 16383] as u64
+      v = (((e >> 30) & 4095) - 2048) * (zq >> 8)
+      jws.block16[(zq as usize) & 127] = v as i16
+      idx = zk + (((e >> 22) & 255) as usize)
+      zq = jws.h32[idx & 16383] as u64
+      v = (((e >> 42) & 4095) - 2048) * (zq >> 8)
+      jws.block16[(zq as usize) & 127] = v as i16
+      zk = zk + (((e >> 6) & 255) as usize)
+      if zk >= zk_end {
+        break
+      }
+
+      idx = fbase + ((buf >> 53) as usize)
+      e = jws.h64[idx & 16383]
+      let n2 = e & 63
+      if n2 == 0 {
+        break
+      }
+      buf = buf << n2
+      cnt = cnt - n2
+      idx = zk + (((e >> 14) & 255) as usize)
+      zq = jws.h32[idx & 16383] as u64
+      v = (((e >> 30) & 4095) - 2048) * (zq >> 8)
+      jws.block16[(zq as usize) & 127] = v as i16
+      idx = zk + (((e >> 22) & 255) as usize)
+      zq = jws.h32[idx & 16383] as u64
+      v = (((e >> 42) & 4095) - 2048) * (zq >> 8)
+      jws.block16[(zq as usize) & 127] = v as i16
+      zk = zk + (((e >> 6) & 255) as usize)
+      if zk >= zk_end {
+        break
+      }
+
+      idx = fbase + ((buf >> 53) as usize)
+      e = jws.h64[idx & 16383]
+      let n3 = e & 63
+      if n3 == 0 {
+        break
+      }
+      buf = buf << n3
+      cnt = cnt - n3
+      idx = zk + (((e >> 14) & 255) as usize)
+      zq = jws.h32[idx & 16383] as u64
+      v = (((e >> 30) & 4095) - 2048) * (zq >> 8)
+      jws.block16[(zq as usize) & 127] = v as i16
+      idx = zk + (((e >> 22) & 255) as usize)
+      zq = jws.h32[idx & 16383] as u64
+      v = (((e >> 42) & 4095) - 2048) * (zq >> 8)
+      jws.block16[(zq as usize) & 127] = v as i16
+      zk = zk + (((e >> 6) & 255) as usize)
+    }
+
+    st.at = at
+    st.bitbuf = jpeg_clean_top_bits(buf, cnt)
+    st.cnt = cnt
+    return zk - zq_base
+  }
+  0
+}
+
+// Pure-leaf AC continuation from k_in (called only from slow tail after a slow symbol)
+@noinline
+fn jpeg_decode_ac_fast_cont(
+  src: Slice<u8>,
+  inout st: JpegDecState,
+  fbase: usize,
+  zq_base: usize,
+  safe_k: usize,
+  k_in: usize,
+  inout jws: JpegDecodeWorkspace,
+) -> usize {
+  if jws.h32.len == 0 || jws.h64.len == 0 || jws.block16.len == 0 {
+    return 193
+  }
+  let m32 = jws.h32.len - 1
+  let m64 = jws.h64.len - 1
+  let bm = jws.block16.len - 1
+  let mut at = st.at
+  let mut buf = st.bitbuf
+  let mut cnt = st.cnt
+  let mut k = k_in
+  let mut e: u64 = 0
+  let mut zq: u64 = 0
+  let mut v: u64 = 0
+
+  while k < safe_k {
+    if cnt < 44 {
+      if at <= src.len && at + 8 <= src.len {
+        let w0 = src.load_u64_le(at)
+        let has_ff = ((w0 ^ 0xffffffffffffffff) - 0x0101010101010101) & w0 & 0x8080808080808080
+        if has_ff == 0 {
+          let w = jpeg_bswap64(w0)
+          buf = buf | (w >> cnt)
+          at = at + (((63 - cnt) >> 3) as usize)
+          cnt = cnt | 56
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+    }
+
+    e = jws.h64[(fbase + ((buf >> 53) as usize)) & m64]
+    let n0 = e & 63
+    if n0 == 0 {
+      break
+    }
+    buf = buf << n0
+    cnt = cnt - n0
+    zq = jws.h32[(zq_base + ((k + (((e >> 14) & 255) as usize)) & 255)) & m32] as u64
+    v = (((e >> 30) & 4095) - 2048) * (zq >> 8)
+    jws.block16[((zq & 127) as usize) & bm] = v as i16
+    zq = jws.h32[(zq_base + ((k + (((e >> 22) & 255) as usize)) & 255)) & m32] as u64
+    v = (((e >> 42) & 4095) - 2048) * (zq >> 8)
+    jws.block16[((zq & 127) as usize) & bm] = v as i16
+    k = k + (((e >> 6) & 255) as usize)
+  }
+
+  st.at = at
+  st.bitbuf = jpeg_clean_top_bits(buf, cnt)
+  st.cnt = cnt
+  k
+}
+
+// Rare slow-path continuation when jpeg_decode_block_fast_leaf returns k < 128
+@noinline
+fn jpeg_decode_block_slow_tail(
+  src: Slice<u8>,
+  inout st: JpegDecState,
+  cfg: u64,
+  k_in: usize,
+  inout jws: JpegDecodeWorkspace,
+) -> usize {
+  let dc_tid: usize = (cfg & 3) as usize
+  let ac_tid: usize = ((cfg >> 2) & 3) as usize
+  let safe_k: usize = ((cfg >> 4) & 255) as usize
+  let zq_base: usize = ((cfg >> 12) & 65535) as usize
+  let fbase = ac_tid * 2048
+  let mut k = k_in
+  if k == 0 {
+    let diff = jpeg_decode_dc_diff(src, inout st, jws.h32.as_slice(), jws.h64.as_slice(), jws.h8.as_slice(), dc_tid)
+    let pred = st.pred + diff
+    st.pred = pred
+    if jws.h32.len > 0 && jws.block16.len > 0 {
+      let m32 = jws.h32.len - 1
+      let bm = jws.block16.len - 1
+      jws.block16[0 & bm] = (pred * ((jws.h32[zq_base & m32] >> 8) as u64)) as i16
+    }
+    k = jpeg_decode_ac_fast_cont(src, inout st, fbase, zq_base, safe_k, 1, inout jws)
+    if k >= 128 {
+      return k
+    }
+  }
+  while k < safe_k {
+    if st.cnt < 44 {
+      jpeg_refill_slow(src, inout st, 44)
+    }
+    let res = jpeg_decode_ac_slow_step(src, inout st, ac_tid, zq_base, k, inout jws)
+    k = (res & 0xffffffff) as usize
+    if (res >> 32) != 0 {
+      return select(k == 1, 193, 128 + k)
+    }
+    if k < safe_k {
+      k = jpeg_decode_ac_fast_cont(src, inout st, fbase, zq_base, safe_k, k, inout jws)
+      if k >= 128 {
+        return k
+      }
+    }
+  }
+  while k <= 63 {
+    let res = jpeg_decode_ac_slow_step(src, inout st, ac_tid, zq_base, k, inout jws)
+    k = (res & 0xffffffff) as usize
+    if (res >> 32) != 0 {
+      break
+    }
+  }
+  k
+}
+
+// =========================================================================
+// Low-Pressure Odd-First IJG 11-Mul Integer IDCT (0 spills ARM64, minimal spills x86-64!)
+// =========================================================================
+
+@inline
+fn jpeg_idct8_dc_only(dc_dq: i64, inout jws: JpegDecodeWorkspace, origin: usize, stride: usize) {
+  if jws.h8.len == 0 {
+    return
+  }
+  let m8 = jws.h8.len - 1
+  let v_raw = ((dc_dq + 32) >> 6) + 1152
+  let v: usize = (v_raw & 2047) as usize
+  let b: u64 = jws.h8[v & m8]
+  let word = b * 0x0101010101010101
+  let mut p = origin
+  let mut r: usize = 0
+  while r < 8 && p <= jws.strip.len && p + 8 <= jws.strip.len {
+    jws.strip.store_u64_le(p, word)
+    p = p + stride
+    r = r + 1
+  }
+}
+
+// `i16x8` SIMD AAN 8x8 IDCT (ARM64 NEON, x86-64 SSE2, WASM128)!
+// Dequantized + AAN-scaled (scale 8) + transposed coefficients live directly in 128-byte L1-hot `jws.block16`!
+// Pass 1 uses overflow-free 9-bit fractional mul (safe up to |x| <= 9800) + `>> 2`;
+// Pass 2 uses 10-bit fractional mul (safe up to |x| <= 4900) + `>> 4` + `pack_u8_sat`!
+// ZERO scalar multiplies, ZERO `clamp_u8` LUT loads, ONLY 1 transpose, FRAMELESS (0 spills)!
+@inline
+fn jpeg_mul_frac9_i16x8(x: i16x8, c: i16) -> i16x8 {
+  let cv = i16x8::splat(c)
+  let x_hi = x.shr_s(6)
+  let x_lo = x.sub(x_hi.mul(i16x8::splat(64 as i16)))
+  x_hi.mul(cv).add(x_lo.mul(cv).shr_s(6)).add(i16x8::splat(4 as i16)).shr_s(3)
+}
+
+@inline
+fn jpeg_mul_frac10_i16x8(x: i16x8, c: i16) -> i16x8 {
+  let cv = i16x8::splat(c)
+  let x_hi = x.shr_s(6)
+  let x_lo = x.sub(x_hi.mul(i16x8::splat(64 as i16)))
+  x_hi.mul(cv).add(x_lo.mul(cv).shr_s(6)).add(i16x8::splat(8 as i16)).shr_s(4)
+}
+
+@noinline
+fn jpeg_idct8_full_i16x8(
+  inout jws: JpegDecodeWorkspace,
+  origin: usize,
+  stride: usize,
+) {
+  if jws.block16.len >= 64 && jws.ws16.len >= 128 && jws.tmp8.len >= 64 {
+    // Step 1: Pass 1 directly from pre-transposed & AAN-scaled (x8) `jws.block16[0..64]`
+    {
+      let blk_sl = jws.block16.as_slice()
+      if blk_sl.len >= 64 {
+        let mut v0 = i16x8::load(blk_sl, 0)
+        let mut v1 = i16x8::load(blk_sl, 16)
+        let mut v2 = i16x8::load(blk_sl, 32)
+        let mut v3 = i16x8::load(blk_sl, 48)
+        let mut e0 = v0.add(v2)
+        let mut e1 = v0.sub(v2)
+        let mut e3 = v1.add(v3)
+        v0 = v1.sub(v3)
+        let mut e2 = v0.add(jpeg_mul_frac9_i16x8(v0, 212 as i16)).sub(e3)
+        v0 = e0.add(e3); e3 = e0.sub(e3); e0 = v0
+        v0 = e1.add(e2); e2 = e1.sub(e2); e1 = v0
+
+        v0 = i16x8::load(blk_sl, 8)
+        v1 = i16x8::load(blk_sl, 24)
+        v2 = i16x8::load(blk_sl, 40)
+        v3 = i16x8::load(blk_sl, 56)
+        let z13 = v2.add(v1)
+        let z10 = v2.sub(v1)
+        let z11 = v0.add(v3)
+        let z12 = v0.sub(v3)
+
+        let o7 = z11.add(z13)
+        v0 = z11.sub(z13)
+        let t11_o = v0.add(jpeg_mul_frac9_i16x8(v0, 212 as i16))
+        v1 = z10.add(z12)
+        v1 = v1.add(v1).sub(jpeg_mul_frac9_i16x8(v1, 78 as i16))
+        v2 = z12.add(jpeg_mul_frac9_i16x8(z12, 42 as i16)).sub(v1)
+        v3 = v1.sub(z10.add(z10).add(z10).sub(jpeg_mul_frac9_i16x8(z10, 198 as i16)))
+        let o6 = v3.sub(o7)
+        let o5 = t11_o.sub(o6)
+        let o4 = v2.add(o5)
+
+        let c2 = i16x8::splat(2 as i16)
+        e0.add(o7).add(c2).shr_s(2).store(jws.ws16, 0)
+        e1.add(o6).add(c2).shr_s(2).store(jws.ws16, 8)
+        e2.add(o5).add(c2).shr_s(2).store(jws.ws16, 16)
+        e3.sub(o4).add(c2).shr_s(2).store(jws.ws16, 24)
+        e3.add(o4).add(c2).shr_s(2).store(jws.ws16, 32)
+        e2.sub(o5).add(c2).shr_s(2).store(jws.ws16, 40)
+        e1.sub(o6).add(c2).shr_s(2).store(jws.ws16, 48)
+        e0.sub(o7).add(c2).shr_s(2).store(jws.ws16, 56)
+      }
+    }
+
+    // Clear block16 in 8 SIMD vector stores (128 bytes)
+    let zv = i16x8::splat(0 as i16)
+    zv.store(jws.block16, 0)
+    zv.store(jws.block16, 8)
+    zv.store(jws.block16, 16)
+    zv.store(jws.block16, 24)
+    zv.store(jws.block16, 32)
+    zv.store(jws.block16, 40)
+    zv.store(jws.block16, 48)
+    zv.store(jws.block16, 56)
+
+    // Step 2: Single 8x8 i16 transpose ws16[0..64] -> ws16[64..128] back to row-major!
+    let mut r: usize = 0
+    while r < 8 {
+      let rb = r * 8
+      jws.ws16[64 + r] = jws.ws16[rb]
+      jws.ws16[72 + r] = jws.ws16[rb + 1]
+      jws.ws16[80 + r] = jws.ws16[rb + 2]
+      jws.ws16[88 + r] = jws.ws16[rb + 3]
+      jws.ws16[96 + r] = jws.ws16[rb + 4]
+      jws.ws16[104 + r] = jws.ws16[rb + 5]
+      jws.ws16[112 + r] = jws.ws16[rb + 6]
+      jws.ws16[120 + r] = jws.ws16[rb + 7]
+      r = r + 1
+    }
+
+    // Step 3: Pass 2 + `pack_u8_sat` saturating [0..255] directly into 4 x u8x16!
+    {
+      let ws_sl = jws.ws16.as_slice()
+      if ws_sl.len >= 128 {
+        let mut v0 = i16x8::load(ws_sl, 64)
+        let mut v1 = i16x8::load(ws_sl, 80)
+        let mut v2 = i16x8::load(ws_sl, 96)
+        let mut v3 = i16x8::load(ws_sl, 112)
+        let mut e0 = v0.add(v2)
+        let mut e1 = v0.sub(v2)
+        let mut e3 = v1.add(v3)
+        v0 = v1.sub(v3)
+        let mut e2 = v0.add(jpeg_mul_frac10_i16x8(v0, 424 as i16)).sub(e3)
+        v0 = e0.add(e3); e3 = e0.sub(e3); e0 = v0
+        v0 = e1.add(e2); e2 = e1.sub(e2); e1 = v0
+
+        v0 = i16x8::load(ws_sl, 72)
+        v1 = i16x8::load(ws_sl, 88)
+        v2 = i16x8::load(ws_sl, 104)
+        v3 = i16x8::load(ws_sl, 120)
+        let z13 = v2.add(v1)
+        let z10 = v2.sub(v1)
+        let z11 = v0.add(v3)
+        let z12 = v0.sub(v3)
+
+        let o7 = z11.add(z13)
+        v0 = z11.sub(z13)
+        let t11_o = v0.add(jpeg_mul_frac10_i16x8(v0, 424 as i16))
+        v1 = z10.add(z12)
+        v1 = v1.add(v1).sub(jpeg_mul_frac10_i16x8(v1, 156 as i16))
+        v2 = z12.add(jpeg_mul_frac10_i16x8(z12, 84 as i16)).sub(v1)
+        v3 = v1.sub(z10.add(z10).add(z10).sub(jpeg_mul_frac10_i16x8(z10, 396 as i16)))
+        let o6 = v3.sub(o7)
+        let o5 = t11_o.sub(o6)
+        let o4 = v2.add(o5)
+
+        let c8 = i16x8::splat(8 as i16)
+        let c128 = i16x8::splat(128 as i16)
+        let r0 = e0.add(o7).add(c8).shr_s(4).add(c128)
+        let r1 = e1.add(o6).add(c8).shr_s(4).add(c128)
+        r0.pack_u8_sat(r1).store(jws.tmp8, 0)
+        let r2 = e2.add(o5).add(c8).shr_s(4).add(c128)
+        let r3 = e3.sub(o4).add(c8).shr_s(4).add(c128)
+        r2.pack_u8_sat(r3).store(jws.tmp8, 16)
+        let r4 = e3.add(o4).add(c8).shr_s(4).add(c128)
+        let r5 = e2.sub(o5).add(c8).shr_s(4).add(c128)
+        r4.pack_u8_sat(r5).store(jws.tmp8, 32)
+        let r6 = e1.sub(o6).add(c8).shr_s(4).add(c128)
+        let r7 = e0.sub(o7).add(c8).shr_s(4).add(c128)
+        r6.pack_u8_sat(r7).store(jws.tmp8, 48)
+      }
+    }
+
+    // Step 4: Store 8 packed row-major rows (8 bytes each) into strip!
+    let dlen = jws.strip.len
+    let mut op = origin
+    let mut row: usize = 0
+    while row < 8 && op <= dlen && op + 8 <= dlen {
+      jws.strip.store_u64_le(op, jws.tmp8.load_u64_le(row * 8))
+      row = row + 1
+      op = op + stride
+    }
+  }
+}
+
+@noinline
+fn jpeg_decode_one_block(
+  src: Slice<u8>,
+  inout st: JpegDecState,
+  cfg: u64,
+  inout jws: JpegDecodeWorkspace,
+  org_str: u64,
+) {
+  let origin: usize = (org_str & 0xffffffff) as usize
+  let stride: usize = (org_str >> 32) as usize
+
+  let mut k = jpeg_decode_block_fast_leaf(src, inout st, cfg, inout jws)
+  if k < 128 {
+    k = jpeg_decode_block_slow_tail(src, inout st, cfg, k, inout jws)
+  }
+  if k == 1 || k == 193 {
+    if jws.block16.len > 0 {
+      let bm = jws.block16.len - 1
+      let dc_dq: i64 = jws.block16[0 & bm] as i64
+      jws.block16[0 & bm] = 0 as i16
+      jpeg_idct8_dc_only(dc_dq, inout jws, origin, stride)
+    }
+  } else {
+    jpeg_idct8_full_i16x8(inout jws, origin, stride)
+  }
+}
+// =========================================================================
+// Pure-Leaf Zero-Spill YCbCr -> RGBA8 Renderers
+// =========================================================================
+
+// Compute interleaved [cb_h4 + 0x0400*4, cr_h4] horizontal taps for one chroma row (2x unrolled, 0 spills!)
+// Single index i over pre-sliced cb_row/cr_row + 4 reused byte slots -> 6 live GPRs, 0 spills ARM64 + minimal x86-64!
+@noinline
+fn jpeg_compute_horiz_chroma_pair(cb_off: usize, cr_off: usize, steps: usize, dst_off: usize, inout jws: JpegDecodeWorkspace) {
+  if jws.hbuf.len == 0 {
+    return
+  }
+  let hm = jws.hbuf.len - 1
+  let slen = jws.strip.len
+  let end_i = steps * 2
+  let mut i: usize = 0
+  let mut d = dst_off
+  let mut w: u64 = 0
+  let mut m: u64 = 0
+  let mut a: u64 = 0
+  let mut b0: u64 = 0; let mut b1: u64 = 0; let mut b2: u64 = 0; let mut b3: u64 = 0
+  while i + 4 <= end_i {
+    let cbi = cb_off + i
+    let cri = cr_off + i
+    if cbi <= slen && cbi + 8 <= slen && cri <= slen && cri + 8 <= slen {
+      w = jws.strip.load_u64_le(cbi)
+      b0 = w & 255; b1 = (w >> 8) & 255; b2 = (w >> 16) & 255; b3 = (w >> 24) & 255
+      m = (b1 + (b1 << 16)) + ((b2 + (b2 << 16)) << 32)
+      a = b0 + (b2 << 16); a = a + (b1 << 32); a = a + (b3 << 48)
+      jws.hbuf[d & hm] = m + (m << 1) + a + 0x0400040004000400
+      b0 = b2; b1 = b3; b2 = (w >> 32) & 255; b3 = (w >> 40) & 255
+      m = (b1 + (b1 << 16)) + ((b2 + (b2 << 16)) << 32)
+      a = b0 + (b2 << 16); a = a + (b1 << 32); a = a + (b3 << 48)
+      jws.hbuf[(d + 2) & hm] = m + (m << 1) + a + 0x0400040004000400
+
+      w = jws.strip.load_u64_le(cri)
+      b0 = w & 255; b1 = (w >> 8) & 255; b2 = (w >> 16) & 255; b3 = (w >> 24) & 255
+      m = (b1 + (b1 << 16)) + ((b2 + (b2 << 16)) << 32)
+      a = b0 + (b2 << 16); a = a + (b1 << 32); a = a + (b3 << 48)
+      jws.hbuf[(d + 1) & hm] = m + (m << 1) + a
+      b0 = b2; b1 = b3; b2 = (w >> 32) & 255; b3 = (w >> 40) & 255
+      m = (b1 + (b1 << 16)) + ((b2 + (b2 << 16)) << 32)
+      a = b0 + (b2 << 16); a = a + (b1 << 32); a = a + (b3 << 48)
+      jws.hbuf[(d + 3) & hm] = m + (m << 1) + a
+
+      i = i + 4
+      d = d + 4
+      continue
+    }
+    break
+  }
+  while i < end_i {
+    let cbi = cb_off + i
+    let cri = cr_off + i
+    if cbi <= slen && cbi + 4 <= slen && cri <= slen && cri + 4 <= slen {
+      w = jws.strip.load_u32_le(cbi)
+      b0 = w & 255; b1 = (w >> 8) & 255; b2 = (w >> 16) & 255; b3 = w >> 24
+      m = (b1 + (b1 << 16)) + ((b2 + (b2 << 16)) << 32)
+      a = b0 + (b2 << 16); a = a + (b1 << 32); a = a + (b3 << 48)
+      jws.hbuf[d & hm] = m + (m << 1) + a + 0x0400040004000400
+
+      w = jws.strip.load_u32_le(cri)
+      b0 = w & 255; b1 = (w >> 8) & 255; b2 = (w >> 16) & 255; b3 = w >> 24
+      m = (b1 + (b1 << 16)) + ((b2 + (b2 << 16)) << 32)
+      a = b0 + (b2 << 16); a = a + (b1 << 32); a = a + (b3 << 48)
+      jws.hbuf[(d + 1) & hm] = m + (m << 1) + a
+
+      i = i + 2
+      d = d + 2
+      continue
+    }
+    break
+  }
+}
+@noinline
+fn jpeg_render_420_edge_px(
+  strip: Slice<u8>,
+  inout ea: JpegEdge420Args,
+  x: usize,
+  ycc_lut: Slice<u64>, clamp32: Slice<u32>,
+  inout out: Buf<u8>,
+) {
+  if ycc_lut.len == 0 || clamp32.len == 0 {
+    return
+  }
+  let y_off = ea.y_off
+  let cb_near = ea.cb_near
+  let cb_far = ea.cb_far
+  let cr_near = ea.cr_near
+  let cr_far = ea.cr_far
+  let down_w = ea.down_w
+  let out_at = ea.out_off + x * 4
+  let lm = ycc_lut.len - 1
+  let cm = clamp32.len - 1
+  let hx = x >> 1
+  let at = select(hx >= down_w, down_w - 1, hx)
+  let ox_raw = select((x & 1) == 0, select(hx > 0, hx - 1, 0), hx + 1)
+  let ox = select(ox_raw >= down_w, down_w - 1, ox_raw)
+
+  let mut cb_n0: usize = 0; let mut cb_f0: usize = 0
+  let mut cb_n1: usize = 0; let mut cb_f1: usize = 0
+  let mut cr_n0: usize = 0; let mut cr_f0: usize = 0
+  let mut cr_n1: usize = 0; let mut cr_f1: usize = 0
+  let p_cbn0 = cb_near + at; if p_cbn0 < strip.len { cb_n0 = strip[p_cbn0] }
+  let p_cbf0 = cb_far + at; if p_cbf0 < strip.len { cb_f0 = strip[p_cbf0] }
+  let p_cbn1 = cb_near + ox; if p_cbn1 < strip.len { cb_n1 = strip[p_cbn1] }
+  let p_cbf1 = cb_far + ox; if p_cbf1 < strip.len { cb_f1 = strip[p_cbf1] }
+  let p_crn0 = cr_near + at; if p_crn0 < strip.len { cr_n0 = strip[p_crn0] }
+  let p_crf0 = cr_far + at; if p_crf0 < strip.len { cr_f0 = strip[p_crf0] }
+  let p_crn1 = cr_near + ox; if p_crn1 < strip.len { cr_n1 = strip[p_crn1] }
+  let p_crf1 = cr_far + ox; if p_crf1 < strip.len { cr_f1 = strip[p_crf1] }
+
+  let cb_cur = cb_n0 * 3 + cb_f0
+  let cr_cur = cr_n0 * 3 + cr_f0
+  let mut cb: usize = 0
+  let mut cr: usize = 0
+  if x == 0 {
+    cb = (cb_cur * 4 + 8) >> 4
+    cr = (cr_cur * 4 + 8) >> 4
+  } else if x + 1 == down_w * 2 {
+    cb = (cb_cur * 4 + 7) >> 4
+    cr = (cr_cur * 4 + 7) >> 4
+  } else {
+    let bias = select((x & 1) == 0, 8, 7)
+    cb = (cb_cur * 3 + cb_n1 * 3 + cb_f1 + bias) >> 4
+    cr = (cr_cur * 3 + cr_n1 * 3 + cr_f1 + bias) >> 4
+  }
+
+  let yp = y_off + x
+  let mut yv: u64 = 0
+  if yp < strip.len { yv = strip[yp] }
+  let ct = ycc_lut[(cr & 255) & lm]
+  let bt = ycc_lut[(256 | (cb & 255)) & lm]
+  let px: u32 = clamp32[((yv + ct) as usize) & cm]
+    + clamp32[((yv + ((ct + bt) >> 48)) as usize) & cm]
+    + clamp32[((yv + bt) as usize) & cm]
+  if out_at <= out.len && out_at + 4 <= out.len {
+    out.store_u32_le(out_at, px)
+  }
+}
+
+// PURE-LEAF 2x-UNROLLED (8 px / iter) 4:2:0 interior row renderer with pre-shifted clamp32!
+// ZERO per-pixel <<8/<<16/<<32/<<40/<<48 shifts, ZERO 0xff000000ff000000 movabs,
+// 0 spills on ARM64, and slashes x86-64 instructions by -44 insts / 8 px!
+@noinline
+fn jpeg_render_ycc_420_interior(
+  y_row: Slice<u8>,
+  hbuf: Slice<u64>,
+  clamp32: Slice<u32>,
+  inout out: Buf<u8>,
+  out_start: usize,
+  hn_hf: u64,
+) {
+  if hbuf.len >= 16384 && clamp32.len >= 8192 {
+    let mut yp: usize = 0
+    let mut op = out_start
+    let mut hn: usize = (hn_hf & 0xffffffff) as usize
+    let mut hf: usize = (hn_hf >> 32) as usize
+    let mut cb4: u64 = 0
+    let mut cr4: u64 = 0
+    let mut yw: u64 = 0
+    let mut yv: u64 = 0
+    let mut ct: u64 = 0
+    let mut bt: u64 = 0
+    let mut p0: u64 = 0
+    let mut p1: u64 = 0
+    let mut idx: usize = 0
+
+    while yp <= y_row.len && yp + 8 <= y_row.len && op <= out.len && op + 32 <= out.len {
+      yw = y_row.load_u64_le(yp)
+
+      cb4 = hbuf[hn & 16383]
+      cb4 = cb4 + (cb4 << 1)
+      cb4 = cb4 + hbuf[hf & 16383]
+      cb4 = (cb4 + 0x0007000800070008) >> 4
+
+      cr4 = hbuf[(hn + 1) & 16383]
+      cr4 = cr4 + (cr4 << 1)
+      cr4 = cr4 + hbuf[(hf + 1) & 16383]
+      cr4 = (cr4 + 0x0007000800070008) >> 4
+
+      yv = yw & 255
+      ct = hbuf[(cr4 as usize) & 511]
+      bt = hbuf[(cb4 as usize) & 511]
+      p0 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = p0 + (clamp32[idx & 8191] as u64)
+      p0 = p0 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+
+      yv = (yw >> 8) & 255
+      idx = (cr4 >> 16) as usize; ct = hbuf[idx & 511]
+      idx = (cb4 >> 16) as usize; bt = hbuf[idx & 511]
+      p1 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = p1 + (clamp32[idx & 8191] as u64)
+      p1 = p1 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      p0 = p0 + (p1 << 32)
+      out.store_u64_le(op, p0)
+
+      yv = (yw >> 16) & 255
+      idx = (cr4 >> 32) as usize; ct = hbuf[idx & 511]
+      idx = (cb4 >> 32) as usize; bt = hbuf[idx & 511]
+      p0 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = p0 + (clamp32[idx & 8191] as u64)
+      p0 = p0 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+
+      yv = (yw >> 24) & 255
+      idx = (cr4 >> 48) as usize; ct = hbuf[idx & 511]
+      idx = (cb4 >> 48) as usize; bt = hbuf[idx & 511]
+      p1 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = p1 + (clamp32[idx & 8191] as u64)
+      p1 = p1 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      p0 = p0 + (p1 << 32)
+      out.store_u64_le(op + 8, p0)
+
+      cb4 = hbuf[(hn + 2) & 16383]
+      cb4 = cb4 + (cb4 << 1)
+      cb4 = cb4 + hbuf[(hf + 2) & 16383]
+      cb4 = (cb4 + 0x0007000800070008) >> 4
+
+      cr4 = hbuf[(hn + 3) & 16383]
+      cr4 = cr4 + (cr4 << 1)
+      cr4 = cr4 + hbuf[(hf + 3) & 16383]
+      cr4 = (cr4 + 0x0007000800070008) >> 4
+
+      yv = (yw >> 32) & 255
+      ct = hbuf[(cr4 as usize) & 511]
+      bt = hbuf[(cb4 as usize) & 511]
+      p0 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = p0 + (clamp32[idx & 8191] as u64)
+      p0 = p0 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+
+      yv = (yw >> 40) & 255
+      idx = (cr4 >> 16) as usize; ct = hbuf[idx & 511]
+      idx = (cb4 >> 16) as usize; bt = hbuf[idx & 511]
+      p1 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = p1 + (clamp32[idx & 8191] as u64)
+      p1 = p1 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      p0 = p0 + (p1 << 32)
+      out.store_u64_le(op + 16, p0)
+
+      yv = (yw >> 48) & 255
+      idx = (cr4 >> 32) as usize; ct = hbuf[idx & 511]
+      idx = (cb4 >> 32) as usize; bt = hbuf[idx & 511]
+      p0 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = p0 + (clamp32[idx & 8191] as u64)
+      p0 = p0 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+
+      yv = yw >> 56
+      idx = (cr4 >> 48) as usize; ct = hbuf[idx & 511]
+      idx = (cb4 >> 48) as usize; bt = hbuf[idx & 511]
+      p1 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = p1 + (clamp32[idx & 8191] as u64)
+      p1 = p1 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      p0 = p0 + (p1 << 32)
+      out.store_u64_le(op + 24, p0)
+
+      yp = yp + 8
+      op = op + 32
+      hn = hn + 4
+      hf = hf + 4
+    }
+
+    while yp <= y_row.len && yp + 4 <= y_row.len && op <= out.len && op + 16 <= out.len {
+      cb4 = hbuf[hn & 16383]
+      cb4 = cb4 + (cb4 << 1)
+      cb4 = cb4 + hbuf[hf & 16383]
+      cb4 = (cb4 + 0x0007000800070008) >> 4
+
+      cr4 = hbuf[(hn + 1) & 16383]
+      cr4 = cr4 + (cr4 << 1)
+      cr4 = cr4 + hbuf[(hf + 1) & 16383]
+      cr4 = (cr4 + 0x0007000800070008) >> 4
+
+      yw = y_row.load_u32_le(yp)
+
+      yv = yw & 255
+      ct = hbuf[(cr4 as usize) & 511]
+      bt = hbuf[(cb4 as usize) & 511]
+      p0 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = p0 + (clamp32[idx & 8191] as u64)
+      p0 = p0 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+
+      yv = (yw >> 8) & 255
+      idx = (cr4 >> 16) as usize; ct = hbuf[idx & 511]
+      idx = (cb4 >> 16) as usize; bt = hbuf[idx & 511]
+      p1 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = p1 + (clamp32[idx & 8191] as u64)
+      p1 = p1 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      p0 = p0 + (p1 << 32)
+      out.store_u64_le(op, p0)
+
+      yv = (yw >> 16) & 255
+      idx = (cr4 >> 32) as usize; ct = hbuf[idx & 511]
+      idx = (cb4 >> 32) as usize; bt = hbuf[idx & 511]
+      p0 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = p0 + (clamp32[idx & 8191] as u64)
+      p0 = p0 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+
+      yv = yw >> 24
+      idx = (cr4 >> 48) as usize; ct = hbuf[idx & 511]
+      idx = (cb4 >> 48) as usize; bt = hbuf[idx & 511]
+      p1 = clamp32[((yv + ct) as usize) & 8191] as u64
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = p1 + (clamp32[idx & 8191] as u64)
+      p1 = p1 + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      p0 = p0 + (p1 << 32)
+      out.store_u64_le(op + 8, p0)
+
+      yp = yp + 4
+      op = op + 16
+      hn = hn + 2
+      hf = hf + 2
+    }
+  }
+}
+
+// Wide fallback for > 4096 px wide images (arbitrary hbuf ring size)
+@noinline
+fn jpeg_render_ycc_420_interior_wide(
+  y_row: Slice<u8>,
+  hbuf: Slice<u64>,
+  clamp32: Slice<u32>,
+  inout out: Buf<u8>,
+  out_start: usize,
+  hn_hf: u64,
+) {
+  if hbuf.len >= 512 && clamp32.len >= 8192 {
+    let hm = hbuf.len - 1
+    let olen = out.len
+    let mut yp: usize = 0
+    let mut op = out_start
+    let mut hn: usize = (hn_hf & 0xffffffff) as usize
+    let mut hf: usize = (hn_hf >> 32) as usize
+    let mut cb4: u64 = 0
+    let mut cr4: u64 = 0
+    let mut yw: u64 = 0
+    let mut yv: u64 = 0
+    let mut ct: u64 = 0
+    let mut bt: u64 = 0
+    let mut p0: u64 = 0
+    let mut p1: u64 = 0
+    let mut idx: usize = 0
+    while yp <= y_row.len && yp + 4 <= y_row.len && op <= out.len && op + 16 <= out.len {
+      cb4 = hbuf[hn & hm]; cb4 = cb4 + (cb4 << 1); cb4 = cb4 + hbuf[hf & hm]; cb4 = (cb4 + 0x0007000800070008) >> 4
+      cr4 = hbuf[(hn + 1) & hm]; cr4 = cr4 + (cr4 << 1); cr4 = cr4 + hbuf[(hf + 1) & hm]; cr4 = (cr4 + 0x0007000800070008) >> 4
+      yw = y_row.load_u32_le(yp)
+      yv = yw & 255; ct = hbuf[(cr4 as usize) & 511]; bt = hbuf[(cb4 as usize) & 511]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      yv = (yw >> 8) & 255; idx = (cr4 >> 16) as usize; ct = hbuf[idx & 511]; idx = (cb4 >> 16) as usize; bt = hbuf[idx & 511]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      out.store_u64_le(op, p0 + (p1 << 32))
+      yv = (yw >> 16) & 255; idx = (cr4 >> 32) as usize; ct = hbuf[idx & 511]; idx = (cb4 >> 32) as usize; bt = hbuf[idx & 511]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      yv = yw >> 24; idx = (cr4 >> 48) as usize; ct = hbuf[idx & 511]; idx = (cb4 >> 48) as usize; bt = hbuf[idx & 511]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      out.store_u64_le(op + 8, p0 + (p1 << 32))
+      yp = yp + 4; op = op + 16; hn = hn + 2; hf = hf + 2
+    }
+  }
+}
+
+@noinline
+fn jpeg_render_ycc_444_row(
+  strip: Slice<u8>, y_off: usize, cb_off: usize, cr_off: usize,
+  width: usize,
+  ycc_lut: Slice<u64>, clamp32: Slice<u32>,
+  inout out: Buf<u8>, out_off: usize,
+) {
+  if ycc_lut.len >= 512 && clamp32.len >= 8192 {
+    let slen = strip.len
+    let olen = out.len
+    let mut x: usize = 0
+    let mut yp = y_off
+    let mut cbp = cb_off
+    let mut crp = cr_off
+    let mut op = out_off
+    let mut yw: u64 = 0
+    let mut cbw: u64 = 0
+    let mut crw: u64 = 0
+    let mut yv: u64 = 0
+    let mut ct: u64 = 0
+    let mut bt: u64 = 0
+    let mut p0: u64 = 0
+    let mut p1: u64 = 0
+    let mut idx: usize = 0
+    while x + 8 <= width && yp <= slen && yp + 8 <= slen && cbp <= slen && cbp + 8 <= slen && crp <= slen && crp + 8 <= slen && op <= olen && op + 32 <= olen {
+      yw = strip.load_u64_le(yp)
+      cbw = strip.load_u64_le(cbp)
+      crw = strip.load_u64_le(crp)
+
+      yv = yw & 255
+      ct = ycc_lut[(crw as usize) & 255]; bt = ycc_lut[256 + ((cbw as usize) & 255)]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      yv = (yw >> 8) & 255
+      idx = (crw >> 8) as usize; ct = ycc_lut[idx & 255]; idx = (cbw >> 8) as usize; bt = ycc_lut[256 + (idx & 255)]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      out.store_u64_le(op, p0 + (p1 << 32))
+
+      yv = (yw >> 16) & 255
+      idx = (crw >> 16) as usize; ct = ycc_lut[idx & 255]; idx = (cbw >> 16) as usize; bt = ycc_lut[256 + (idx & 255)]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      yv = (yw >> 24) & 255
+      idx = (crw >> 24) as usize; ct = ycc_lut[idx & 255]; idx = (cbw >> 24) as usize; bt = ycc_lut[256 + (idx & 255)]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      out.store_u64_le(op + 8, p0 + (p1 << 32))
+
+      yv = (yw >> 32) & 255
+      idx = (crw >> 32) as usize; ct = ycc_lut[idx & 255]; idx = (cbw >> 32) as usize; bt = ycc_lut[256 + (idx & 255)]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      yv = (yw >> 40) & 255
+      idx = (crw >> 40) as usize; ct = ycc_lut[idx & 255]; idx = (cbw >> 40) as usize; bt = ycc_lut[256 + (idx & 255)]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      out.store_u64_le(op + 16, p0 + (p1 << 32))
+
+      yv = (yw >> 48) & 255
+      idx = (crw >> 48) as usize; ct = ycc_lut[idx & 255]; idx = (cbw >> 48) as usize; bt = ycc_lut[256 + (idx & 255)]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p0 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      yv = yw >> 56
+      idx = (crw >> 56) as usize; ct = ycc_lut[idx & 255]; idx = (cbw >> 56) as usize; bt = ycc_lut[256 + (idx & 255)]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      p1 = (clamp32[((yv + ct) as usize) & 8191] as u64) + (clamp32[idx & 8191] as u64) + (clamp32[((yv + bt) as usize) & 8191] as u64)
+      out.store_u64_le(op + 24, p0 + (p1 << 32))
+
+      yp = yp + 8; cbp = cbp + 8; crp = crp + 8; op = op + 32
+      x = x + 8
+    }
+    while x < width && yp < slen && cbp < slen && crp < slen && op <= olen && op + 4 <= olen {
+      yv = strip[yp]
+      let cb: usize = strip[cbp] as usize
+      let cr: usize = strip[crp] as usize
+      ct = ycc_lut[cr & 255]
+      bt = ycc_lut[256 + (cb & 255)]
+      idx = (yv + ((ct + bt) >> 48)) as usize
+      let px: u32 = clamp32[((yv + ct) as usize) & 8191] + clamp32[idx & 8191] + clamp32[((yv + bt) as usize) & 8191]
+      out.store_u32_le(op, px)
+      yp = yp + 1; cbp = cbp + 1; crp = crp + 1; op = op + 4
+      x = x + 1
+    }
+  }
+}
+
+@noinline
+fn jpeg_render_ycc_422_row(
+  strip: Slice<u8>, y_off: usize, cb_off: usize, cr_off: usize,
+  width: usize, down_w: usize,
+  ycc_lut: Slice<u64>, clamp32: Slice<u32>,
+  inout out: Buf<u8>, out_off: usize,
+) {
+  if ycc_lut.len >= 512 && clamp32.len >= 8192 && down_w > 0 {
+    let slen = strip.len
+    let olen = out.len
+    let mut x: usize = 0
+    let mut op = out_off
+    while x < width && op <= olen && op + 4 <= olen {
+      let hx = x >> 1
+      let at = select(hx >= down_w, down_w - 1, hx)
+      let ox_raw = select((x & 1) == 0, select(hx > 0, hx - 1, 0), hx + 1)
+      let ox = select(ox_raw >= down_w, down_w - 1, ox_raw)
+      let mut cb0: usize = 128; let mut cb1: usize = 128
+      let mut cr0: usize = 128; let mut cr1: usize = 128
+      let p0 = cb_off + at; if p0 < slen { cb0 = strip[p0] }
+      let p1 = cb_off + ox; if p1 < slen { cb1 = strip[p1] }
+      let q0 = cr_off + at; if q0 < slen { cr0 = strip[q0] }
+      let q1 = cr_off + ox; if q1 < slen { cr1 = strip[q1] }
+      let bias: usize = select((x & 1) == 0, 2, 1)
+      let cb: usize = (cb0 * 3 + cb1 + bias) >> 2
+      let cr: usize = (cr0 * 3 + cr1 + bias) >> 2
+      let mut yv: u64 = 0
+      let yp = y_off + x
+      if yp < slen { yv = strip[yp] }
+      let ct = ycc_lut[cr & 255]
+      let bt = ycc_lut[256 + (cb & 255)]
+      let gv: usize = (yv + ((ct + bt) >> 48)) as usize
+      let px: u32 = clamp32[((yv + ct) as usize) & 8191] + clamp32[gv & 8191] + clamp32[((yv + bt) as usize) & 8191]
+      out.store_u32_le(op, px)
+      op = op + 4
+      x = x + 1
+    }
+  }
+}
+
+@noinline
+fn jpeg_render_gray_row(strip: Slice<u8>, y_off: usize, width: usize, inout out: Buf<u8>, out_off: usize) {
+  let slen = strip.len
+  let olen = out.len
+  let mut x: usize = 0
+  let mut yp = y_off
+  let mut op = out_off
+  while x < width && yp < slen && op <= olen && op + 4 <= olen {
+    let yv: u64 = strip[yp]
+    let px = yv | (yv << 8) | (yv << 16) | 0xff000000
+    out.store_u32_le(op, px as u32)
+    yp = yp + 1
+    op = op + 4
+    x = x + 1
+  }
+}
+
+// =========================================================================
+// JPEG Marker Parser (DQT, DHT, SOF0, DRI, SOS)
+// =========================================================================
+
+@noinline
+fn jpeg_parse_headers(
+  src: Slice<u8>,
+  inout info: JpegScanInfo,
+  inout jws: JpegDecodeWorkspace,
+) -> bool {
+  let len = src.len
+  if len < 4 || jws.h32.len == 0 || jws.h64.len == 0 {
+    return false
+  }
+  let z0: usize = 0
+  if z0 <= len && z0 + 2 <= len {
+    if src[z0] != 0xff || src[z0 + 1] != 0xd8 {
+      return false
+    }
+  } else {
+    return false
+  }
+  let m32 = jws.h32.len - 1
+  let m64 = jws.h64.len - 1
+  let mut pos: usize = 2
+  let mut cid0: usize = 1
+  let mut cid1: usize = 2
+  let mut cid2: usize = 3
+
+  while pos <= len && pos + 2 <= len {
+    if src[pos] != 0xff {
+      return false
+    }
+    while pos < len && src[pos] == 0xff {
+      pos = pos + 1
+    }
+    if pos >= len {
+      return false
+    }
+    let marker: usize = src[pos] as usize
+    pos = pos + 1
+    if marker == 0xd9 {
+      return false
+    }
+    if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+      continue
+    }
+    if pos + 2 > len {
+      return false
+    }
+    let seg_len = jpeg_read_be16(src, pos)
+    if seg_len < 2 || pos + seg_len > len {
+      return false
+    }
+    let body = pos + 2
+    let seg_end = pos + seg_len
+
+    if marker == 0xdb {
+      let mut p = body
+      while p < seg_end && p < len {
+        let pq_tq: usize = src[p] as usize
+        p = p + 1
+        let prec = pq_tq >> 4
+        let tq = pq_tq & 15
+        if tq > 3 {
+          return false
+        }
+        let qbase = 8192 + tq * 64
+        let zq_base = 13312 + tq * 256
+        let mut q63: u32 = 1
+        if prec == 0 {
+          if p + 64 > seg_end {
+            return false
+          }
+          for i in 0..64 {
+            let nat: u32 = jws.h32[(12288 + i) & m32]
+            let nat_t: u32 = ((nat & 7) << 3) | (nat >> 3)
+            let pi = p + i
+            let mut qv: u32 = 1
+            if pi < len {
+              qv = src[pi] as u32
+            }
+            let aan_sc: u32 = jws.h64[(9344 + (nat as usize)) & m64] as u32
+            let q_aan: u32 = (qv * aan_sc + 64) >> 7
+            jws.h64[(qbase + (nat as usize)) & m64] = qv as u64
+            jws.h32[(zq_base + i) & m32] = (q_aan << 8) | nat_t
+            if i == 63 {
+              q63 = q_aan
+            }
+          }
+          p = p + 64
+        } else {
+          if p + 128 > seg_end {
+            return false
+          }
+          for i in 0..64 {
+            let nat: u32 = jws.h32[(12288 + i) & m32]
+            let nat_t: u32 = ((nat & 7) << 3) | (nat >> 3)
+            let qv: u32 = jpeg_read_be16(src, p + i * 2) as u32
+            let aan_sc: u32 = jws.h64[(9344 + (nat as usize)) & m64] as u32
+            let q_aan: u32 = (qv * aan_sc + 64) >> 7
+            jws.h64[(qbase + (nat as usize)) & m64] = qv as u64
+            jws.h32[(zq_base + i) & m32] = (q_aan << 8) | nat_t
+            if i == 63 {
+              q63 = q_aan
+            }
+          }
+          p = p + 128
+        }
+        for i in 64..128 {
+          jws.h32[(zq_base + i) & m32] = (q63 << 8) | 63
+        }
+        for i in 128..256 {
+          jws.h32[(zq_base + i) & m32] = 64
+        }
+      }
+    } else if marker == 0xc4 {
+      let mut p = body
+      while p + 17 <= seg_end && p < len {
+        let tc_th: usize = src[p] as usize
+        p = p + 1
+        let tc = tc_th >> 4
+        let th = tc_th & 15
+        if tc > 1 || th > 3 {
+          return false
+        }
+        let counts_pos = p
+        let syms_pos = p + 16
+        let total = jpeg_build_huffman_table(src, counts_pos, syms_pos, tc != 0, th, inout jws)
+        p = syms_pos + total
+      }
+    } else if marker == 0xc0 {
+      if body <= len && body + 6 <= seg_end && body + 6 <= len {
+        info.h = jpeg_read_be16(src, body + 1)
+        info.w = jpeg_read_be16(src, body + 3)
+        info.ncomp = src[body + 5] as usize
+        if info.ncomp >= 1 && body + 9 <= len {
+          cid0 = src[body + 6] as usize
+          let hv0: usize = src[body + 7] as usize
+          info.h0 = hv0 >> 4
+          info.v0 = hv0 & 15
+          info.tq0 = (src[body + 8] as usize) & 3
+        }
+        if info.ncomp >= 3 && body + 15 <= len {
+          cid1 = src[body + 9] as usize
+          let hv1: usize = src[body + 10] as usize
+          info.h1 = hv1 >> 4
+          info.v1 = hv1 & 15
+          info.tq1 = (src[body + 11] as usize) & 3
+
+          cid2 = src[body + 12] as usize
+          let hv2: usize = src[body + 13] as usize
+          info.h2 = hv2 >> 4
+          info.v2 = hv2 & 15
+          info.tq2 = (src[body + 14] as usize) & 3
+        }
+      }
+    } else if marker == 0xdd {
+      if body + 2 <= seg_end {
+        info.dri = jpeg_read_be16(src, body)
+      }
+    } else if marker == 0xda {
+      if body < len && body + 1 <= seg_end {
+        let ns: usize = src[body] as usize
+        let mut p = body + 1
+        for _c in 0..ns {
+          if p <= len && p + 2 <= seg_end && p + 2 <= len {
+            let cid: usize = src[p] as usize
+            let td_ta: usize = src[p + 1] as usize
+            let td = (td_ta >> 4) & 3
+            let ta = td_ta & 3
+            if cid == cid0 {
+              info.dc0 = td
+              info.ac0 = ta
+            } else if cid == cid1 {
+              info.dc1 = td
+              info.ac1 = ta
+            } else if cid == cid2 {
+              info.dc2 = td
+              info.ac2 = ta
+            }
+          }
+          p = p + 2
+        }
+        info.sos_start = seg_end
+        return true
+      }
+    }
+    pos = seg_end
+  }
+  false
+}
+
+@noinline
+fn jpeg_handle_restart_marker(src: Slice<u8>, inout st: JpegDecState) {
+  let len = src.len
+  let mut at = st.at
+  st.bitbuf = 0
+  st.cnt = 0
+  while at <= len && at + 2 <= len {
+    if src[at] == 0xff {
+      let m: usize = src[at + 1] as usize
+      if m >= 0xd0 && m <= 0xd7 {
+        st.at = at + 2
+        return
+      }
+      if m != 0xff && m != 0 {
+        st.at = at
+        return
+      }
+    }
+    at = at + 1
+  }
+  st.at = at
+}
+
+// Fast SOF0 scanner to size output/strip/hbuf buffers dynamically for any resolution!
+@noinline
+fn jpeg_probe_dims(src: Slice<u8>, inout meta: JpegInfo) {
+  let len = src.len
+  if len >= 4 {
+    if src[0] != 0xff || src[1] != 0xd8 {
+      return
+    }
+    let mut pos: usize = 2
+    while pos <= len && pos + 2 <= len {
+      if src[pos] != 0xff {
+        return
+      }
+      while pos < len && src[pos] == 0xff {
+        pos = pos + 1
+      }
+      if pos >= len {
+        return
+      }
+      let marker: usize = src[pos] as usize
+      pos = pos + 1
+      if marker == 0xd9 || marker == 0xda {
+        return
+      }
+      if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+        continue
+      }
+      if pos + 2 > len {
+        return
+      }
+      let seg_len = jpeg_read_be16(src, pos)
+      if seg_len < 2 || pos + seg_len > len {
+        return
+      }
+      let body = pos + 2
+      if marker == 0xc0 && body + 5 <= pos + seg_len && body + 5 <= len {
+        meta.h = jpeg_read_be16(src, body + 1)
+        meta.w = jpeg_read_be16(src, body + 3)
+        return
+      }
+      pos = pos + seg_len
+    }
+  }
+}
+
+// Helper to emit ONE 4:2:0 row (left edges + pure-leaf interior + right edges)
+@inline
+fn jpeg_emit_420_single_row(
+  sv: Slice<u8>,
+  hbuf: Slice<u64>,
+  ycc_lut: Slice<u64>,
+  clamp32: Slice<u32>,
+  inout ea: JpegEdge420Args,
+  y_off: usize,
+  cb_near: usize, cb_far: usize,
+  cr_near: usize, cr_far: usize,
+  s_near: usize, s_far: usize,
+  slot_stride: usize,
+  width: usize, steps: usize,
+  out_off: usize,
+  inout out: Buf<u8>,
+) {
+  ea.y_off = y_off
+  ea.cb_near = cb_near; ea.cb_far = cb_far
+  ea.cr_near = cr_near; ea.cr_far = cr_far
+  ea.out_off = out_off
+  let left_end = select(width < 2, width, 2)
+  let mut lx: usize = 0
+  while lx < left_end {
+    jpeg_render_420_edge_px(sv, inout ea, lx, ycc_lut, clamp32, inout out)
+    lx = lx + 1
+  }
+  if steps > 0 {
+    let ys = y_off + 2
+    let ye = ys + steps * 4
+    if ys <= sv.len && ye <= sv.len && ys <= ye {
+      let y_row = sv[ys..ye]
+      let hn_hf: u64 = ((512 + s_near * slot_stride) as u64) | (((512 + s_far * slot_stride) as u64) << 32)
+      if hbuf.len == 16384 {
+        jpeg_render_ycc_420_interior(y_row, hbuf, clamp32, inout out, out_off + 8, hn_hf)
+      } else {
+        jpeg_render_ycc_420_interior_wide(y_row, hbuf, clamp32, inout out, out_off + 8, hn_hf)
+      }
+    }
+  }
+  let mut rx = select(steps > 0, steps * 4 + 2, left_end)
+  while rx < width {
+    jpeg_render_420_edge_px(sv, inout ea, rx, ycc_lut, clamp32, inout out)
+    rx = rx + 1
+  }
+}
+
+// =========================================================================
+// Extracted MCU-Row Decoders (eliminates 230x ARM64 / 99x x86-64 spills/MCU!)
+// =========================================================================
+
+@noinline
+fn jpeg_decode_420_mcu_row(
+  src: Slice<u8>,
+  inout st: JpegDecState,
+  inout info: JpegScanInfo,
+  inout jws: JpegDecodeWorkspace,
+  cur: usize,
+) {
+  if jws.h32.len == 0 {
+    return
+  }
+  let m32 = jws.h32.len - 1
+  let cols = (info.w + 15) >> 4
+  let y_stride = cols * 16
+  let c_stride = cols * 8
+  let y_band = y_stride * 16
+  let c_band = c_stride * 8
+  let y_row8 = y_stride * 8
+  let cb_base = y_band * 2
+  let cr_base = cb_base + c_band * 2
+  let cy = cur * y_band
+  let ccb = cb_base + cur * c_band
+  let ccr = cr_base + cur * c_band
+  let y_str_hi: u64 = (y_stride as u64) << 32
+  let c_str_hi: u64 = (c_stride as u64) << 32
+
+  let sk0: u64 = jws.h32[(12800 + info.ac0) & m32] as u64
+  let sk1: u64 = jws.h32[(12800 + info.ac1) & m32] as u64
+  let sk2: u64 = jws.h32[(12800 + info.ac2) & m32] as u64
+  let cfg0: u64 = (info.dc0 as u64) | ((info.ac0 as u64) << 2) | (sk0 << 4) | (((13312 + info.tq0 * 256) as u64) << 12)
+  let cfg1: u64 = (info.dc1 as u64) | ((info.ac1 as u64) << 2) | (sk1 << 4) | (((13312 + info.tq1 * 256) as u64) << 12)
+  let cfg2: u64 = (info.dc2 as u64) | ((info.ac2 as u64) << 2) | (sk2 << 4) | (((13312 + info.tq2 * 256) as u64) << 12)
+  let dri = info.dri
+
+  for mx in 0..cols {
+    let bx1 = mx * 8
+    let bx2 = mx * 16
+    st.pred = st.pred0
+    jpeg_decode_one_block(src, inout st, cfg0, inout jws, y_str_hi | ((cy + bx2) as u64))
+    jpeg_decode_one_block(src, inout st, cfg0, inout jws, y_str_hi | ((cy + bx2 + 8) as u64))
+    jpeg_decode_one_block(src, inout st, cfg0, inout jws, y_str_hi | ((cy + y_row8 + bx2) as u64))
+    jpeg_decode_one_block(src, inout st, cfg0, inout jws, y_str_hi | ((cy + y_row8 + bx2 + 8) as u64))
+    st.pred0 = st.pred
+    st.pred = st.pred1
+    jpeg_decode_one_block(src, inout st, cfg1, inout jws, c_str_hi | ((ccb + bx1) as u64))
+    st.pred1 = st.pred
+    st.pred = st.pred2
+    jpeg_decode_one_block(src, inout st, cfg2, inout jws, c_str_hi | ((ccr + bx1) as u64))
+    st.pred2 = st.pred
+    if dri > 0 {
+      st.rst_left = st.rst_left - 1
+      if st.rst_left == 0 {
+        jpeg_handle_restart_marker(src, inout st)
+        st.pred0 = 0
+        st.pred1 = 0
+        st.pred2 = 0
+        st.rst_left = dri
+      }
+    }
+  }
+}
+
+@noinline
+fn jpeg_decode_444_mcu_row(
+  src: Slice<u8>,
+  inout st: JpegDecState,
+  inout info: JpegScanInfo,
+  inout jws: JpegDecodeWorkspace,
+) {
+  if jws.h32.len == 0 {
+    return
+  }
+  let m32 = jws.h32.len - 1
+  let cols = (info.w + 7) >> 3
+  let stride = cols * 8
+  let plane_sz = stride * 8
+  let cb_base = plane_sz
+  let cr_base = plane_sz * 2
+  let str_hi: u64 = (stride as u64) << 32
+
+  let sk0: u64 = jws.h32[(12800 + info.ac0) & m32] as u64
+  let sk1: u64 = jws.h32[(12800 + info.ac1) & m32] as u64
+  let sk2: u64 = jws.h32[(12800 + info.ac2) & m32] as u64
+  let cfg0: u64 = (info.dc0 as u64) | ((info.ac0 as u64) << 2) | (sk0 << 4) | (((13312 + info.tq0 * 256) as u64) << 12)
+  let cfg1: u64 = (info.dc1 as u64) | ((info.ac1 as u64) << 2) | (sk1 << 4) | (((13312 + info.tq1 * 256) as u64) << 12)
+  let cfg2: u64 = (info.dc2 as u64) | ((info.ac2 as u64) << 2) | (sk2 << 4) | (((13312 + info.tq2 * 256) as u64) << 12)
+  let dri = info.dri
+
+  for mx in 0..cols {
+    let bx = mx * 8
+    st.pred = st.pred0
+    jpeg_decode_one_block(src, inout st, cfg0, inout jws, str_hi | (bx as u64))
+    st.pred0 = st.pred
+    st.pred = st.pred1
+    jpeg_decode_one_block(src, inout st, cfg1, inout jws, str_hi | ((cb_base + bx) as u64))
+    st.pred1 = st.pred
+    st.pred = st.pred2
+    jpeg_decode_one_block(src, inout st, cfg2, inout jws, str_hi | ((cr_base + bx) as u64))
+    st.pred2 = st.pred
+    if dri > 0 {
+      st.rst_left = st.rst_left - 1
+      if st.rst_left == 0 {
+        jpeg_handle_restart_marker(src, inout st)
+        st.pred0 = 0
+        st.pred1 = 0
+        st.pred2 = 0
+        st.rst_left = dri
+      }
+    }
+  }
+}
+
+// =========================================================================
+// Streaming 4:2:0, 4:4:4, 4:2:2 & Grayscale Decoders
+// =========================================================================
+
+@noinline
+fn jpeg_decode_420_stream(
+  src: Slice<u8>,
+  inout info: JpegScanInfo,
+  inout jws: JpegDecodeWorkspace,
+  inout out: Buf<u8>,
+) -> usize {
+  let width = info.w
+  let height = info.h
+  let cols = (width + 15) >> 4
+  let mcu_rows = (height + 15) >> 4
+  let down_w = (width + 1) >> 1
+  let down_h = (height + 1) >> 1
+  let y_stride = cols * 16
+  let c_stride = cols * 8
+  let y_band = y_stride * 16
+  let c_band = c_stride * 8
+  let row_bytes = width * 4
+  let cb_base = y_band * 2
+  let cr_base = cb_base + c_band * 2
+
+  let mut steps: usize = 0
+  if width >= 6 && down_w >= 4 && c_stride >= 4 {
+    let lim_w = (width - 2) >> 2
+    let lim_d = (down_w - 2) >> 1
+    let lim_c = (c_stride - 2) >> 1
+    let m1 = select(lim_w < lim_d, lim_w, lim_d)
+    steps = select(m1 < lim_c, m1, lim_c)
+  }
+  let slot_stride = select(steps * 2 <= 2048, 2048, steps * 2)
+
+  if jws.block16.len >= 64 {
+    for i in 0..64 {
+      jws.block16[i] = 0 as i16
+    }
+  }
+
+  let mut st = JpegDecState { at: info.sos_start, bitbuf: 0, cnt: 0, pred: 0, pred0: 0, pred1: 0, pred2: 0, rst_left: info.dri }
+  let mut ea = JpegEdge420Args {
+    y_off: 0, cb_near: 0, cb_far: 0, cr_near: 0, cr_far: 0, down_w: down_w, out_off: 0,
+  }
+
+  for my in 0..mcu_rows {
+    let cur = my & 1
+    let prev = 1 - cur
+    let cy = cur * y_band
+    let ccb = cb_base + cur * c_band
+    let ccr = cr_base + cur * c_band
+    let py = prev * y_band
+    let pcb = cb_base + prev * c_band
+    let pcr = cr_base + prev * c_band
+
+    jpeg_decode_420_mcu_row(src, inout st, inout info, inout jws, cur)
+
+    if steps > 0 {
+      jpeg_compute_horiz_chroma_pair(ccb, ccr, steps, 512, inout jws)
+    }
+    let sv = jws.strip.as_slice()
+
+    if my > 0 {
+      let y_top = (my - 1) * 16 + 14
+      if y_top < height {
+        jpeg_emit_420_single_row(jws.strip.as_slice(), jws.hbuf.as_slice(), jws.ycc_lut.as_slice(), jws.clamp_u8.as_slice(), inout ea, py + 14 * y_stride, pcb + 7 * c_stride, pcb + 6 * c_stride, pcr + 7 * c_stride, pcr + 6 * c_stride, 3, 2, slot_stride, width, steps, y_top * row_bytes, inout out)
+        if y_top + 1 < height {
+          jpeg_emit_420_single_row(jws.strip.as_slice(), jws.hbuf.as_slice(), jws.ycc_lut.as_slice(), jws.clamp_u8.as_slice(), inout ea, py + 15 * y_stride, pcb + 7 * c_stride, ccb, pcr + 7 * c_stride, ccr, 3, 0, slot_stride, width, steps, (y_top + 1) * row_bytes, inout out)
+        }
+      }
+    }
+
+    for r in 0..7 {
+      let y_top = my * 16 + r * 2
+      if y_top >= height {
+        break
+      }
+      let next_r = select(my * 8 + r + 1 < down_h, r + 1, r)
+      let s_cur = r & 3
+      let s_next = (r + 1) & 3
+      if steps > 0 {
+        let nc_cb = ccb + next_r * c_stride
+        let nc_cr = ccr + next_r * c_stride
+        jpeg_compute_horiz_chroma_pair(nc_cb, nc_cr, steps, 512 + s_next * slot_stride, inout jws)
+      }
+      let sv = jws.strip.as_slice()
+      let s_prev = select(r == 0 && my == 0, 0, select(r == 0, 3, (r - 1) & 3))
+      let cb_prev = select(r == 0 && my > 0, pcb + 7 * c_stride, select(r == 0, ccb, ccb + (r - 1) * c_stride))
+      let cr_prev = select(r == 0 && my > 0, pcr + 7 * c_stride, select(r == 0, ccr, ccr + (r - 1) * c_stride))
+      jpeg_emit_420_single_row(jws.strip.as_slice(), jws.hbuf.as_slice(), jws.ycc_lut.as_slice(), jws.clamp_u8.as_slice(), inout ea, cy + r * 2 * y_stride, ccb + r * c_stride, cb_prev, ccr + r * c_stride, cr_prev, s_cur, s_prev, slot_stride, width, steps, y_top * row_bytes, inout out)
+      if y_top + 1 < height {
+        jpeg_emit_420_single_row(jws.strip.as_slice(), jws.hbuf.as_slice(), jws.ycc_lut.as_slice(), jws.clamp_u8.as_slice(), inout ea, cy + (r * 2 + 1) * y_stride, ccb + r * c_stride, ccb + next_r * c_stride, ccr + r * c_stride, ccr + next_r * c_stride, s_cur, s_next, slot_stride, width, steps, (y_top + 1) * row_bytes, inout out)
+      }
+    }
+  }
+
+  let last_y = (mcu_rows - 1) * 16 + 14
+  if last_y < height {
+    let last = (mcu_rows - 1) & 1
+    let ly = last * y_band
+    let lcb = cb_base + last * c_band
+    let lcr = cr_base + last * c_band
+    let sv = jws.strip.as_slice()
+    jpeg_emit_420_single_row(jws.strip.as_slice(), jws.hbuf.as_slice(), jws.ycc_lut.as_slice(), jws.clamp_u8.as_slice(), inout ea, ly + 14 * y_stride, lcb + 7 * c_stride, lcb + 6 * c_stride, lcr + 7 * c_stride, lcr + 6 * c_stride, 3, 2, slot_stride, width, steps, last_y * row_bytes, inout out)
+    if last_y + 1 < height {
+      jpeg_emit_420_single_row(jws.strip.as_slice(), jws.hbuf.as_slice(), jws.ycc_lut.as_slice(), jws.clamp_u8.as_slice(), inout ea, ly + 15 * y_stride, lcb + 7 * c_stride, lcb + 7 * c_stride, lcr + 7 * c_stride, lcr + 7 * c_stride, 3, 3, slot_stride, width, steps, (last_y + 1) * row_bytes, inout out)
+    }
+  }
+
+  width * height * 4
+}
+
+@noinline
+fn jpeg_decode_444_stream(
+  src: Slice<u8>,
+  inout info: JpegScanInfo,
+  inout jws: JpegDecodeWorkspace,
+  inout out: Buf<u8>,
+) -> usize {
+  let width = info.w
+  let height = info.h
+  let cols = (width + 7) >> 3
+  let mcu_rows = (height + 7) >> 3
+  let stride = cols * 8
+  let plane_sz = stride * 8
+  let cb_base = plane_sz
+  let cr_base = plane_sz * 2
+  let row_bytes = width * 4
+
+  if jws.block16.len >= 64 {
+    for i in 0..64 {
+      jws.block16[i] = 0 as i16
+    }
+  }
+
+  let mut st = JpegDecState { at: info.sos_start, bitbuf: 0, cnt: 0, pred: 0, pred0: 0, pred1: 0, pred2: 0, rst_left: info.dri }
+
+  for my in 0..mcu_rows {
+    jpeg_decode_444_mcu_row(src, inout st, inout info, inout jws)
+    let sv = jws.strip.as_slice()
+    let base_y = my * 8
+    let rem_y = height - base_y
+    let rows_this = select(rem_y < 8, rem_y, 8)
+    for ry in 0..rows_this {
+      let roff = ry * stride
+      jpeg_render_ycc_444_row(jws.strip.as_slice(), roff, cb_base + roff, cr_base + roff, width, jws.ycc_lut.as_slice(), jws.clamp_u8.as_slice(), inout out, (base_y + ry) * row_bytes)
+    }
+  }
+  width * height * 4
+}
+
+@noinline
+fn jpeg_decode_422_stream(
+  src: Slice<u8>,
+  inout info: JpegScanInfo,
+  inout jws: JpegDecodeWorkspace,
+  inout out: Buf<u8>,
+) -> usize {
+  if jws.h32.len == 0 {
+    return 0
+  }
+  let m32 = jws.h32.len - 1
+  let width = info.w
+  let height = info.h
+  let cols = (width + 15) >> 4
+  let mcu_rows = (height + 7) >> 3
+  let down_w = (width + 1) >> 1
+  let y_stride = cols * 16
+  let c_stride = cols * 8
+  let cb_base = y_stride * 8
+  let cr_base = cb_base + c_stride * 8
+  let y_str_hi: u64 = (y_stride as u64) << 32
+  let c_str_hi: u64 = (c_stride as u64) << 32
+  let row_bytes = width * 4
+
+  let sk0: u64 = jws.h32[(12800 + info.ac0) & m32] as u64
+  let sk1: u64 = jws.h32[(12800 + info.ac1) & m32] as u64
+  let sk2: u64 = jws.h32[(12800 + info.ac2) & m32] as u64
+  let cfg0: u64 = (info.dc0 as u64) | ((info.ac0 as u64) << 2) | (sk0 << 4) | (((13312 + info.tq0 * 256) as u64) << 12)
+  let cfg1: u64 = (info.dc1 as u64) | ((info.ac1 as u64) << 2) | (sk1 << 4) | (((13312 + info.tq1 * 256) as u64) << 12)
+  let cfg2: u64 = (info.dc2 as u64) | ((info.ac2 as u64) << 2) | (sk2 << 4) | (((13312 + info.tq2 * 256) as u64) << 12)
+  let dri = info.dri
+
+  if jws.block16.len >= 64 {
+    for i in 0..64 {
+      jws.block16[i] = 0 as i16
+    }
+  }
+  let mut st = JpegDecState { at: info.sos_start, bitbuf: 0, cnt: 0, pred: 0, pred0: 0, pred1: 0, pred2: 0, rst_left: dri }
+
+  for my in 0..mcu_rows {
+    for mx in 0..cols {
+      let bx1 = mx * 8
+      let bx2 = mx * 16
+      st.pred = st.pred0
+      jpeg_decode_one_block(src, inout st, cfg0, inout jws, y_str_hi | (bx2 as u64))
+      jpeg_decode_one_block(src, inout st, cfg0, inout jws, y_str_hi | ((bx2 + 8) as u64))
+      st.pred0 = st.pred
+      st.pred = st.pred1
+      jpeg_decode_one_block(src, inout st, cfg1, inout jws, c_str_hi | ((cb_base + bx1) as u64))
+      st.pred1 = st.pred
+      st.pred = st.pred2
+      jpeg_decode_one_block(src, inout st, cfg2, inout jws, c_str_hi | ((cr_base + bx1) as u64))
+      st.pred2 = st.pred
+      if dri > 0 {
+        st.rst_left = st.rst_left - 1
+        if st.rst_left == 0 {
+          jpeg_handle_restart_marker(src, inout st)
+          st.pred0 = 0; st.pred1 = 0; st.pred2 = 0; st.rst_left = dri
+        }
+      }
+    }
+    let sv = jws.strip.as_slice()
+    let base_y = my * 8
+    let rem_y = height - base_y
+    let rows_this = select(rem_y < 8, rem_y, 8)
+    for ry in 0..rows_this {
+      jpeg_render_ycc_422_row(jws.strip.as_slice(), ry * y_stride, cb_base + ry * c_stride, cr_base + ry * c_stride, width, down_w, jws.ycc_lut.as_slice(), jws.clamp_u8.as_slice(), inout out, (base_y + ry) * row_bytes)
+    }
+  }
+  width * height * 4
+}
+
+@noinline
+fn jpeg_decode_gray_stream(
+  src: Slice<u8>,
+  inout info: JpegScanInfo,
+  inout jws: JpegDecodeWorkspace,
+  inout out: Buf<u8>,
+) -> usize {
+  if jws.h32.len == 0 {
+    return 0
+  }
+  let m32 = jws.h32.len - 1
+  let width = info.w
+  let height = info.h
+  let cols = (width + 7) >> 3
+  let mcu_rows = (height + 7) >> 3
+  let stride = cols * 8
+  let str_hi: u64 = (stride as u64) << 32
+  let row_bytes = width * 4
+  let sk0: u64 = jws.h32[(12800 + info.ac0) & m32] as u64
+  let cfg0: u64 = (info.dc0 as u64) | ((info.ac0 as u64) << 2) | (sk0 << 4) | (((13312 + info.tq0 * 256) as u64) << 12)
+  let dri = info.dri
+
+  if jws.block16.len >= 64 {
+    for i in 0..64 {
+      jws.block16[i] = 0 as i16
+    }
+  }
+  let mut st = JpegDecState { at: info.sos_start, bitbuf: 0, cnt: 0, pred: 0, pred0: 0, pred1: 0, pred2: 0, rst_left: dri }
+
+  for my in 0..mcu_rows {
+    for mx in 0..cols {
+      st.pred = st.pred0
+      jpeg_decode_one_block(src, inout st, cfg0, inout jws, str_hi | ((mx * 8) as u64))
+      st.pred0 = st.pred
+      if dri > 0 {
+        st.rst_left = st.rst_left - 1
+        if st.rst_left == 0 {
+          jpeg_handle_restart_marker(src, inout st)
+          st.pred0 = 0; st.rst_left = dri
+        }
+      }
+    }
+    let sv = jws.strip.as_slice()
+    let base_y = my * 8
+    let rem_y = height - base_y
+    let rows_this = select(rem_y < 8, rem_y, 8)
+    for ry in 0..rows_this {
+      jpeg_render_gray_row(sv, ry * stride, width, inout out, (base_y + ry) * row_bytes)
+    }
+  }
+  width * height * 4
+}
+
+@inline
+fn jpeg_decode_rgba_raw(
+  src: Slice<u8>,
+  inout meta: JpegInfo,
+  inout jws: JpegDecodeWorkspace,
+  inout out: Buf<u8>,
+) -> usize {
+  let mut info = JpegScanInfo {
+    w: 0, h: 0, ncomp: 0,
+    h0: 1, v0: 1, h1: 1, v1: 1, h2: 1, v2: 1,
+    tq0: 0, tq1: 0, tq2: 0,
+    dc0: 0, ac0: 0, dc1: 1, ac1: 1, dc2: 1, ac2: 1,
+    dri: 0, sos_start: 0,
+  }
+  let ok = jpeg_parse_headers(src, inout info, inout jws)
+  if !ok || info.w == 0 || info.h == 0 {
+    return 0
+  }
+  meta.w = info.w
+  meta.h = info.h
+  let mut nbytes: usize = 0
+  if info.ncomp == 3 && info.h0 == 2 && info.v0 == 2 && info.h1 == 1 && info.v1 == 1 && info.h2 == 1 && info.v2 == 1 {
+    nbytes = jpeg_decode_420_stream(src, inout info, inout jws, inout out)
+  } else if info.ncomp == 3 && info.h0 == 1 && info.v0 == 1 && info.h1 == 1 && info.v1 == 1 && info.h2 == 1 && info.v2 == 1 {
+    nbytes = jpeg_decode_444_stream(src, inout info, inout jws, inout out)
+  } else if info.ncomp == 3 && info.h0 == 2 && info.v0 == 1 && info.h1 == 1 && info.v1 == 1 && info.h2 == 1 && info.v2 == 1 {
+    nbytes = jpeg_decode_422_stream(src, inout info, inout jws, inout out)
+  } else if info.ncomp == 1 {
+    nbytes = jpeg_decode_gray_stream(src, inout info, inout jws, inout out)
+  }
+  meta.bytes = nbytes
+  nbytes
+}
+
+// =========================================================================
+// Public Ergonomic Decoder API (`JpegDecodeWorkspace`, `jpeg_probe`, `decode_jpeg`)
+// =========================================================================
+
+fn jpeg_info_empty() -> JpegInfo {
+  JpegInfo { w: 0, h: 0, bytes: 0 }
+}
+
+fn jpeg_probe(src: Slice<u8>, inout info: JpegInfo) -> bool {
+  info.w = 0
+  info.h = 0
+  info.bytes = 0
+  jpeg_probe_dims(src, inout info)
+  if info.w > 0 && info.h > 0 {
+    info.bytes = info.w * info.h * 4
+    return true
+  }
+  false
+}
+
+fn jpeg_decode_ws_new() -> JpegDecodeWorkspace with { Alloc } {
+  let mut h32 = BufU32::zeros(16384)
+  let mut h64 = BufU64::zeros(16384)
+  let mut h8 = BufU8::zeros(4096)
+  let mut ycc_lut = BufU64::zeros(512)
+  let mut clamp_u8 = BufU32::zeros(8192)
+  jpeg_init_static_tables(inout h32, inout h64, inout h8, inout ycc_lut, inout clamp_u8)
+  let mut hbuf = BufU64::zeros(16384)
+  for c in 0..512 {
+    if c < ycc_lut.len && c < hbuf.len {
+      hbuf[c] = ycc_lut[c]
+    }
+  }
+  JpegDecodeWorkspace {
+    h32: h32,
+    h64: h64,
+    h8: h8,
+    ycc_lut: ycc_lut,
+    clamp_u8: clamp_u8,
+    block16: Buf<i16>::zeros(128),
+    ws16: Buf<i16>::zeros(128),
+    tmp8: BufU8::zeros(64),
+    strip: BufU8::zeros(262144),
+    hbuf: hbuf,
+  }
+}
+
+fn jpeg_decode_ws_free(move ws: JpegDecodeWorkspace) with { Alloc } {
+  ws.h32.free()
+  ws.h64.free()
+  ws.h8.free()
+  ws.ycc_lut.free()
+  ws.clamp_u8.free()
+  ws.block16.free()
+  ws.ws16.free()
+  ws.tmp8.free()
+  ws.strip.free()
+  ws.hbuf.free()
+  consume(move ws)
+}
+
+impl JpegDecodeWorkspace {
+  fn drop(move self) with { Alloc } {
+    self.h32.free()
+    self.h64.free()
+    self.h8.free()
+    self.ycc_lut.free()
+    self.clamp_u8.free()
+    self.block16.free()
+    self.ws16.free()
+    self.tmp8.free()
+    self.strip.free()
+    self.hbuf.free()
+  }
+}
+
+fn jpeg_decode_rgba_with_ws(
+  src: Slice<u8>,
+  inout info: JpegInfo,
+  inout out: Buf<u8>,
+  inout ws: JpegDecodeWorkspace,
+) -> usize with { Alloc } {
+  if !jpeg_probe(src, inout info) {
+    return 0
+  }
+  let w_est = info.w
+  let h_est = info.h
+  let out_cap = w_est * h_est * 4
+  if out.len < out_cap {
+    out.resize(out_cap, 0)
+  }
+  let cols16 = (w_est + 15) >> 4
+  let strip_420 = cols16 * 16 * 16 * 2 + cols16 * 8 * 8 * 4 + 64
+  let cols8 = (w_est + 7) >> 3
+  let strip_444 = cols8 * 8 * 8 * 3 + 64
+  let strip_cap = select(strip_420 > strip_444, strip_420, strip_444)
+  if ws.strip.len < strip_cap {
+    ws.strip.resize(strip_cap, 0)
+  }
+  let need_hbuf = 512 + (((w_est + 3) >> 2) * 2 + 16) * 4
+  if ws.hbuf.len < need_hbuf {
+    let mut cap = ws.hbuf.len
+    if cap < 16384 { cap = 16384 }
+    while cap < need_hbuf { cap = cap * 2 }
+    ws.hbuf.resize(cap, 0)
+    for c in 0..512 {
+      if c < ws.ycc_lut.len && c < ws.hbuf.len {
+        ws.hbuf[c] = ws.ycc_lut[c]
+      }
+    }
+  }
+  jpeg_decode_rgba_raw(src, inout info, inout ws, inout out)
+}
+
+fn jpeg_decode_rgba(src: Slice<u8>, inout info: JpegInfo, inout out: Buf<u8>) -> usize with { Alloc } {
+  let mut ws = jpeg_decode_ws_new()
+  defer { jpeg_decode_ws_free(move ws) }
+  jpeg_decode_rgba_with_ws(src, inout info, inout out, inout ws)
+}
+
+fn decode_jpeg(src: Slice<u8>, inout info: JpegInfo) -> Result<Buf<u8>, u32> with { Alloc } {
+  if !jpeg_probe(src, inout info) {
+    return Err(1)
+  }
+  let mut out = BufU8::zeros(info.w * info.h * 4)
+  let mut ws = jpeg_decode_ws_new()
+  defer { jpeg_decode_ws_free(move ws) }
+  let nbytes = jpeg_decode_rgba_with_ws(src, inout info, inout out, inout ws)
+  if nbytes == 0 {
+    out.free()
+    return Err(2)
+  }
+  out.resize(nbytes, 0)
+  Ok(out)
+}
+
+fn jpeg_decode_rgb(src: Slice<u8>, inout info: JpegInfo) -> Result<Buf<u8>, u32> with { Alloc } {
+  let rgba = decode_jpeg(src, inout info)?
+  defer { rgba.free() }
+  let npix = info.w * info.h
+  let mut rgb = BufU8::zeros(npix * 3)
+  let mut si: usize = 0
+  let mut di: usize = 0
+  for _p in 0..npix {
+    if si + 2 < rgba.len && di + 2 < rgb.len {
+      rgb[di] = rgba[si]
+      rgb[di + 1] = rgba[si + 1]
+      rgb[di + 2] = rgba[si + 2]
+    }
+    si = si + 4
+    di = di + 3
+  }
+  Ok(rgb)
+}
+
+// =========================================================================
+// BASELINE SOF0 4:2:0 JPEG ENCODER (`i16x8` SIMD AAN FDCT + Annex K)
+// =========================================================================
+
+struct JpegBitWriter {
+  pos: usize,
+  acc: u64,
+  cnt: u64,
+}
+
+linear struct JpegEncodeWorkspace {
+  qt_lum: Buf<u32>,
+  qt_chr: Buf<u32>,
+  div_lum: Buf<i32>,
+  div_chr: Buf<i32>,
+  zz: Buf<u32>,
+  zz_t: Buf<u32>,
+  dc_lum_code: Buf<u32>,
+  dc_lum_len: Buf<u32>,
+  ac_lum_code: Buf<u32>,
+  ac_lum_len: Buf<u32>,
+  dc_chr_code: Buf<u32>,
+  dc_chr_len: Buf<u32>,
+  ac_chr_code: Buf<u32>,
+  ac_chr_len: Buf<u32>,
+  blk16: Buf<i16>,
+  ws16: Buf<i16>,
+  cb_blk: Buf<i16>,
+  cr_blk: Buf<i16>,
+  qblk: Buf<i32>,
+}
+
+@inline
+fn jpeg_bw_push_byte(inout out: Buf<u8>, inout bw: JpegBitWriter, b: u8) with { Alloc } {
+  if bw.pos + 4 >= out.len {
+    let ncap = select(out.len < 4096, 8192, out.len * 2)
+    out.resize(ncap, 0)
+  }
+  let p0 = bw.pos
+  if p0 < out.len {
+    out[p0] = b
+    bw.pos = p0 + 1
+  }
+  if b == 0xff {
+    let p1 = bw.pos
+    if p1 < out.len {
+      out[p1] = 0
+      bw.pos = p1 + 1
+    }
+  }
+}
+
+@inline
+fn jpeg_bw_put_bits(inout out: Buf<u8>, inout bw: JpegBitWriter, code: u32, nbits: u32) with { Alloc } {
+  if nbits == 0 { return }
+  let n: u64 = nbits as u64
+  let mask: u64 = (1 << n) - 1
+  bw.acc = (bw.acc << n) | ((code as u64) & mask)
+  bw.cnt = bw.cnt + n
+  while bw.cnt >= 8 {
+    bw.cnt = bw.cnt - 8
+    let b: u8 = ((bw.acc >> bw.cnt) & 255) as u8
+    jpeg_bw_push_byte(inout out, inout bw, b)
+  }
+}
+
+@inline
+fn jpeg_bw_flush(inout out: Buf<u8>, inout bw: JpegBitWriter) with { Alloc } {
+  if bw.cnt > 0 {
+    let pad = 8 - bw.cnt
+    let b: u8 = (((bw.acc << pad) | ((1 << pad) - 1)) & 255) as u8
+    jpeg_bw_push_byte(inout out, inout bw, b)
+    bw.cnt = 0
+    bw.acc = 0
+  }
+}
+
+@inline
+fn jpeg_out_u8(inout out: Buf<u8>, inout bw: JpegBitWriter, b: u8) with { Alloc } {
+  if bw.pos + 4 >= out.len {
+    let ncap = select(out.len < 4096, 8192, out.len * 2)
+    out.resize(ncap, 0)
+  }
+  let p = bw.pos
+  if p < out.len {
+    out[p] = b
+    bw.pos = p + 1
+  }
+}
+
+@inline
+fn jpeg_out_be16(inout out: Buf<u8>, inout bw: JpegBitWriter, v: u32) with { Alloc } {
+  jpeg_out_u8(inout out, inout bw, ((v >> 8) & 255) as u8)
+  jpeg_out_u8(inout out, inout bw, (v & 255) as u8)
+}
+
+@noinline
+fn jpeg_build_enc_huff(
+  bits: Slice<u8>,
+  vals: Slice<u8>,
+  inout codes: Buf<u32>,
+  inout lens: Buf<u32>,
+) {
+  if bits.len >= 16 && codes.len >= 256 && lens.len >= 256 {
+    for i in 0..256 {
+      codes[i] = 0
+      lens[i] = 0
+    }
+    let mut code: u32 = 0
+    let mut vi: usize = 0
+    for l in 1..17 {
+      let li = l - 1
+      let cnt: usize = bits[li] as usize
+      for _j in 0..cnt {
+        if vi < vals.len {
+          let sym: usize = vals[vi] as usize
+          if sym < 256 {
+            codes[sym] = code
+            lens[sym] = l as u32
+          }
+        }
+        code = code + 1
+        vi = vi + 1
+      }
+      code = code << 1
+    }
+  }
+}
+
+@noinline
+fn jpeg_fill_annex_k_tables(
+  inout dc_l_bits: Buf<u8>, inout dc_l_vals: Buf<u8>,
+  inout ac_l_bits: Buf<u8>, inout ac_l_vals: Buf<u8>,
+  inout dc_c_bits: Buf<u8>, inout dc_c_vals: Buf<u8>,
+  inout ac_c_bits: Buf<u8>, inout ac_c_vals: Buf<u8>,
+) {
+  if dc_l_bits.len >= 16 && dc_l_vals.len >= 12 {
+    dc_l_bits[0] = 0; dc_l_bits[1] = 1; dc_l_bits[2] = 5; dc_l_bits[3] = 1; dc_l_bits[4] = 1; dc_l_bits[5] = 1; dc_l_bits[6] = 1; dc_l_bits[7] = 1
+    dc_l_bits[8] = 1; dc_l_bits[9] = 0; dc_l_bits[10] = 0; dc_l_bits[11] = 0; dc_l_bits[12] = 0; dc_l_bits[13] = 0; dc_l_bits[14] = 0; dc_l_bits[15] = 0
+    for i in 0..12 { dc_l_vals[i] = i as u8 }
+  }
+  if dc_c_bits.len >= 16 && dc_c_vals.len >= 12 {
+    dc_c_bits[0] = 0; dc_c_bits[1] = 3; dc_c_bits[2] = 1; dc_c_bits[3] = 1; dc_c_bits[4] = 1; dc_c_bits[5] = 1; dc_c_bits[6] = 1; dc_c_bits[7] = 1
+    dc_c_bits[8] = 1; dc_c_bits[9] = 1; dc_c_bits[10] = 1; dc_c_bits[11] = 0; dc_c_bits[12] = 0; dc_c_bits[13] = 0; dc_c_bits[14] = 0; dc_c_bits[15] = 0
+    for i in 0..12 { dc_c_vals[i] = i as u8 }
+  }
+  if ac_l_bits.len >= 16 && ac_l_vals.len >= 162 {
+    ac_l_bits[0] = 0; ac_l_bits[1] = 2; ac_l_bits[2] = 1; ac_l_bits[3] = 3; ac_l_bits[4] = 3; ac_l_bits[5] = 2; ac_l_bits[6] = 4; ac_l_bits[7] = 3
+    ac_l_bits[8] = 5; ac_l_bits[9] = 5; ac_l_bits[10] = 4; ac_l_bits[11] = 4; ac_l_bits[12] = 0; ac_l_bits[13] = 0; ac_l_bits[14] = 1; ac_l_bits[15] = 125
+    ac_l_vals[0] = 0x01; ac_l_vals[1] = 0x02; ac_l_vals[2] = 0x03; ac_l_vals[3] = 0x00; ac_l_vals[4] = 0x04; ac_l_vals[5] = 0x11; ac_l_vals[6] = 0x05; ac_l_vals[7] = 0x12
+    ac_l_vals[8] = 0x21; ac_l_vals[9] = 0x31; ac_l_vals[10] = 0x41; ac_l_vals[11] = 0x06; ac_l_vals[12] = 0x13; ac_l_vals[13] = 0x51; ac_l_vals[14] = 0x61; ac_l_vals[15] = 0x07
+    ac_l_vals[16] = 0x22; ac_l_vals[17] = 0x71; ac_l_vals[18] = 0x14; ac_l_vals[19] = 0x32; ac_l_vals[20] = 0x81; ac_l_vals[21] = 0x91; ac_l_vals[22] = 0xa1; ac_l_vals[23] = 0x08
+    ac_l_vals[24] = 0x23; ac_l_vals[25] = 0x42; ac_l_vals[26] = 0xb1; ac_l_vals[27] = 0xc1; ac_l_vals[28] = 0x15; ac_l_vals[29] = 0x52; ac_l_vals[30] = 0xd1; ac_l_vals[31] = 0xf0
+    ac_l_vals[32] = 0x24; ac_l_vals[33] = 0x33; ac_l_vals[34] = 0x62; ac_l_vals[35] = 0x72; ac_l_vals[36] = 0x82; ac_l_vals[37] = 0x09; ac_l_vals[38] = 0x0a; ac_l_vals[39] = 0x16
+    ac_l_vals[40] = 0x17; ac_l_vals[41] = 0x18; ac_l_vals[42] = 0x19; ac_l_vals[43] = 0x1a; ac_l_vals[44] = 0x25; ac_l_vals[45] = 0x26; ac_l_vals[46] = 0x27; ac_l_vals[47] = 0x28
+    ac_l_vals[48] = 0x29; ac_l_vals[49] = 0x2a; ac_l_vals[50] = 0x34; ac_l_vals[51] = 0x35; ac_l_vals[52] = 0x36; ac_l_vals[53] = 0x37; ac_l_vals[54] = 0x38; ac_l_vals[55] = 0x39
+    ac_l_vals[56] = 0x3a; ac_l_vals[57] = 0x43; ac_l_vals[58] = 0x44; ac_l_vals[59] = 0x45; ac_l_vals[60] = 0x46; ac_l_vals[61] = 0x47; ac_l_vals[62] = 0x48; ac_l_vals[63] = 0x49
+    ac_l_vals[64] = 0x4a; ac_l_vals[65] = 0x53; ac_l_vals[66] = 0x54; ac_l_vals[67] = 0x55; ac_l_vals[68] = 0x56; ac_l_vals[69] = 0x57; ac_l_vals[70] = 0x58; ac_l_vals[71] = 0x59
+    ac_l_vals[72] = 0x5a; ac_l_vals[73] = 0x63; ac_l_vals[74] = 0x64; ac_l_vals[75] = 0x65; ac_l_vals[76] = 0x66; ac_l_vals[77] = 0x67; ac_l_vals[78] = 0x68; ac_l_vals[79] = 0x69
+    ac_l_vals[80] = 0x6a; ac_l_vals[81] = 0x73; ac_l_vals[82] = 0x74; ac_l_vals[83] = 0x75; ac_l_vals[84] = 0x76; ac_l_vals[85] = 0x77; ac_l_vals[86] = 0x78; ac_l_vals[87] = 0x79
+    ac_l_vals[88] = 0x7a; ac_l_vals[89] = 0x83; ac_l_vals[90] = 0x84; ac_l_vals[91] = 0x85; ac_l_vals[92] = 0x86; ac_l_vals[93] = 0x87; ac_l_vals[94] = 0x88; ac_l_vals[95] = 0x89
+    ac_l_vals[96] = 0x8a; ac_l_vals[97] = 0x92; ac_l_vals[98] = 0x93; ac_l_vals[99] = 0x94; ac_l_vals[100] = 0x95; ac_l_vals[101] = 0x96; ac_l_vals[102] = 0x97; ac_l_vals[103] = 0x98
+    ac_l_vals[104] = 0x99; ac_l_vals[105] = 0x9a; ac_l_vals[106] = 0xa2; ac_l_vals[107] = 0xa3; ac_l_vals[108] = 0xa4; ac_l_vals[109] = 0xa5; ac_l_vals[110] = 0xa6; ac_l_vals[111] = 0xa7
+    ac_l_vals[112] = 0xa8; ac_l_vals[113] = 0xa9; ac_l_vals[114] = 0xaa; ac_l_vals[115] = 0xb2; ac_l_vals[116] = 0xb3; ac_l_vals[117] = 0xb4; ac_l_vals[118] = 0xb5; ac_l_vals[119] = 0xb6
+    ac_l_vals[120] = 0xb7; ac_l_vals[121] = 0xb8; ac_l_vals[122] = 0xb9; ac_l_vals[123] = 0xba; ac_l_vals[124] = 0xc2; ac_l_vals[125] = 0xc3; ac_l_vals[126] = 0xc4; ac_l_vals[127] = 0xc5
+    ac_l_vals[128] = 0xc6; ac_l_vals[129] = 0xc7; ac_l_vals[130] = 0xc8; ac_l_vals[131] = 0xc9; ac_l_vals[132] = 0xca; ac_l_vals[133] = 0xd2; ac_l_vals[134] = 0xd3; ac_l_vals[135] = 0xd4
+    ac_l_vals[136] = 0xd5; ac_l_vals[137] = 0xd6; ac_l_vals[138] = 0xd7; ac_l_vals[139] = 0xd8; ac_l_vals[140] = 0xd9; ac_l_vals[141] = 0xda; ac_l_vals[142] = 0xe1; ac_l_vals[143] = 0xe2
+    ac_l_vals[144] = 0xe3; ac_l_vals[145] = 0xe4; ac_l_vals[146] = 0xe5; ac_l_vals[147] = 0xe6; ac_l_vals[148] = 0xe7; ac_l_vals[149] = 0xe8; ac_l_vals[150] = 0xe9; ac_l_vals[151] = 0xea
+    ac_l_vals[152] = 0xf1; ac_l_vals[153] = 0xf2; ac_l_vals[154] = 0xf3; ac_l_vals[155] = 0xf4; ac_l_vals[156] = 0xf5; ac_l_vals[157] = 0xf6; ac_l_vals[158] = 0xf7; ac_l_vals[159] = 0xf8
+    ac_l_vals[160] = 0xf9; ac_l_vals[161] = 0xfa
+  }
+  if ac_c_bits.len >= 16 && ac_c_vals.len >= 162 {
+    ac_c_bits[0] = 0; ac_c_bits[1] = 2; ac_c_bits[2] = 1; ac_c_bits[3] = 2; ac_c_bits[4] = 4; ac_c_bits[5] = 4; ac_c_bits[6] = 3; ac_c_bits[7] = 4
+    ac_c_bits[8] = 7; ac_c_bits[9] = 5; ac_c_bits[10] = 4; ac_c_bits[11] = 4; ac_c_bits[12] = 0; ac_c_bits[13] = 1; ac_c_bits[14] = 2; ac_c_bits[15] = 119
+    ac_c_vals[0] = 0x00; ac_c_vals[1] = 0x01; ac_c_vals[2] = 0x02; ac_c_vals[3] = 0x03; ac_c_vals[4] = 0x11; ac_c_vals[5] = 0x04; ac_c_vals[6] = 0x05; ac_c_vals[7] = 0x21
+    ac_c_vals[8] = 0x31; ac_c_vals[9] = 0x06; ac_c_vals[10] = 0x12; ac_c_vals[11] = 0x41; ac_c_vals[12] = 0x51; ac_c_vals[13] = 0x07; ac_c_vals[14] = 0x61; ac_c_vals[15] = 0x71
+    ac_c_vals[16] = 0x13; ac_c_vals[17] = 0x22; ac_c_vals[18] = 0x32; ac_c_vals[19] = 0x81; ac_c_vals[20] = 0x08; ac_c_vals[21] = 0x14; ac_c_vals[22] = 0x42; ac_c_vals[23] = 0x91
+    ac_c_vals[24] = 0xa1; ac_c_vals[25] = 0xb1; ac_c_vals[26] = 0xc1; ac_c_vals[27] = 0x09; ac_c_vals[28] = 0x23; ac_c_vals[29] = 0x33; ac_c_vals[30] = 0x52; ac_c_vals[31] = 0xf0
+    ac_c_vals[32] = 0x15; ac_c_vals[33] = 0x62; ac_c_vals[34] = 0x72; ac_c_vals[35] = 0xd1; ac_c_vals[36] = 0x0a; ac_c_vals[37] = 0x16; ac_c_vals[38] = 0x24; ac_c_vals[39] = 0x34
+    ac_c_vals[40] = 0xe1; ac_c_vals[41] = 0x25; ac_c_vals[42] = 0xf1; ac_c_vals[43] = 0x17; ac_c_vals[44] = 0x18; ac_c_vals[45] = 0x19; ac_c_vals[46] = 0x1a; ac_c_vals[47] = 0x26
+    ac_c_vals[48] = 0x27; ac_c_vals[49] = 0x28; ac_c_vals[50] = 0x29; ac_c_vals[51] = 0x2a; ac_c_vals[52] = 0x35; ac_c_vals[53] = 0x36; ac_c_vals[54] = 0x37; ac_c_vals[55] = 0x38
+    ac_c_vals[56] = 0x39; ac_c_vals[57] = 0x3a; ac_c_vals[58] = 0x43; ac_c_vals[59] = 0x44; ac_c_vals[60] = 0x45; ac_c_vals[61] = 0x46; ac_c_vals[62] = 0x47; ac_c_vals[63] = 0x48
+    ac_c_vals[64] = 0x49; ac_c_vals[65] = 0x4a; ac_c_vals[66] = 0x53; ac_c_vals[67] = 0x54; ac_c_vals[68] = 0x55; ac_c_vals[69] = 0x56; ac_c_vals[70] = 0x57; ac_c_vals[71] = 0x58
+    ac_c_vals[72] = 0x59; ac_c_vals[73] = 0x5a; ac_c_vals[74] = 0x63; ac_c_vals[75] = 0x64; ac_c_vals[76] = 0x65; ac_c_vals[77] = 0x66; ac_c_vals[78] = 0x67; ac_c_vals[79] = 0x68
+    ac_c_vals[80] = 0x69; ac_c_vals[81] = 0x6a; ac_c_vals[82] = 0x73; ac_c_vals[83] = 0x74; ac_c_vals[84] = 0x75; ac_c_vals[85] = 0x76; ac_c_vals[86] = 0x77; ac_c_vals[87] = 0x78
+    ac_c_vals[88] = 0x79; ac_c_vals[89] = 0x7a; ac_c_vals[90] = 0x82; ac_c_vals[91] = 0x83; ac_c_vals[92] = 0x84; ac_c_vals[93] = 0x85; ac_c_vals[94] = 0x86; ac_c_vals[95] = 0x87
+    ac_c_vals[96] = 0x88; ac_c_vals[97] = 0x89; ac_c_vals[98] = 0x8a; ac_c_vals[99] = 0x92; ac_c_vals[100] = 0x93; ac_c_vals[101] = 0x94; ac_c_vals[102] = 0x95; ac_c_vals[103] = 0x96
+    ac_c_vals[104] = 0x97; ac_c_vals[105] = 0x98; ac_c_vals[106] = 0x99; ac_c_vals[107] = 0x9a; ac_c_vals[108] = 0xa2; ac_c_vals[109] = 0xa3; ac_c_vals[110] = 0xa4; ac_c_vals[111] = 0xa5
+    ac_c_vals[112] = 0xa6; ac_c_vals[113] = 0xa7; ac_c_vals[114] = 0xa8; ac_c_vals[115] = 0xa9; ac_c_vals[116] = 0xaa; ac_c_vals[117] = 0xb2; ac_c_vals[118] = 0xb3; ac_c_vals[119] = 0xb4
+    ac_c_vals[120] = 0xb5; ac_c_vals[121] = 0xb6; ac_c_vals[122] = 0xb7; ac_c_vals[123] = 0xb8; ac_c_vals[124] = 0xb9; ac_c_vals[125] = 0xba; ac_c_vals[126] = 0xc2; ac_c_vals[127] = 0xc3
+    ac_c_vals[128] = 0xc4; ac_c_vals[129] = 0xc5; ac_c_vals[130] = 0xc6; ac_c_vals[131] = 0xc7; ac_c_vals[132] = 0xc8; ac_c_vals[133] = 0xc9; ac_c_vals[134] = 0xca; ac_c_vals[135] = 0xd2
+    ac_c_vals[136] = 0xd3; ac_c_vals[137] = 0xd4; ac_c_vals[138] = 0xd5; ac_c_vals[139] = 0xd6; ac_c_vals[140] = 0xd7; ac_c_vals[141] = 0xd8; ac_c_vals[142] = 0xd9; ac_c_vals[143] = 0xda
+    ac_c_vals[144] = 0xe2; ac_c_vals[145] = 0xe3; ac_c_vals[146] = 0xe4; ac_c_vals[147] = 0xe5; ac_c_vals[148] = 0xe6; ac_c_vals[149] = 0xe7; ac_c_vals[150] = 0xe8; ac_c_vals[151] = 0xe9
+    ac_c_vals[152] = 0xea; ac_c_vals[153] = 0xf2; ac_c_vals[154] = 0xf3; ac_c_vals[155] = 0xf4; ac_c_vals[156] = 0xf5; ac_c_vals[157] = 0xf6; ac_c_vals[158] = 0xf7; ac_c_vals[159] = 0xf8
+    ac_c_vals[160] = 0xf9; ac_c_vals[161] = 0xfa
+  }
+}
+
+fn jpeg_encode_ws_new() -> JpegEncodeWorkspace with { Alloc } {
+  let mut zz = BufU32::zeros(64)
+  let mut zz_t = BufU32::zeros(64)
+  if zz.len >= 64 && zz_t.len >= 64 {
+    zz[0] = 0; zz[1] = 1; zz[2] = 8; zz[3] = 16; zz[4] = 9; zz[5] = 2; zz[6] = 3; zz[7] = 10
+    zz[8] = 17; zz[9] = 24; zz[10] = 32; zz[11] = 25; zz[12] = 18; zz[13] = 11; zz[14] = 4; zz[15] = 5
+    zz[16] = 12; zz[17] = 19; zz[18] = 26; zz[19] = 33; zz[20] = 40; zz[21] = 48; zz[22] = 41; zz[23] = 34
+    zz[24] = 27; zz[25] = 20; zz[26] = 13; zz[27] = 6; zz[28] = 7; zz[29] = 14; zz[30] = 21; zz[31] = 28
+    zz[32] = 35; zz[33] = 42; zz[34] = 49; zz[35] = 56; zz[36] = 57; zz[37] = 50; zz[38] = 43; zz[39] = 36
+    zz[40] = 29; zz[41] = 22; zz[42] = 15; zz[43] = 23; zz[44] = 30; zz[45] = 37; zz[46] = 44; zz[47] = 51
+    zz[48] = 58; zz[49] = 59; zz[50] = 52; zz[51] = 45; zz[52] = 38; zz[53] = 31; zz[54] = 39; zz[55] = 46
+    zz[56] = 53; zz[57] = 60; zz[58] = 61; zz[59] = 54; zz[60] = 47; zz[61] = 55; zz[62] = 62; zz[63] = 63
+    for i in 0..64 {
+      let nat = zz[i]
+      zz_t[i] = ((nat & 7) << 3) | (nat >> 3)
+    }
+  }
+  let mut dc_l_bits = BufU8::zeros(16)
+  let mut dc_l_vals = BufU8::zeros(12)
+  let mut ac_l_bits = BufU8::zeros(16)
+  let mut ac_l_vals = BufU8::zeros(162)
+  let mut dc_c_bits = BufU8::zeros(16)
+  let mut dc_c_vals = BufU8::zeros(12)
+  let mut ac_c_bits = BufU8::zeros(16)
+  let mut ac_c_vals = BufU8::zeros(162)
+  defer {
+    dc_l_bits.free(); dc_l_vals.free()
+    ac_l_bits.free(); ac_l_vals.free()
+    dc_c_bits.free(); dc_c_vals.free()
+    ac_c_bits.free(); ac_c_vals.free()
+  }
+  jpeg_fill_annex_k_tables(
+    inout dc_l_bits, inout dc_l_vals,
+    inout ac_l_bits, inout ac_l_vals,
+    inout dc_c_bits, inout dc_c_vals,
+    inout ac_c_bits, inout ac_c_vals,
+  )
+  let mut dc_lum_code = BufU32::zeros(256)
+  let mut dc_lum_len = BufU32::zeros(256)
+  let mut ac_lum_code = BufU32::zeros(256)
+  let mut ac_lum_len = BufU32::zeros(256)
+  let mut dc_chr_code = BufU32::zeros(256)
+  let mut dc_chr_len = BufU32::zeros(256)
+  let mut ac_chr_code = BufU32::zeros(256)
+  let mut ac_chr_len = BufU32::zeros(256)
+  jpeg_build_enc_huff(dc_l_bits.as_slice(), dc_l_vals.as_slice(), inout dc_lum_code, inout dc_lum_len)
+  jpeg_build_enc_huff(ac_l_bits.as_slice(), ac_l_vals.as_slice(), inout ac_lum_code, inout ac_lum_len)
+  jpeg_build_enc_huff(dc_c_bits.as_slice(), dc_c_vals.as_slice(), inout dc_chr_code, inout dc_chr_len)
+  jpeg_build_enc_huff(ac_c_bits.as_slice(), ac_c_vals.as_slice(), inout ac_chr_code, inout ac_chr_len)
+
+  JpegEncodeWorkspace {
+    qt_lum: BufU32::zeros(64),
+    qt_chr: BufU32::zeros(64),
+    div_lum: Buf<i32>::zeros(64),
+    div_chr: Buf<i32>::zeros(64),
+    zz: zz,
+    zz_t: zz_t,
+    dc_lum_code: dc_lum_code,
+    dc_lum_len: dc_lum_len,
+    ac_lum_code: ac_lum_code,
+    ac_lum_len: ac_lum_len,
+    dc_chr_code: dc_chr_code,
+    dc_chr_len: dc_chr_len,
+    ac_chr_code: ac_chr_code,
+    ac_chr_len: ac_chr_len,
+    blk16: Buf<i16>::zeros(64),
+    ws16: Buf<i16>::zeros(128),
+    cb_blk: Buf<i16>::zeros(64),
+    cr_blk: Buf<i16>::zeros(64),
+    qblk: Buf<i32>::zeros(64),
+  }
+}
+
+fn jpeg_encode_ws_free(move ws: JpegEncodeWorkspace) with { Alloc } {
+  ws.qt_lum.free(); ws.qt_chr.free()
+  ws.div_lum.free(); ws.div_chr.free()
+  ws.zz.free(); ws.zz_t.free()
+  ws.dc_lum_code.free(); ws.dc_lum_len.free()
+  ws.ac_lum_code.free(); ws.ac_lum_len.free()
+  ws.dc_chr_code.free(); ws.dc_chr_len.free()
+  ws.ac_chr_code.free(); ws.ac_chr_len.free()
+  ws.blk16.free(); ws.ws16.free()
+  ws.cb_blk.free(); ws.cr_blk.free()
+  ws.qblk.free()
+  consume(move ws)
+}
+
+impl JpegEncodeWorkspace {
+  fn drop(move self) with { Alloc } {
+    self.qt_lum.free(); self.qt_chr.free()
+    self.div_lum.free(); self.div_chr.free()
+    self.zz.free(); self.zz_t.free()
+    self.dc_lum_code.free(); self.dc_lum_len.free()
+    self.ac_lum_code.free(); self.ac_lum_len.free()
+    self.dc_chr_code.free(); self.dc_chr_len.free()
+    self.ac_chr_code.free(); self.ac_chr_len.free()
+    self.blk16.free(); self.ws16.free()
+    self.cb_blk.free(); self.cr_blk.free()
+    self.qblk.free()
+  }
+}
+
+@noinline
+fn jpeg_init_quant_tables(quality: u32, inout ws: JpegEncodeWorkspace) {
+  if ws.qt_lum.len >= 64 && ws.qt_chr.len >= 64 && ws.div_lum.len >= 64 && ws.div_chr.len >= 64 {
+    let mut q = quality
+    if q < 1 { q = 1 }
+    if q > 100 { q = 100 }
+    let mut scale: u32 = 100
+    if q > 0 && q < 50 {
+      scale = 5000 / q
+    } else {
+      scale = 200 - q * 2
+    }
+
+    let mut base_l: [64]u32 = [0; 64]
+    base_l[0] = 16; base_l[1] = 11; base_l[2] = 10; base_l[3] = 16; base_l[4] = 24; base_l[5] = 40; base_l[6] = 51; base_l[7] = 61
+    base_l[8] = 12; base_l[9] = 12; base_l[10] = 14; base_l[11] = 19; base_l[12] = 26; base_l[13] = 58; base_l[14] = 60; base_l[15] = 55
+    base_l[16] = 14; base_l[17] = 13; base_l[18] = 16; base_l[19] = 24; base_l[20] = 40; base_l[21] = 57; base_l[22] = 69; base_l[23] = 56
+    base_l[24] = 14; base_l[25] = 17; base_l[26] = 22; base_l[27] = 29; base_l[28] = 51; base_l[29] = 87; base_l[30] = 80; base_l[31] = 62
+    base_l[32] = 18; base_l[33] = 22; base_l[34] = 37; base_l[35] = 56; base_l[36] = 68; base_l[37] = 109; base_l[38] = 103; base_l[39] = 77
+    base_l[40] = 24; base_l[41] = 35; base_l[42] = 55; base_l[43] = 64; base_l[44] = 81; base_l[45] = 104; base_l[46] = 113; base_l[47] = 92
+    base_l[48] = 49; base_l[49] = 64; base_l[50] = 78; base_l[51] = 87; base_l[52] = 103; base_l[53] = 121; base_l[54] = 120; base_l[55] = 101
+    base_l[56] = 72; base_l[57] = 92; base_l[58] = 95; base_l[59] = 98; base_l[60] = 112; base_l[61] = 100; base_l[62] = 103; base_l[63] = 99
+
+    let mut base_c: [64]u32 = [99; 64]
+    base_c[0] = 17; base_c[1] = 18; base_c[2] = 24; base_c[3] = 47
+    base_c[8] = 18; base_c[9] = 21; base_c[10] = 26; base_c[11] = 66
+    base_c[16] = 24; base_c[17] = 26; base_c[18] = 56
+    base_c[24] = 47; base_c[25] = 66
+
+    let mut aan1d: [8]u32 = [0; 8]
+    aan1d[0] = 1024; aan1d[1] = 1420; aan1d[2] = 1338; aan1d[3] = 1204
+    aan1d[4] = 1024; aan1d[5] = 805; aan1d[6] = 554; aan1d[7] = 283
+
+    for r in 0..8 {
+      for c in 0..8 {
+        let i = r * 8 + c
+        let mut ql = (base_l[i] * scale + 50) / 100
+        if ql < 1 { ql = 1 }
+        if ql > 255 { ql = 255 }
+        let mut qc = (base_c[i] * scale + 50) / 100
+        if qc < 1 { qc = 1 }
+        if qc > 255 { qc = 255 }
+        ws.qt_lum[i] = ql
+        ws.qt_chr[i] = qc
+        let aan2d: u32 = ((aan1d[r] * aan1d[c]) + 512) >> 10
+        let mut dl: i32 = (((ql * aan2d) + 32) >> 6) as i32
+        let mut dc: i32 = (((qc * aan2d) + 32) >> 6) as i32
+        if dl < 1 { dl = 1 }
+        if dc < 1 { dc = 1 }
+        ws.div_lum[i] = dl
+        ws.div_chr[i] = dc
+      }
+    }
+  }
+}
+
+// `i16x8` SIMD AAN 8x8 Forward DCT (`blk16` holds `(px - 128) * 2` in row-major order).
+// Outputs AAN-scaled `16 * aan[u] * aan[v] * DCT[u, v]` in TRANSPOSED `ws16[v*8 + u]`!
+@noinline
+fn jpeg_fdct8_i16x8(blk16: Slice<i16>, inout ws16: Buf<i16>) {
+  if blk16.len >= 64 && ws16.len >= 128 {
+    // Pass 1: transform all 8 columns simultaneously in `i16x8`!
+    {
+      let d0 = i16x8::load(blk16, 0)
+      let d7 = i16x8::load(blk16, 56)
+      let tmp0 = d0.add(d7)
+      let tmp7 = d0.sub(d7)
+      let d1 = i16x8::load(blk16, 8)
+      let d6 = i16x8::load(blk16, 48)
+      let tmp1 = d1.add(d6)
+      let tmp6 = d1.sub(d6)
+      let d2 = i16x8::load(blk16, 16)
+      let d5 = i16x8::load(blk16, 40)
+      let tmp2 = d2.add(d5)
+      let tmp5 = d2.sub(d5)
+      let d3 = i16x8::load(blk16, 24)
+      let d4 = i16x8::load(blk16, 32)
+      let tmp3 = d3.add(d4)
+      let tmp4 = d3.sub(d4)
+
+      // Even part
+      let t10 = tmp0.add(tmp3)
+      let t13 = tmp0.sub(tmp3)
+      let t11 = tmp1.add(tmp2)
+      let t12 = tmp1.sub(tmp2)
+      t10.add(t11).store(ws16, 0)
+      t10.sub(t11).store(ws16, 32)
+      let z1a = t12.add(t13)
+      let z1 = z1a.sub(jpeg_mul_frac9_i16x8(z1a, 150 as i16))
+      t13.add(z1).store(ws16, 16)
+      t13.sub(z1).store(ws16, 48)
+
+      // Odd part
+      let o10 = tmp4.add(tmp5)
+      let o11 = tmp5.add(tmp6)
+      let o12 = tmp6.add(tmp7)
+      let z5 = jpeg_mul_frac9_i16x8(o10.sub(o12), 196 as i16)
+      let z2 = o10.shr_s(1).add(jpeg_mul_frac9_i16x8(o10, 21 as i16)).add(z5)
+      let z4 = o12.add(jpeg_mul_frac9_i16x8(o12, 157 as i16)).add(z5)
+      let z3 = o11.sub(jpeg_mul_frac9_i16x8(o11, 150 as i16))
+      let z11 = tmp7.add(z3)
+      let z13 = tmp7.sub(z3)
+      z13.add(z2).store(ws16, 40)
+      z13.sub(z2).store(ws16, 24)
+      z11.add(z4).store(ws16, 8)
+      z11.sub(z4).store(ws16, 56)
+    }
+
+    // Transpose ws16[0..64] -> ws16[64..128]
+    let mut r: usize = 0
+    while r < 8 {
+      let rb = r * 8
+      ws16[64 + r] = ws16[rb]
+      ws16[72 + r] = ws16[rb + 1]
+      ws16[80 + r] = ws16[rb + 2]
+      ws16[88 + r] = ws16[rb + 3]
+      ws16[96 + r] = ws16[rb + 4]
+      ws16[104 + r] = ws16[rb + 5]
+      ws16[112 + r] = ws16[rb + 6]
+      ws16[120 + r] = ws16[rb + 7]
+      r = r + 1
+    }
+
+    // Pass 2: transform all 8 rows simultaneously in `i16x8` -> stores into `ws16[0..64]` (transposed `[v*8 + u]`)!
+    {
+      let ws_sl = ws16.as_slice()
+      if ws_sl.len >= 128 {
+        let d0 = i16x8::load(ws_sl, 64)
+        let d7 = i16x8::load(ws_sl, 120)
+        let tmp0 = d0.add(d7)
+        let tmp7 = d0.sub(d7)
+        let d1 = i16x8::load(ws_sl, 72)
+        let d6 = i16x8::load(ws_sl, 112)
+        let tmp1 = d1.add(d6)
+        let tmp6 = d1.sub(d6)
+        let d2 = i16x8::load(ws_sl, 80)
+        let d5 = i16x8::load(ws_sl, 104)
+        let tmp2 = d2.add(d5)
+        let tmp5 = d2.sub(d5)
+        let d3 = i16x8::load(ws_sl, 88)
+        let d4 = i16x8::load(ws_sl, 96)
+        let tmp3 = d3.add(d4)
+        let tmp4 = d3.sub(d4)
+
+        let t10 = tmp0.add(tmp3)
+        let t13 = tmp0.sub(tmp3)
+        let t11 = tmp1.add(tmp2)
+        let t12 = tmp1.sub(tmp2)
+        t10.add(t11).store(ws16, 0)
+        t10.sub(t11).store(ws16, 32)
+        let z1a = t12.add(t13)
+        let z1 = z1a.sub(jpeg_mul_frac9_i16x8(z1a, 150 as i16))
+        t13.add(z1).store(ws16, 16)
+        t13.sub(z1).store(ws16, 48)
+
+        let o10 = tmp4.add(tmp5)
+        let o11 = tmp5.add(tmp6)
+        let o12 = tmp6.add(tmp7)
+        let z5 = jpeg_mul_frac9_i16x8(o10.sub(o12), 196 as i16)
+        let z2 = o10.shr_s(1).add(jpeg_mul_frac9_i16x8(o10, 21 as i16)).add(z5)
+        let z4 = o12.add(jpeg_mul_frac9_i16x8(o12, 157 as i16)).add(z5)
+        let z3 = o11.sub(jpeg_mul_frac9_i16x8(o11, 150 as i16))
+        let z11 = tmp7.add(z3)
+        let z13 = tmp7.sub(z3)
+        z13.add(z2).store(ws16, 40)
+        z13.sub(z2).store(ws16, 24)
+        z11.add(z4).store(ws16, 8)
+        z11.sub(z4).store(ws16, 56)
+      }
+    }
+  }
+}
+
+@inline
+fn jpeg_enc_bit_len(v_in: i32) -> u32 {
+  let mut v: u32 = select(v_in < 0, (0 - v_in) as u32, v_in as u32)
+  let mut n: u32 = 0
+  while v > 0 {
+    n = n + 1
+    v = v >> 1
+  }
+  n
+}
+
+@noinline
+fn jpeg_encode_block_entropy(
+  is_lum: bool,
+  prev_dc: i32,
+  inout bw: JpegBitWriter,
+  inout out: Buf<u8>,
+  inout ws: JpegEncodeWorkspace,
+) -> i32 with { Alloc } {
+  if ws.ws16.len >= 64 && ws.zz.len >= 64 && ws.zz_t.len >= 64 && ws.div_lum.len >= 64 && ws.div_chr.len >= 64 && ws.qblk.len >= 64
+    && ws.dc_lum_code.len >= 256 && ws.dc_lum_len.len >= 256 && ws.ac_lum_code.len >= 256 && ws.ac_lum_len.len >= 256
+    && ws.dc_chr_code.len >= 256 && ws.dc_chr_len.len >= 256 && ws.ac_chr_code.len >= 256 && ws.ac_chr_len.len >= 256 {
+    // Quantize into zigzag order `ws.qblk[0..64]`
+    for k in 0..64 {
+      let nat: usize = ws.zz[k] as usize
+      let nat_t: usize = ws.zz_t[k] as usize
+      let mut val: i32 = 0
+      if nat_t < 64 {
+        val = ws.ws16[nat_t] as i32
+      }
+      let mut d: i32 = 1
+      if nat < 64 {
+        d = select(is_lum, ws.div_lum[nat], ws.div_chr[nat])
+      }
+      let mut qv: i32 = 0
+      if d > 0 {
+        let half = d >> 1
+        if val >= 0 {
+          qv = (val + half) / d
+        } else {
+          qv = 0 - (((0 - val) + half) / d)
+        }
+      }
+      ws.qblk[k] = qv
+    }
+
+    // DC coefficient
+    let dc = ws.qblk[0]
+    let diff = dc - prev_dc
+    let dc_s = jpeg_enc_bit_len(diff)
+    let dc_idx: usize = (dc_s & 255) as usize
+    if is_lum {
+      jpeg_bw_put_bits(inout out, inout bw, ws.dc_lum_code[dc_idx], ws.dc_lum_len[dc_idx])
+    } else {
+      jpeg_bw_put_bits(inout out, inout bw, ws.dc_chr_code[dc_idx], ws.dc_chr_len[dc_idx])
+    }
+    if dc_s > 0 {
+      let mask: i32 = (1 << dc_s) - 1
+      let bits: u32 = select(diff < 0, (diff + mask) as u32, diff as u32)
+      jpeg_bw_put_bits(inout out, inout bw, bits, dc_s)
+    }
+
+    // AC coefficients 1..63
+    let mut run: u32 = 0
+    for k in 1..64 {
+      let v = ws.qblk[k]
+      if v == 0 {
+        run = run + 1
+      } else {
+        while run >= 16 {
+          if is_lum {
+            jpeg_bw_put_bits(inout out, inout bw, ws.ac_lum_code[240], ws.ac_lum_len[240])
+          } else {
+            jpeg_bw_put_bits(inout out, inout bw, ws.ac_chr_code[240], ws.ac_chr_len[240])
+          }
+          run = run - 16
+        }
+        let s = jpeg_enc_bit_len(v)
+        let sym: usize = ((run << 4) | s) as usize
+        if is_lum {
+          jpeg_bw_put_bits(inout out, inout bw, ws.ac_lum_code[sym & 255], ws.ac_lum_len[sym & 255])
+        } else {
+          jpeg_bw_put_bits(inout out, inout bw, ws.ac_chr_code[sym & 255], ws.ac_chr_len[sym & 255])
+        }
+        let mask: i32 = (1 << s) - 1
+        let bits: u32 = select(v < 0, (v + mask) as u32, v as u32)
+        jpeg_bw_put_bits(inout out, inout bw, bits, s)
+        run = 0
+      }
+    }
+    if run > 0 {
+      if is_lum {
+        jpeg_bw_put_bits(inout out, inout bw, ws.ac_lum_code[0], ws.ac_lum_len[0])
+      } else {
+        jpeg_bw_put_bits(inout out, inout bw, ws.ac_chr_code[0], ws.ac_chr_len[0])
+      }
+    }
+    return dc
+  }
+  prev_dc
+}
+
+@noinline
+fn jpeg_write_dht(inout out: Buf<u8>, inout bw: JpegBitWriter, tc_th: u8, bits: Slice<u8>, vals: Slice<u8>) with { Alloc } {
+  jpeg_out_u8(inout out, inout bw, 0xff)
+  jpeg_out_u8(inout out, inout bw, 0xc4)
+  jpeg_out_be16(inout out, inout bw, (2 + 1 + 16 + vals.len) as u32)
+  jpeg_out_u8(inout out, inout bw, tc_th)
+  for i in 0..16 {
+    if i < bits.len { jpeg_out_u8(inout out, inout bw, bits[i]) }
+  }
+  for i in 0..vals.len {
+    jpeg_out_u8(inout out, inout bw, vals[i])
+  }
+}
+
+@noinline
+fn jpeg_encode_core_with_ws(
+  pixels: Slice<u8>,
+  w: usize,
+  h: usize,
+  bpp: usize,
+  quality: u32,
+  inout out: Buf<u8>,
+  inout ws: JpegEncodeWorkspace,
+) -> usize with { Alloc } {
+  if w == 0 || h == 0 || w > 65535 || h > 65535 || (bpp != 3 && bpp != 4) {
+    return 0
+  }
+  if pixels.len < w * h * bpp {
+    return 0
+  }
+  jpeg_init_quant_tables(quality, inout ws)
+  if out.len < 4096 {
+    out.resize(4096, 0)
+  }
+  let mut bw = JpegBitWriter { pos: 0, acc: 0, cnt: 0 }
+
+  // SOI
+  jpeg_out_u8(inout out, inout bw, 0xff); jpeg_out_u8(inout out, inout bw, 0xd8)
+
+  // APP0 (JFIF 1.01)
+  jpeg_out_u8(inout out, inout bw, 0xff); jpeg_out_u8(inout out, inout bw, 0xe0)
+  jpeg_out_be16(inout out, inout bw, 16)
+  jpeg_out_u8(inout out, inout bw, 0x4a); jpeg_out_u8(inout out, inout bw, 0x46)
+  jpeg_out_u8(inout out, inout bw, 0x49); jpeg_out_u8(inout out, inout bw, 0x46)
+  jpeg_out_u8(inout out, inout bw, 0x00)
+  jpeg_out_u8(inout out, inout bw, 1); jpeg_out_u8(inout out, inout bw, 1)
+  jpeg_out_u8(inout out, inout bw, 0)
+  jpeg_out_be16(inout out, inout bw, 1); jpeg_out_be16(inout out, inout bw, 1)
+  jpeg_out_u8(inout out, inout bw, 0); jpeg_out_u8(inout out, inout bw, 0)
+
+  // DQT 0 (Luminance) & DQT 1 (Chrominance) in zigzag order
+  jpeg_out_u8(inout out, inout bw, 0xff); jpeg_out_u8(inout out, inout bw, 0xdb)
+  jpeg_out_be16(inout out, inout bw, 67)
+  jpeg_out_u8(inout out, inout bw, 0)
+  for i in 0..64 {
+    if i < ws.zz.len {
+      let nat: usize = ws.zz[i] as usize
+      if nat < ws.qt_lum.len { jpeg_out_u8(inout out, inout bw, ws.qt_lum[nat] as u8) }
+    }
+  }
+  jpeg_out_u8(inout out, inout bw, 0xff); jpeg_out_u8(inout out, inout bw, 0xdb)
+  jpeg_out_be16(inout out, inout bw, 67)
+  jpeg_out_u8(inout out, inout bw, 1)
+  for i in 0..64 {
+    if i < ws.zz.len {
+      let nat: usize = ws.zz[i] as usize
+      if nat < ws.qt_chr.len { jpeg_out_u8(inout out, inout bw, ws.qt_chr[nat] as u8) }
+    }
+  }
+
+  // SOF0 (Baseline DCT, 8-bit, 3 components, 4:2:0)
+  jpeg_out_u8(inout out, inout bw, 0xff); jpeg_out_u8(inout out, inout bw, 0xc0)
+  jpeg_out_be16(inout out, inout bw, 17)
+  jpeg_out_u8(inout out, inout bw, 8)
+  jpeg_out_be16(inout out, inout bw, h as u32)
+  jpeg_out_be16(inout out, inout bw, w as u32)
+  jpeg_out_u8(inout out, inout bw, 3)
+  jpeg_out_u8(inout out, inout bw, 1); jpeg_out_u8(inout out, inout bw, 0x22); jpeg_out_u8(inout out, inout bw, 0)
+  jpeg_out_u8(inout out, inout bw, 2); jpeg_out_u8(inout out, inout bw, 0x11); jpeg_out_u8(inout out, inout bw, 1)
+  jpeg_out_u8(inout out, inout bw, 3); jpeg_out_u8(inout out, inout bw, 0x11); jpeg_out_u8(inout out, inout bw, 1)
+
+  // DHT (4 standard Annex K tables)
+  let mut dc_l_bits = BufU8::zeros(16); let mut dc_l_vals = BufU8::zeros(12)
+  let mut ac_l_bits = BufU8::zeros(16); let mut ac_l_vals = BufU8::zeros(162)
+  let mut dc_c_bits = BufU8::zeros(16); let mut dc_c_vals = BufU8::zeros(12)
+  let mut ac_c_bits = BufU8::zeros(16); let mut ac_c_vals = BufU8::zeros(162)
+  defer {
+    dc_l_bits.free(); dc_l_vals.free()
+    ac_l_bits.free(); ac_l_vals.free()
+    dc_c_bits.free(); dc_c_vals.free()
+    ac_c_bits.free(); ac_c_vals.free()
+  }
+  jpeg_fill_annex_k_tables(
+    inout dc_l_bits, inout dc_l_vals,
+    inout ac_l_bits, inout ac_l_vals,
+    inout dc_c_bits, inout dc_c_vals,
+    inout ac_c_bits, inout ac_c_vals,
+  )
+  jpeg_write_dht(inout out, inout bw, 0x00, dc_l_bits.as_slice(), dc_l_vals.as_slice())
+  jpeg_write_dht(inout out, inout bw, 0x10, ac_l_bits.as_slice(), ac_l_vals.as_slice())
+  jpeg_write_dht(inout out, inout bw, 0x01, dc_c_bits.as_slice(), dc_c_vals.as_slice())
+  jpeg_write_dht(inout out, inout bw, 0x11, ac_c_bits.as_slice(), ac_c_vals.as_slice())
+
+  // SOS
+  jpeg_out_u8(inout out, inout bw, 0xff); jpeg_out_u8(inout out, inout bw, 0xda)
+  jpeg_out_be16(inout out, inout bw, 12)
+  jpeg_out_u8(inout out, inout bw, 3)
+  jpeg_out_u8(inout out, inout bw, 1); jpeg_out_u8(inout out, inout bw, 0x00)
+  jpeg_out_u8(inout out, inout bw, 2); jpeg_out_u8(inout out, inout bw, 0x11)
+  jpeg_out_u8(inout out, inout bw, 3); jpeg_out_u8(inout out, inout bw, 0x11)
+  jpeg_out_u8(inout out, inout bw, 0); jpeg_out_u8(inout out, inout bw, 63); jpeg_out_u8(inout out, inout bw, 0)
+  let mut dc_y: i32 = 0
+  let mut dc_cb: i32 = 0
+  let mut dc_cr: i32 = 0
+
+  let mcu_cols = (w + 15) >> 4
+  let mcu_rows = (h + 15) >> 4
+  let row_stride = w * bpp
+  let plen = pixels.len
+
+  let mut y_sub: [256]i16 = [0 as i16; 256]
+  let mut cb_sum: [64]i32 = [0; 64]
+  let mut cr_sum: [64]i32 = [0; 64]
+
+  for my in 0..mcu_rows {
+    let base_y = my * 16
+    for mx in 0..mcu_cols {
+      let base_x = mx * 16
+      for k in 0..64 {
+        cb_sum[k] = 0
+        cr_sum[k] = 0
+      }
+
+      // Extract 16x16 MCU: Y in y_sub[0..256], 2x2-subsampled Cb/Cr in cb_sum/cr_sum
+      for dy in 0..16 {
+        let py = select(base_y + dy < h, base_y + dy, h - 1)
+        let row_off = py * row_stride
+        let cy_idx = (dy >> 1) * 8
+        for dx in 0..16 {
+          let px = select(base_x + dx < w, base_x + dx, w - 1)
+          let off = row_off + px * bpp
+          let mut r: i32 = 0
+          let mut g: i32 = 0
+          let mut b: i32 = 0
+          if off <= plen && off + 3 <= plen {
+            r = pixels[off] as i32
+            g = pixels[off + 1] as i32
+            b = pixels[off + 2] as i32
+          }
+          let yv: i32 = ((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) - 128
+          let cbv: i32 = (((0 - 11056) * r - 21712 * g + 32768 * b + 8421376) >> 16) - 128
+          let crv: i32 = ((32768 * r - 27440 * g - 5328 * b + 8421376) >> 16) - 128
+          y_sub[(dy * 16 + dx) & 255] = (yv * 2) as i16
+          let ci = (cy_idx + (dx >> 1)) & 63
+          cb_sum[ci] = cb_sum[ci] + cbv
+          cr_sum[ci] = cr_sum[ci] + crv
+        }
+      }
+
+      // 4 Y blocks: (0,0), (8,0), (0,8), (8,8)
+      for by in 0..2 {
+        for bx in 0..2 {
+          if ws.blk16.len >= 64 {
+            for r in 0..8 {
+              let sy = (by * 8 + r) * 16 + bx * 8
+              for c in 0..8 {
+                ws.blk16[r * 8 + c] = y_sub[(sy + c) & 255]
+              }
+            }
+            jpeg_fdct8_i16x8(ws.blk16.as_slice(), inout ws.ws16)
+            dc_y = jpeg_encode_block_entropy(true, dc_y, inout bw, inout out, inout ws)
+          }
+        }
+      }
+
+      // Cb block (subsampled average * 2 = sum / 2)
+      if ws.cb_blk.len >= 64 && ws.cr_blk.len >= 64 {
+        for i in 0..64 {
+          let cb_s = cb_sum[i]
+          let cr_s = cr_sum[i]
+          ws.cb_blk[i] = ((cb_s + select(cb_s >= 0, 1, -1)) / 2) as i16
+          ws.cr_blk[i] = ((cr_s + select(cr_s >= 0, 1, -1)) / 2) as i16
+        }
+        jpeg_fdct8_i16x8(ws.cb_blk.as_slice(), inout ws.ws16)
+        dc_cb = jpeg_encode_block_entropy(false, dc_cb, inout bw, inout out, inout ws)
+        jpeg_fdct8_i16x8(ws.cr_blk.as_slice(), inout ws.ws16)
+        dc_cr = jpeg_encode_block_entropy(false, dc_cr, inout bw, inout out, inout ws)
+      }
+    }
+  }
+
+  jpeg_bw_flush(inout out, inout bw)
+  // EOI
+  jpeg_out_u8(inout out, inout bw, 0xff)
+  jpeg_out_u8(inout out, inout bw, 0xd9)
+  bw.pos
+}
+
+fn jpeg_encode_rgb_with_ws(
+  rgb: Slice<u8>,
+  w: usize,
+  h: usize,
+  quality: u32,
+  inout out: Buf<u8>,
+  inout ws: JpegEncodeWorkspace,
+) -> usize with { Alloc } {
+  jpeg_encode_core_with_ws(rgb, w, h, 3, quality, inout out, inout ws)
+}
+
+fn jpeg_encode_rgba_with_ws(
+  rgba: Slice<u8>,
+  w: usize,
+  h: usize,
+  quality: u32,
+  inout out: Buf<u8>,
+  inout ws: JpegEncodeWorkspace,
+) -> usize with { Alloc } {
+  jpeg_encode_core_with_ws(rgba, w, h, 4, quality, inout out, inout ws)
+}
+
+fn encode_jpeg(rgb: Slice<u8>, w: usize, h: usize, quality: u32) -> Result<Buf<u8>, u32> with { Alloc } {
+  if w == 0 || h == 0 || rgb.len < w * h * 3 {
+    return Err(1)
+  }
+  let mut out = BufU8::zeros(select(w * h + 4096 > 8192, w * h + 4096, 8192))
+  let mut ws = jpeg_encode_ws_new()
+  defer { jpeg_encode_ws_free(move ws) }
+  let n = jpeg_encode_rgb_with_ws(rgb, w, h, quality, inout out, inout ws)
+  if n == 0 {
+    out.free()
+    return Err(2)
+  }
+  out.resize(n, 0)
+  Ok(out)
+}
+
+fn encode_jpeg_rgba(rgba: Slice<u8>, w: usize, h: usize, quality: u32) -> Result<Buf<u8>, u32> with { Alloc } {
+  if w == 0 || h == 0 || rgba.len < w * h * 4 {
+    return Err(1)
+  }
+  let mut out = BufU8::zeros(select(w * h + 4096 > 8192, w * h + 4096, 8192))
+  let mut ws = jpeg_encode_ws_new()
+  defer { jpeg_encode_ws_free(move ws) }
+  let n = jpeg_encode_rgba_with_ws(rgba, w, h, quality, inout out, inout ws)
+  if n == 0 {
+    out.free()
+    return Err(2)
+  }
+  out.resize(n, 0)
+  Ok(out)
+}

@@ -1,0 +1,17 @@
+// Negative control: moving a value inside `if` then using it afterwards MUST fail with F220!
+
+struct Boxed {
+  x: u64,
+}
+
+fn take(move b: Boxed) -> u64 {
+  b.x
+}
+
+fn bad_if_move(cond: bool) -> u64 {
+  let b = Boxed { x: 42 }
+  if cond {
+    let _ = take(move b)
+  }
+  b.x
+}

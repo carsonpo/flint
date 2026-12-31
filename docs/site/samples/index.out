@@ -1,0 +1,9 @@
+error[F301]: Tier-1 bounds proof failed: cannot prove `i < xs.len`
+  --> index.fl:2:3
+   |
+ 1 | fn at(xs: Slice<u8>, i: usize) -> u8 {
+ 2 |   xs[i]
+   |   ^^^^^ access requires `i < xs.len`
+   |
+   = note: prover deduced `i` is in [0..∞), which does not prove `i < xs.len`
+   = help: guard with `if i < xs.len { ... }` or `for i in 0..xs.len { ... }`

@@ -1,0 +1,7 @@
+fn f(a: i64) -> i64
+  ensures result >= 0
+{ if a < 0 { return 0 - a }
+  a } proof { omega }
+fn main() with { Fs } { let m: i64 = 0 - 9223372036854775807 - 1
+ let r = f(m)
+ if r < 0 { Fs.print_u64(111) } else { Fs.print_u64(222) } }

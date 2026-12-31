@@ -1,0 +1,103 @@
+// packages_test.fl — Combined end-to-end integration test importing all three
+// packages via `flint.toml`:
+//   - `pkg:tokenizer/bpe.fl` (tiktoken BPE + fancy_regex pre-tokenizer)
+//   - `pkg:grammar/fsm.fl` (llguidance-style constrained decoding FSM + TokTrie bitmasks)
+//   - `pkg:safetensors/safetensors.fl` (zero-copy .safetensors loader + sharded index)
+
+use "std/bytes.fl"
+use "std/vec.fl"
+use "pkg:tokenizer/bpe.fl"
+use "pkg:grammar/fsm.fl"
+use "pkg:safetensors/safetensors.fl"
+
+test "three packages together: tokenizer + grammar FSM + safetensors" {
+  provide { Alloc } {
+    // 1. Build a mini tiktoken vocab and verify encode/decode round-trip
+    let mut tok = tok_new()
+    tok_add_all_single_bytes(inout tok)
+    tok_add_merge(inout tok, "{\"ok\": ", 256)
+    tok_add_merge(inout tok, "true}", 257)
+    tok_add_merge(inout tok, "false}", 258)
+    tok_add_merge(inout tok, "INVALID", 259)
+    tok_add_special(inout tok, "<|eos|>", 260)
+
+    let encoded = tok_encode(tok, "{\"ok\": true}")
+    check (encoded.len > 0)
+    let decoded = tok_decode(tok, encoded)
+    check (slice_eq(bytes_as_slice(decoded), "{\"ok\": true}"))
+    bytes_free(move decoded)
+    vec32_free(move encoded)
+
+    // 2. Populate TokTrie from the exact same vocab and constrain generation to `{"ok": <bool>}`
+    let mut tr = trie_new(260)
+    trie_add_token(inout tr, 256, "{\"ok\": ")
+    trie_add_token(inout tr, 257, "true}")
+    trie_add_token(inout tr, 258, "false}")
+    trie_add_token(inout tr, 259, "INVALID")
+
+    let mut fsm = fsm_from_json_schema("{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}")
+    let mut mask = mask_new(tr)
+
+    // Step 0: only `{"ok": ` (256) is legal; `true}` (257), `INVALID` (259), and EOS (260) must be masked out!
+    fsm_compute_mask(fsm, tr, inout mask)
+    check (mask_get(mask, 256))
+    check (!mask_get(mask, 257))
+    check (!mask_get(mask, 259))
+    check (!mask_get(mask, 260))
+    check (fsm_advance_token(inout fsm, tr, 256))
+
+    // Step 1: `true}` (257) and `false}` (258) are legal; `INVALID` (259) and EOS (260) are illegal!
+    fsm_compute_mask(fsm, tr, inout mask)
+    check (!mask_get(mask, 256))
+    check (mask_get(mask, 257))
+    check (mask_get(mask, 258))
+    check (!mask_get(mask, 259))
+    check (!mask_get(mask, 260))
+    check (fsm_advance_token(inout fsm, tr, 257))
+
+    // Step 2: FSM is accepting -> EOS (260) is now allowed!
+    check (fsm_is_accepting(fsm))
+    fsm_compute_mask(fsm, tr, inout mask)
+    check (mask_get(mask, 260))
+    check (!mask_get(mask, 259))
+
+    mask_free(move mask)
+    fsm_free(move fsm)
+    trie_free(move tr)
+    tok_free(move tok)
+
+    // 3. Parse a real in-memory .safetensors buffer and extract zero-copy tensor weights
+    let hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}"
+    let mut buf = bytes_new()
+    // 8-byte little-endian header length (54 bytes)
+    bytes_push(inout buf, hdr.len)
+    bytes_push(inout buf, 0)
+    bytes_push(inout buf, 0)
+    bytes_push(inout buf, 0)
+    bytes_push(inout buf, 0)
+    bytes_push(inout buf, 0)
+    bytes_push(inout buf, 0)
+    bytes_push(inout buf, 0)
+    bytes_extend(inout buf, hdr)
+    // 8 bytes of payload
+    for k in 0..8 {
+      bytes_push(inout buf, k + 10)
+    }
+
+    let st = st_parse(bytes_as_slice(buf))
+    check (st.valid)
+    let info = st_find(st, "w")
+    check (info.ok)
+    check (info.dtype == DTYPE_F32())
+    check (info.ndim == 1)
+    check (info.dim0 == 2)
+    let raw = st_tensor_slice(st, bytes_as_slice(buf), info)
+    check (raw.len == 8)
+    for j in 0..raw.len {
+      check (raw[j] == j + 10)
+    }
+
+    st_free(move st)
+    bytes_free(move buf)
+  }
+}

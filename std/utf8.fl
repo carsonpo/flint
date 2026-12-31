@@ -1,0 +1,397 @@
+// std/utf8.fl — Formally verified strict RFC 3629 UTF-8 validation, decoding, encoding,
+// and streaming prefix boundary utilities.
+// Pure (`with {}` except `encode_char` which takes `Buf<u8>` with `{ Alloc }`), 0 `Unsafe`,
+// 0 `@trusted`, 0 runtime bounds checks, all VCs & theorems proved by `flint-vcg-omega-v4`.
+
+pub struct Utf8Char {
+  cp: u32,
+  width: usize,
+  valid: bool,
+}
+
+// ============================================================================
+// Formal RFC 3629 Theorems & Lemmas (proved via `omega` / `by_cases`)
+// ============================================================================
+
+theorem utf8_1byte_bounds(b0: u64)
+  requires b0 < 128
+  ensures b0 <= 127
+{
+  omega
+}
+
+theorem utf8_2byte_non_overlong(b0: u64, b1: u64)
+  requires b0 >= 194 && b0 <= 223
+  requires b1 >= 128 && b1 <= 191
+  ensures (b0 - 192) * 64 + (b1 - 128) >= 128
+  ensures (b0 - 192) * 64 + (b1 - 128) <= 2047
+{
+  omega
+}
+
+theorem utf8_3byte_non_surrogate_non_overlong(b0: u64, b1: u64, b2: u64)
+  requires b0 >= 224 && b0 <= 239
+  requires b1 >= 128 && b1 <= 191
+  requires b2 >= 128 && b2 <= 191
+  requires !(b0 == 224 && b1 < 160)
+  requires !(b0 == 237 && b1 >= 160)
+  ensures (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128) >= 2048
+  ensures (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128) <= 65535
+  ensures ((b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128) < 55296)
+    || ((b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128) > 57343)
+{
+  by_cases b0 < 237 {
+    omega
+  } else {
+    by_cases b0 == 237 {
+      omega
+    } else {
+      omega
+    }
+  }
+}
+
+theorem utf8_4byte_max_unicode(b0: u64, b1: u64, b2: u64, b3: u64)
+  requires b0 >= 240 && b0 <= 244
+  requires b1 >= 128 && b1 <= 191
+  requires b2 >= 128 && b2 <= 191
+  requires b3 >= 128 && b3 <= 191
+  requires !(b0 == 240 && b1 < 144)
+  requires !(b0 == 244 && b1 > 143)
+  ensures (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128) >= 65536
+  ensures (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128) <= 1114111
+{
+  by_cases b0 == 240 {
+    omega
+  } else {
+    by_cases b0 == 244 {
+      omega
+    } else {
+      omega
+    }
+  }
+}
+
+theorem utf8_width_in_1_4(w: usize, pos: usize, n: usize)
+  requires w >= 1 && w <= 4
+  requires pos + w <= n
+  ensures pos < n
+  ensures pos + w > pos
+  ensures (n - (pos + w)) < (n - pos)
+{
+  omega
+}
+
+lemma utf8_roundtrip_2byte(cp: u64)
+  requires cp >= 128 && cp <= 2047
+  ensures ((192 + cp / 64) >= 194) && ((192 + cp / 64) <= 223)
+  ensures ((128 + cp % 64) >= 128) && ((128 + cp % 64) <= 191)
+  ensures (cp / 64) * 64 + (cp % 64) == cp
+{
+  assert (cp % 64) < 64
+  omega
+}
+
+lemma utf8_roundtrip_3byte(cp: u64)
+  requires cp >= 2048 && cp <= 65535
+  requires cp < 55296 || cp > 57343
+  ensures ((224 + cp / 4096) >= 224) && ((224 + cp / 4096) <= 239)
+  ensures ((128 + (cp / 64) % 64) >= 128) && ((128 + (cp / 64) % 64) <= 191)
+  ensures ((128 + cp % 64) >= 128) && ((128 + cp % 64) <= 191)
+  ensures (cp / 4096) * 4096 + ((cp / 64) % 64) * 64 + (cp % 64) == cp
+{
+  assert (cp % 64) < 64
+  assert ((cp / 64) % 64) < 64
+  omega
+}
+
+lemma utf8_roundtrip_4byte(cp: u64)
+  requires cp >= 65536 && cp <= 1114111
+  ensures ((240 + (((cp / 64) / 64) / 64)) >= 240) && ((240 + (((cp / 64) / 64) / 64)) <= 244)
+  ensures ((128 + (((cp / 64) / 64) % 64)) >= 128) && ((128 + (((cp / 64) / 64) % 64)) <= 191)
+  ensures ((128 + ((cp / 64) % 64)) >= 128) && ((128 + ((cp / 64) % 64)) <= 191)
+  ensures ((128 + (cp % 64)) >= 128) && ((128 + (cp % 64)) <= 191)
+  ensures ((((cp / 64) / 64) / 64) * 262144)
+    + ((((cp / 64) / 64) % 64) * 4096)
+    + (((cp / 64) % 64) * 64)
+    + (cp % 64) == cp
+{
+  assert (cp % 64) < 64
+  assert ((cp / 64) % 64) < 64
+  assert (((cp / 64) / 64) % 64) < 64
+  omega
+}
+
+// ============================================================================
+// Core RFC 3629 UTF-8 Primitives (Verified Termination & Bounds Safety)
+// ============================================================================
+
+// Expected UTF-8 byte width from lead byte (returns 0 if invalid lead / continuation byte).
+pub fn utf8_lead_len(b: u8) -> usize
+  ensures result <= 4
+  ensures (b < 128) => (result == 1)
+  ensures (b >= 194 && b <= 223) => (result == 2)
+  ensures (b >= 224 && b <= 239) => (result == 3)
+  ensures (b >= 240 && b <= 244) => (result == 4)
+{
+  if b < 0x80 { return 1 }
+  if b >= 0xC2 && b <= 0xDF { return 2 }
+  if b >= 0xE0 && b <= 0xEF { return 3 }
+  if b >= 0xF0 && b <= 0xF4 { return 4 }
+  0
+} proof {
+  omega
+}
+
+pub fn utf8_is_cont(b: u8) -> bool {
+  b >= 0x80 && b <= 0xBF
+}
+
+// Internal verified validator returning the first invalid byte offset, or `xs.len` if valid.
+fn utf8_first_invalid_pos(xs: Slice<u8>) -> usize
+  ensures result <= xs.len
+{
+  let mut pos: usize = 0
+  while pos < xs.len
+    invariant pos <= xs.len
+    decreases xs.len - pos
+  {
+    let b0 = xs[pos]
+    let rem = xs.len - pos
+    if b0 < 0x80 {
+      pos = pos + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if rem >= 2 {
+        if pos + 2 <= xs.len {
+          let b1 = xs[pos + 1]
+          if b1 < 0x80 || b1 > 0xBF { return pos }
+          pos = pos + 2
+        } else {
+          return pos
+        }
+      } else {
+        return pos
+      }
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if rem >= 3 {
+        if pos + 3 <= xs.len {
+          let b1 = xs[pos + 1]
+          let b2 = xs[pos + 2]
+          if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF { return pos }
+          if b0 == 0xE0 && b1 < 0xA0 { return pos }
+          if b0 == 0xED && b1 >= 0xA0 { return pos }
+          pos = pos + 3
+        } else {
+          return pos
+        }
+      } else {
+        return pos
+      }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if rem >= 4 {
+        if pos + 4 <= xs.len {
+          let b1 = xs[pos + 1]
+          let b2 = xs[pos + 2]
+          let b3 = xs[pos + 3]
+          if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+            return pos
+          }
+          if b0 == 0xF0 && b1 < 0x90 { return pos }
+          if b0 == 0xF4 && b1 > 0x8F { return pos }
+          pos = pos + 4
+        } else {
+          return pos
+        }
+      } else {
+        return pos
+      }
+    } else {
+      return pos
+    }
+  }
+  xs.len
+} proof {
+  omega
+}
+
+// Validate a full UTF-8 byte slice (rejects overlongs, UTF-16 surrogates, > U+10FFFF).
+pub fn utf8_is_valid(xs: Slice<u8>) -> bool {
+  utf8_first_invalid_pos(xs) == xs.len
+}
+
+pub fn is_valid_utf8(s: Slice<u8>) -> bool {
+  utf8_first_invalid_pos(s) == s.len
+}
+
+// Returns `Some(byte_offset)` of the first invalid UTF-8 sequence, or `None` if valid.
+pub fn validate_utf8_err_pos(s: Slice<u8>) -> Option<usize> {
+  let err = utf8_first_invalid_pos(s)
+  if err < s.len {
+    return Some(err)
+  }
+  None
+}
+
+// Decode the next UTF-8 scalar value starting at `pos`.
+// - If `pos >= s.len`: returns `Utf8Char { cp: 0, width: 0, valid: false }`.
+// - If valid RFC 3629 sequence at `pos`: returns `cp`, `width` in `1..=4`, `valid: true`.
+// - If invalid byte / overlong / surrogate / > U+10FFFF / truncated: returns `cp: 0xFFFD`, `width: 1`, `valid: false`.
+pub fn decode_next(s: Slice<u8>, pos: usize) -> Utf8Char {
+  if pos >= s.len {
+    return Utf8Char { cp: 0, width: 0, valid: false }
+  }
+  let b0 = s[pos]
+  if b0 < 0x80 {
+    return Utf8Char { cp: b0 as u32, width: 1, valid: true }
+  }
+  if b0 >= 0xC2 && b0 <= 0xDF {
+    if pos + 2 <= s.len {
+      let b1 = s[pos + 1]
+      if b1 >= 0x80 && b1 <= 0xBF {
+        let cp: u32 = (((b0 & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32)
+        return Utf8Char { cp: cp, width: 2, valid: true }
+      }
+    }
+    return Utf8Char { cp: 0xFFFD, width: 1, valid: false }
+  }
+  if b0 >= 0xE0 && b0 <= 0xEF {
+    if pos + 3 <= s.len {
+      let b1 = s[pos + 1]
+      let b2 = s[pos + 2]
+      if b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF {
+        if !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) {
+          let cp: u32 = (((b0 & 0x0F) as u32) << 12)
+            | (((b1 & 0x3F) as u32) << 6)
+            | ((b2 & 0x3F) as u32)
+          return Utf8Char { cp: cp, width: 3, valid: true }
+        }
+      }
+    }
+    return Utf8Char { cp: 0xFFFD, width: 1, valid: false }
+  }
+  if b0 >= 0xF0 && b0 <= 0xF4 {
+    if pos + 4 <= s.len {
+      let b1 = s[pos + 1]
+      let b2 = s[pos + 2]
+      let b3 = s[pos + 3]
+      if b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF {
+        if !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 > 0x8F) {
+          let cp: u32 = (((b0 & 0x07) as u32) << 18)
+            | (((b1 & 0x3F) as u32) << 12)
+            | (((b2 & 0x3F) as u32) << 6)
+            | ((b3 & 0x3F) as u32)
+          return Utf8Char { cp: cp, width: 4, valid: true }
+        }
+      }
+    }
+    return Utf8Char { cp: 0xFFFD, width: 1, valid: false }
+  }
+  Utf8Char { cp: 0xFFFD, width: 1, valid: false }
+}
+
+// Compute the encoded UTF-8 byte length of a Unicode scalar value (0 if surrogate or > U+10FFFF).
+pub fn utf8_encoded_len(cp: u32) -> usize
+  ensures result <= 4
+  ensures (cp < 128) => (result == 1)
+  ensures (cp >= 128 && cp < 2048) => (result == 2)
+  ensures (cp >= 2048 && cp < 55296) => (result == 3)
+  ensures (cp >= 55296 && cp <= 57343) => (result == 0)
+  ensures (cp > 57343 && cp < 65536) => (result == 3)
+  ensures (cp >= 65536 && cp <= 1114111) => (result == 4)
+  ensures (cp > 1114111) => (result == 0)
+{
+  if cp < 0x80 { return 1 }
+  if cp < 0x800 { return 2 }
+  if cp >= 0xD800 && cp <= 0xDFFF { return 0 }
+  if cp < 0x10000 { return 3 }
+  if cp <= 0x10FFFF { return 4 }
+  0
+} proof {
+  omega
+}
+
+// Encode a Unicode scalar value into `out` in strict RFC 3629 UTF-8.
+// Returns the number of bytes written (1..=4), or 0 if `cp` is a surrogate or > U+10FFFF.
+pub fn encode_char(cp: u32, inout out: Buf<u8>) -> usize with { Alloc } {
+  if cp < 0x80 {
+    out.push(cp as u8)
+    return 1
+  }
+  if cp < 0x800 {
+    out.push((0xC0 | (cp >> 6)) as u8)
+    out.push((0x80 | (cp & 0x3F)) as u8)
+    return 2
+  }
+  if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
+    return 0
+  }
+  if cp < 0x10000 {
+    out.push((0xE0 | (cp >> 12)) as u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+    out.push((0x80 | (cp & 0x3F)) as u8)
+    return 3
+  }
+  out.push((0xF0 | (cp >> 18)) as u8)
+  out.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
+  out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+  out.push((0x80 | (cp & 0x3F)) as u8)
+  4
+}
+
+// Returns the longest prefix length of `xs` ending on a complete UTF-8 codepoint boundary.
+// Ideal for streaming detokenizers holding back split trailing multi-byte sequences.
+pub fn utf8_complete_prefix_len(xs: Slice<u8>) -> usize
+  ensures result <= xs.len
+{
+  let mut pos: usize = 0
+  while pos < xs.len
+    invariant pos <= xs.len
+    decreases xs.len - pos
+  {
+    let b0 = xs[pos]
+    let rem = xs.len - pos
+    if b0 < 0x80 {
+      pos = pos + 1
+    } else {
+      let w = utf8_lead_len(b0)
+      if w == 0 {
+        // Invalid byte: advance past it
+        pos = pos + 1
+      } else if w > rem {
+        // Incomplete trailing multi-byte codepoint: stop right before it!
+        return pos
+      } else {
+        pos = pos + w
+      }
+    }
+  }
+  pos
+} proof {
+  omega
+}
+
+// Count Unicode scalar values (codepoints) in a valid UTF-8 slice.
+pub fn utf8_count_chars(xs: Slice<u8>) -> usize
+  ensures result <= xs.len
+{
+  let mut count: usize = 0
+  let mut pos: usize = 0
+  while pos < xs.len
+    invariant pos <= xs.len
+    invariant count <= pos
+    decreases xs.len - pos
+  {
+    let b = xs[pos]
+    if b < 0x80 || b > 0xBF {
+      count = count + 1
+    }
+    pos = pos + 1
+  }
+  count
+} proof {
+  omega
+}
+
+pub fn count_chars(s: Slice<u8>) -> usize {
+  utf8_count_chars(s)
+}

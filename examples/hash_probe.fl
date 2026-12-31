@@ -1,0 +1,100 @@
+// Flint Prime-Sized Open-Addressing Hash Table Linear Probing (CAP = 131,071, 50M probes).
+// Compiled 100% through Flint's general SSA IR (`lower_to_ssa` -> `compile_ssa_arm64`).
+// `slot: usize in 0..131071` stays statically checked on every assignment -> 0 bounds checks!
+
+use "std/mem.fl"
+
+fn hash_probe(
+  keys: [131071]u64,
+  vals: [131071]u64,
+  queries: Slice<u64>,
+  reps: usize,
+) -> u64 {
+  let mut sum: u64 = 0
+  for r in 0..reps {
+    for i in 0..queries.len {
+      let q = queries[i]
+      let mut h: u64 = q * 0xBF58476D1CE4E5B9
+      h = h ^ (h >> 31)
+      let raw = h & 0x1FFFF
+      let mut slot: usize in 0..131071 = 0
+      if raw < 131071 {
+        slot = raw
+      }
+      while true {
+        let k = keys[slot]
+        if k == q {
+          sum = sum + vals[slot]
+          break
+        }
+        if k == 0 {
+          break
+        }
+        let next = slot + 1
+        if next < 131071 {
+          slot = next
+        } else {
+          slot = 0
+        }
+      }
+    }
+  }
+  sum
+}
+
+fn main() with { Alloc, Clock, Fs } {
+  let keys_ptr = mem_alloc(131071 * 8)
+  let vals_ptr = mem_alloc(131071 * 8)
+  let q_ptr = mem_alloc(2000000 * 8)
+
+  provide { Unsafe } {
+    for z in 0..131071 {
+      mem_store_u64(keys_ptr, z, 0)
+      mem_store_u64(vals_ptr, z, 0)
+    }
+
+    for k in 1..90001 {
+      let key = (k * 0x9E3779B97F4A7C15) | 1
+      let val = k * 3 + 7
+      let mut h: u64 = key * 0xBF58476D1CE4E5B9
+      h = h ^ (h >> 31)
+      let mut slot = h & 0x1FFFF
+      if slot == 131071 {
+        slot = 0
+      }
+      while mem_load_u64(keys_ptr, slot) != 0 {
+        slot = slot + 1
+        if slot == 131071 {
+          slot = 0
+        }
+      }
+      mem_store_u64(keys_ptr, slot, key)
+      mem_store_u64(vals_ptr, slot, val)
+    }
+
+    let mut s: u64 = 0x123456789ABCDEF1
+    for i in 0..2000000 {
+      s = s ^ (s << 13)
+      s = s ^ (s >> 7)
+      s = s ^ (s << 17)
+      let k = (s % 112500) + 1
+      let q = (k * 0x9E3779B97F4A7C15) | 1
+      mem_store_u64(q_ptr, i, q)
+    }
+
+    let keys: [131071]u64 = __array_from_raw(keys_ptr)
+    let vals: [131071]u64 = __array_from_raw(vals_ptr)
+    let queries: Slice<u64> = __slice_from_raw(q_ptr, 2000000)
+
+    let _warm = hash_probe(keys, vals, queries, 1)
+    let t0 = Clock.now_ns()
+    let sum = hash_probe(keys, vals, queries, 25)
+    let t1 = Clock.now_ns()
+    Fs.print_u64(sum)
+    Fs.print_u64(t1 - t0)
+  }
+
+  mem_free(keys_ptr)
+  mem_free(vals_ptr)
+  mem_free(q_ptr)
+}

@@ -1,0 +1,1033 @@
+// verified_simd_kernels.fl — Formally verified portable `u8xN` SIMD-vs-scalar equivalence
+// across ARM64 NEON (16B), WASM32 SIMD128 (16B), x86-64 SSE2 (16B), AVX2 (32B), and AVX-512 (64B).
+//
+// ONE generic proof over symbolic lane width `L = u8xN::lanes()` (`1 <= L <= 64`) proves
+// exact functional equivalence to scalar specs with:
+//   - 0 `sorry`, 0 `Unsafe`, 0 `@trusted`
+//   - 0 runtime bounds checks on hot SIMD & scalar loops
+//   - Machine-checked `[QED]` by `flint-proof` (`omega` + `forall` + `RangeCount`)
+//
+// ============================================================================
+// Consolidated Trusted SIMD Lane Axioms (`flint-proof` VCG, `crates/flint-proof/src/vcg.rs`)
+// ============================================================================
+// Every `[QED]` proof in this file depends ONLY on the following 11 symbolic lane axioms
+// (all 11 are empirically verified byte-for-byte against a scalar reference model across
+// all 5 targets/widths — ARM64 NEON 16B, WASM32 SIMD128 16B, x86-64 SSE2 16B, AVX2 32B,
+// and AVX-512 64B — in `crates/flint/tests/e2e_verified_simd.rs`):
+//
+//   1.  `u8xN::lanes()`          : `1 <= L <= 64` (symbolic lane width `L = __u8xN_lanes`;
+//                                  16 on NEON/WASM128/SSE2, 32 on AVX2, 64 on AVX-512).
+//   2.  `u8xN::load(xs, base)`   : requires `0 <= base && base + L <= xs.len`;
+//                                  lane `k in 0..L` holds `xs[base + k]`.
+//   3.  `u8xN::splat(v)`         : lane `k in 0..L` holds `v`.
+//   4.  `a.eq_mask(b)`           : bit `k in 0..L` of `u64` result is 1 iff `lane(a, k) == lane(b, k)`;
+//                                  higher bits `>= L` are 0.
+//   5.  `a.and(b)`               : lane `k in 0..L` holds `lane(a, k) & lane(b, k)`;
+//                                  for high-bit splat `256 - 2^b` (e.g. `0x80`), nonzero iff `lane >= 2^b`;
+//                                  MSB set iff both MSBs set.
+//   6.  `a.or(b)`                : lane `k in 0..L` holds `lane(a, k) | lane(b, k)`;
+//                                  nonzero iff either lane nonzero; MSB set iff either MSB set.
+//   7.  `a.xor(b)`               : lane `k in 0..L` holds `lane(a, k) ^ lane(b, k)`;
+//                                  nonzero iff `lane(a, k) != lane(b, k)`; MSB set iff MSBs differ.
+//   8.  `v.movemask()`           : bit `k in 0..L` of `u64` result is 1 iff `lane(v, k) >= 128` (MSB set);
+//                                  higher bits `>= L` are 0.
+//   9.  `trailing_zeros(m)`      : for mask `m` with per-lane predicate `P(k)`:
+//                                  `(m == 0) => forall k in 0..L: !P(k)`, and
+//                                  `(m != 0) => (0 <= tz < L && P(tz) && forall k in 0..tz: !P(k))`.
+//   10. `load(xs, b).count_eq(splat(n))` : equals `count_byte_spec(xs[b..(b + L)], n)` (`0..=L`).
+//   11. `v.any_nonzero()`        : `false <=> forall k in 0..L: lane(v, k) == 0`;
+//                                  `true  <=> !(forall k in 0..L: lane(v, k) == 0)`.
+// ============================================================================
+
+spec fn count_byte_spec(xs: Slice<u8>, needle: u8) -> usize {
+  let mut n: usize = 0
+  for i in 0..xs.len {
+    if xs[i] == needle {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// ============================================================================
+// Uniqueness & Completeness Theorems: prove that our relational contracts
+// uniquely determine exact observational equivalence to scalar specifications.
+// ============================================================================
+
+theorem is_ascii_spec_unique(xs: Slice<u8>, r1: u64, r2: u64)
+  requires (r1 == 0 || r1 == 1) && (r2 == 0 || r2 == 1)
+  requires (r1 == 1) => (forall k in 0..xs.len: xs[k] < 128)
+  requires (r1 == 0) => !(forall k in 0..xs.len: xs[k] < 128)
+  requires (r2 == 1) => (forall k in 0..xs.len: xs[k] < 128)
+  requires (r2 == 0) => !(forall k in 0..xs.len: xs[k] < 128)
+  ensures r1 == r2
+{
+  omega
+}
+
+theorem find_byte_spec_unique(xs: Slice<u8>, needle: u8, r1: usize, r2: usize)
+  requires r1 <= xs.len && r2 <= xs.len
+  requires forall k in 0..r1: xs[k] != needle
+  requires (r1 < xs.len) => (xs[r1] == needle)
+  requires forall k in 0..r2: xs[k] != needle
+  requires (r2 < xs.len) => (xs[r2] == needle)
+  ensures r1 == r2
+{
+  by_cases r1 < r2 {
+    omega
+  } else {
+    by_cases r2 < r1 {
+      omega
+    } else {
+      omega
+    }
+  }
+}
+
+theorem find_any2_spec_unique(xs: Slice<u8>, a: u8, b: u8, r1: usize, r2: usize)
+  requires r1 <= xs.len && r2 <= xs.len
+  requires forall k in 0..r1: (xs[k] != a && xs[k] != b)
+  requires (r1 < xs.len) => (xs[r1] == a || xs[r1] == b)
+  requires forall k in 0..r2: (xs[k] != a && xs[k] != b)
+  requires (r2 < xs.len) => (xs[r2] == a || xs[r2] == b)
+  ensures r1 == r2
+{
+  by_cases r1 < r2 {
+    omega
+  } else {
+    by_cases r2 < r1 {
+      omega
+    } else {
+      omega
+    }
+  }
+}
+
+theorem first_non_ascii_spec_unique(xs: Slice<u8>, r1: usize, r2: usize)
+  requires r1 <= xs.len && r2 <= xs.len
+  requires forall k in 0..r1: xs[k] < 128
+  requires (r1 < xs.len) => (xs[r1] >= 128)
+  requires forall k in 0..r2: xs[k] < 128
+  requires (r2 < xs.len) => (xs[r2] >= 128)
+  ensures r1 == r2
+{
+  by_cases r1 < r2 {
+    omega
+  } else {
+    by_cases r2 < r1 {
+      omega
+    } else {
+      omega
+    }
+  }
+}
+
+// RFC 3629 UTF-8 completeness & uniqueness core theorem:
+// No valid RFC 3629 UTF-8 prefix `xs[0..r2]` can extend past a character-boundary error `r1 < r2`.
+// Consequences:
+//   - Completeness (`r2 = xs.len`): if `xs` is valid RFC 3629 UTF-8, `result < xs.len` is impossible,
+//     so `result == xs.len` iff `xs` is valid RFC 3629 UTF-8.
+//   - Exact first-error uniqueness: by symmetry of `r1` and `r2`, any two validators satisfying
+//     `simd_utf8_ascii_skip_validate`'s contract must return the identical offset `r1 == r2`.
+theorem utf8_no_valid_prefix_past_error(xs: Slice<u8>, r1: usize, r2: usize)
+  requires r1 < r2 && r2 <= xs.len
+  requires forall k in 0..r1: (
+    (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+    && ((xs[k] >= 194) => (k + 2 <= r1 && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+    && ((xs[k] >= 224) => (k + 3 <= r1 && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+    && ((xs[k] >= 240) => (k + 4 <= r1 && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+    && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+  )
+  requires (
+    xs[r1] >= 128
+    && ((xs[r1] >= 194 && xs[r1] <= 223) => (r1 + 2 > xs.len || xs[r1 + 1] < 128 || xs[r1 + 1] > 191))
+    && ((xs[r1] >= 224 && xs[r1] <= 239) => (r1 + 3 > xs.len || xs[r1 + 1] < 128 || xs[r1 + 1] > 191 || xs[r1 + 2] < 128 || xs[r1 + 2] > 191 || (xs[r1] == 224 && xs[r1 + 1] < 160) || (xs[r1] == 237 && xs[r1 + 1] >= 160)))
+    && ((xs[r1] >= 240 && xs[r1] <= 244) => (r1 + 4 > xs.len || xs[r1 + 1] < 128 || xs[r1 + 1] > 191 || xs[r1 + 2] < 128 || xs[r1 + 2] > 191 || xs[r1 + 3] < 128 || xs[r1 + 3] > 191 || (xs[r1] == 240 && xs[r1 + 1] < 144) || (xs[r1] == 244 && xs[r1 + 1] > 143)))
+  )
+  requires forall k in 0..r2: (
+    (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+    && ((xs[k] >= 194) => (k + 2 <= r2 && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+    && ((xs[k] >= 224) => (k + 3 <= r2 && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+    && ((xs[k] >= 240) => (k + 4 <= r2 && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+    && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+  )
+  ensures false
+{
+  by_cases xs[r1] <= 191 {
+    assert r1 >= 1 && xs[r1 - 1] >= 128
+    by_cases xs[r1 - 1] <= 191 {
+      assert r1 >= 2 && xs[r1 - 2] >= 128 && (xs[r1 - 2] <= 191 || xs[r1 - 2] >= 224)
+      by_cases xs[r1 - 2] <= 191 {
+        assert r1 >= 3 && xs[r1 - 3] >= 240
+        omega
+      } else {
+        omega
+      }
+    } else {
+      omega
+    }
+  } else {
+    assert xs[r1] >= 194 && xs[r1] <= 244
+    assert r1 + 2 <= r2 && xs[r1 + 1] >= 128 && xs[r1 + 1] <= 191
+    by_cases xs[r1] <= 223 {
+      omega
+    } else {
+      assert r1 + 3 <= r2 && xs[r1 + 2] >= 128 && xs[r1 + 2] <= 191
+      assert xs[r1] != 224 || xs[r1 + 1] >= 160
+      assert xs[r1] != 237 || xs[r1 + 1] < 160
+      by_cases xs[r1] <= 239 {
+        omega
+      } else {
+        assert r1 + 4 <= r2 && xs[r1 + 3] >= 128 && xs[r1 + 3] <= 191
+        assert xs[r1] != 240 || xs[r1 + 1] >= 144
+        assert xs[r1] != 244 || xs[r1 + 1] <= 143
+        omega
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Zero-Cost Proof Helper Lemmas (erased before codegen)
+// ============================================================================
+
+lemma ascii_or4_at(xs: Slice<u8>, i: usize, lanes: usize, k: usize, d: usize)
+  requires d < lanes
+  requires k == i + d || k == i + lanes + d || k == i + lanes * 2 + d || k == i + lanes * 3 + d
+  requires forall q in 0..lanes: (
+    !(xs[i + q] >= 128 || xs[i + lanes + q] >= 128 || xs[i + lanes * 2 + q] >= 128 || xs[i + lanes * 3 + q] >= 128)
+  )
+  ensures xs[k] < 128
+{
+  omega
+}
+
+lemma ascii_extend4(xs: Slice<u8>, i: usize, lanes: usize)
+  requires i + lanes * 4 <= xs.len
+  requires forall k in 0..i: xs[k] < 128
+  requires forall q in 0..lanes: (
+    !(xs[i + q] >= 128 || xs[i + lanes + q] >= 128 || xs[i + lanes * 2 + q] >= 128 || xs[i + lanes * 3 + q] >= 128)
+  )
+  ensures forall k in 0..(i + lanes * 4): xs[k] < 128
+{
+  intro k
+  by_cases k < i {
+    omega
+  } else {
+    by_cases k < i + lanes {
+      use_lemma ascii_or4_at(xs, i, lanes, k, k - i)
+      omega
+    } else {
+      by_cases k < i + lanes * 2 {
+        use_lemma ascii_or4_at(xs, i, lanes, k, k - (i + lanes))
+        omega
+      } else {
+        by_cases k < i + lanes * 3 {
+          use_lemma ascii_or4_at(xs, i, lanes, k, k - (i + lanes * 2))
+          omega
+        } else {
+          use_lemma ascii_or4_at(xs, i, lanes, k, k - (i + lanes * 3))
+          omega
+        }
+      }
+    }
+  }
+}
+
+lemma utf8_chunk_ascii(xs: Slice<u8>, pos: usize, hi: usize)
+  requires pos <= hi && hi <= xs.len
+  requires forall k in pos..hi: xs[k] < 128
+  ensures forall k in pos..hi: (
+    (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+    && ((xs[k] >= 194) => (k + 2 <= hi && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+    && ((xs[k] >= 224) => (k + 3 <= hi && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+    && ((xs[k] >= 240) => (k + 4 <= hi && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+    && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+  )
+{
+  intro k
+  assert xs[k] < 128
+  omega
+}
+
+lemma utf8_chunk_multibyte(xs: Slice<u8>, pos: usize, w: usize)
+  requires (w >= 2 && w <= 4) && pos + w <= xs.len
+  requires (w == 2) => (xs[pos] >= 194 && xs[pos] <= 223 && xs[pos + 1] >= 128 && xs[pos + 1] <= 191)
+  requires (w == 3) => (xs[pos] >= 224 && xs[pos] <= 239 && xs[pos + 1] >= 128 && xs[pos + 1] <= 191 && xs[pos + 2] >= 128 && xs[pos + 2] <= 191 && (xs[pos] != 224 || xs[pos + 1] >= 160) && (xs[pos] != 237 || xs[pos + 1] < 160))
+  requires (w == 4) => (xs[pos] >= 240 && xs[pos] <= 244 && xs[pos + 1] >= 128 && xs[pos + 1] <= 191 && xs[pos + 2] >= 128 && xs[pos + 2] <= 191 && xs[pos + 3] >= 128 && xs[pos + 3] <= 191 && (xs[pos] != 240 || xs[pos + 1] >= 144) && (xs[pos] != 244 || xs[pos + 1] <= 143))
+  ensures forall k in pos..(pos + w): (
+    (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+    && ((xs[k] >= 194) => (k + 2 <= pos + w && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+    && ((xs[k] >= 224) => (k + 3 <= pos + w && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+    && ((xs[k] >= 240) => (k + 4 <= pos + w && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+    && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+  )
+{
+  intro k
+  by_cases w == 2 {
+    by_cases k == pos {
+      omega
+    } else {
+      assert k == pos + 1
+      omega
+    }
+  } else {
+    by_cases w == 3 {
+      by_cases k == pos {
+        omega
+      } else {
+        by_cases k == pos + 1 {
+          omega
+        } else {
+          assert k == pos + 2
+          omega
+        }
+      }
+    } else {
+      assert w == 4
+      by_cases k == pos {
+        omega
+      } else {
+        by_cases k == pos + 1 {
+          omega
+        } else {
+          by_cases k == pos + 2 {
+            omega
+          } else {
+            assert k == pos + 3
+            omega
+          }
+        }
+      }
+    }
+  }
+}
+
+lemma utf8_concat(xs: Slice<u8>, pos: usize, hi: usize)
+  requires pos <= hi && hi <= xs.len
+  requires forall k in 0..pos: (
+    (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+    && ((xs[k] >= 194) => (k + 2 <= pos && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+    && ((xs[k] >= 224) => (k + 3 <= pos && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+    && ((xs[k] >= 240) => (k + 4 <= pos && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+    && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+  )
+  requires forall k in pos..hi: (
+    (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+    && ((xs[k] >= 194) => (k + 2 <= hi && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+    && ((xs[k] >= 224) => (k + 3 <= hi && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+    && ((xs[k] >= 240) => (k + 4 <= hi && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+    && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+  )
+  ensures forall k in 0..hi: (
+    (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+    && ((xs[k] >= 194) => (k + 2 <= hi && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+    && ((xs[k] >= 224) => (k + 3 <= hi && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+    && ((xs[k] >= 240) => (k + 4 <= hi && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+    && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+  )
+{
+  intro k
+  by_cases k < pos {
+    omega
+  } else {
+    omega
+  }
+}
+
+// ============================================================================
+// 1. Portable SIMD ASCII check via `.and(0x80).any_nonzero()`
+//    + overlapping final vector load at `xs.len - lanes` for all `xs.len >= lanes`.
+// ============================================================================
+fn simd_is_ascii(xs: Slice<u8>) -> u64
+  requires xs.len <= 18446744073709551551
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall k in 0..xs.len: xs[k] < 128)
+  ensures (result == 0) => !(forall k in 0..xs.len: xs[k] < 128)
+{
+  let lanes = u8xN::lanes()
+  let hi = u8xN::splat(128)
+  let mut i: usize = 0
+
+  while i + lanes <= xs.len
+    invariant i <= xs.len
+    invariant forall k in 0..i: xs[k] < 128
+    decreases xs.len - i
+  {
+    let chunk = u8xN::load(xs, i)
+    if chunk.and(hi).any_nonzero() {
+      return 0
+    }
+    i = i + lanes
+  }
+
+  if i < xs.len {
+    if xs.len >= lanes {
+      let tail_i = xs.len - lanes
+      let tail = u8xN::load(xs, tail_i)
+      if tail.and(hi).any_nonzero() {
+        return 0
+      }
+      return 1
+    }
+    while i < xs.len
+      invariant i <= xs.len
+      invariant forall k in 0..i: xs[k] < 128
+      decreases xs.len - i
+    {
+      if xs[i] >= 128 {
+        return 0
+      }
+      i = i + 1
+    }
+  }
+
+  1
+} proof {
+  omega
+}
+
+// ============================================================================
+// 2. Portable SIMD ASCII check via 4x-unrolled `.or().movemask()`
+//    + overlapping final vector load at `xs.len - lanes` for all `xs.len >= lanes`.
+//    Delegates to verified 4x-unrolled `simd_utf8_first_non_ascii` (zero `trailing_zeros`
+//    on the all-ASCII hot path).
+// ============================================================================
+fn simd_is_ascii_movemask(xs: Slice<u8>) -> u64
+  requires xs.len <= 18446744073709551551
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall k in 0..xs.len: xs[k] < 128)
+  ensures (result == 0) => !(forall k in 0..xs.len: xs[k] < 128)
+{
+  let first = simd_utf8_first_non_ascii(xs)
+  if first < xs.len {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// ============================================================================
+// 3. Portable SIMD `memchr` (`simd_find_byte`): 1x hot loop + overlapping tail
+// ============================================================================
+fn simd_find_byte(xs: Slice<u8>, needle: u8) -> usize
+  requires xs.len <= 18446744073709551551
+  ensures result <= xs.len
+  ensures forall k in 0..result: xs[k] != needle
+  ensures (result < xs.len) => (xs[result] == needle)
+{
+  let lanes = u8xN::lanes()
+  let vn = u8xN::splat(needle)
+  let mut i: usize = 0
+
+  while i + lanes <= xs.len
+    invariant i <= xs.len
+    invariant forall k in 0..i: xs[k] != needle
+    decreases xs.len - i
+  {
+    let chunk = u8xN::load(xs, i)
+    let mask = chunk.eq_mask(vn)
+    if mask != 0 {
+      return i + trailing_zeros(mask)
+    }
+    i = i + lanes
+  }
+
+  if i < xs.len {
+    if xs.len >= lanes {
+      let tail_i = xs.len - lanes
+      let tail = u8xN::load(xs, tail_i)
+      let mask = tail.eq_mask(vn)
+      if mask != 0 {
+        return tail_i + trailing_zeros(mask)
+      }
+      return xs.len
+    }
+    while i < xs.len
+      invariant i <= xs.len
+      invariant forall k in 0..i: xs[k] != needle
+      decreases xs.len - i
+    {
+      if xs[i] == needle {
+        return i
+      }
+      i = i + 1
+    }
+  }
+
+  xs.len
+} proof {
+  omega
+}
+
+// ============================================================================
+// 4. Portable SIMD JSON string scanner (`simd_find_any2`): 1x hot loop + overlapping tail
+// ============================================================================
+fn simd_find_any2(xs: Slice<u8>, a: u8, b: u8) -> usize
+  requires xs.len <= 18446744073709551551
+  ensures result <= xs.len
+  ensures forall k in 0..result: (xs[k] != a && xs[k] != b)
+  ensures (result < xs.len) => (xs[result] == a || xs[result] == b)
+{
+  let lanes = u8xN::lanes()
+  let va = u8xN::splat(a)
+  let vb = u8xN::splat(b)
+  let mut i: usize = 0
+
+  while i + lanes <= xs.len
+    invariant i <= xs.len
+    invariant forall k in 0..i: (xs[k] != a && xs[k] != b)
+    decreases xs.len - i
+  {
+    let chunk = u8xN::load(xs, i)
+    let mask = chunk.eq_mask(va) | chunk.eq_mask(vb)
+    if mask != 0 {
+      return i + trailing_zeros(mask)
+    }
+    i = i + lanes
+  }
+
+  if i < xs.len {
+    if xs.len >= lanes {
+      let tail_i = xs.len - lanes
+      let tail = u8xN::load(xs, tail_i)
+      let mask = tail.eq_mask(va) | tail.eq_mask(vb)
+      if mask != 0 {
+        return tail_i + trailing_zeros(mask)
+      }
+      return xs.len
+    }
+    while i < xs.len
+      invariant i <= xs.len
+      invariant forall k in 0..i: (xs[k] != a && xs[k] != b)
+      decreases xs.len - i
+    {
+      if xs[i] == a || xs[i] == b {
+        return i
+      }
+      i = i + 1
+    }
+  }
+
+  xs.len
+} proof {
+  omega
+}
+
+// ============================================================================
+// 5. Portable SIMD UTF-8 ASCII prefix scanner (`simd_utf8_first_non_ascii`):
+//    4x-unrolled OR-movemask + 1x + overlapping final vector load.
+// ============================================================================
+fn simd_utf8_first_non_ascii_from(xs: Slice<u8>, start: usize) -> usize
+  requires xs.len <= 18446744073709551551
+  requires start <= xs.len
+  requires forall k in 0..start: xs[k] < 128
+  ensures result <= xs.len
+  ensures forall k in 0..result: xs[k] < 128
+  ensures (result < xs.len) => (xs[result] >= 128)
+{
+  let lanes = u8xN::lanes()
+  let mut i: usize = start
+
+  while i + lanes <= xs.len
+    invariant i <= xs.len
+    invariant forall k in 0..i: xs[k] < 128
+    decreases xs.len - i
+  {
+    let chunk = u8xN::load(xs, i)
+    let mask = chunk.movemask()
+    if mask != 0 {
+      return i + trailing_zeros(mask)
+    }
+    i = i + lanes
+  }
+
+  if i < xs.len {
+    if xs.len >= lanes {
+      let tail_i = xs.len - lanes
+      let tail = u8xN::load(xs, tail_i)
+      let mask = tail.movemask()
+      if mask != 0 {
+        return tail_i + trailing_zeros(mask)
+      }
+      return xs.len
+    }
+    while i < xs.len
+      invariant i <= xs.len
+      invariant forall k in 0..i: xs[k] < 128
+      decreases xs.len - i
+    {
+      if xs[i] >= 128 {
+        return i
+      }
+      i = i + 1
+    }
+  }
+
+  xs.len
+} proof {
+  omega
+}
+
+fn simd_utf8_first_non_ascii(xs: Slice<u8>) -> usize
+  requires xs.len <= 18446744073709551551
+  ensures result <= xs.len
+  ensures forall k in 0..result: xs[k] < 128
+  ensures (result < xs.len) => (xs[result] >= 128)
+{
+  let lanes = u8xN::lanes()
+  let mut i: usize = 0
+
+  if xs.len >= lanes * 4 {
+    let limit4 = xs.len - lanes * 4
+    while i <= limit4 && i + lanes * 4 <= xs.len
+      invariant i <= xs.len
+      invariant limit4 == xs.len - lanes * 4
+      invariant forall k in 0..i: xs[k] < 128
+      decreases xs.len - i
+    {
+      let c0 = u8xN::load(xs, i)
+      let c1 = u8xN::load(xs, i + lanes)
+      let c2 = u8xN::load(xs, i + lanes * 2)
+      let c3 = u8xN::load(xs, i + lanes * 3)
+      if c0.or(c1).or(c2).or(c3).movemask() != 0 {
+        return simd_utf8_first_non_ascii_from(xs, i)
+      }
+      use_lemma ascii_extend4(xs, i, lanes)
+      i = i + lanes * 4
+    }
+  }
+
+  simd_utf8_first_non_ascii_from(xs, i)
+} proof {
+  omega
+}
+
+// ============================================================================
+// 6. Strict RFC 3629 UTF-8 validator with verified portable `u8xN` ASCII fast-skip
+//    Proves EXACT RFC 3629 UTF-8 soundness, completeness, and exact first-error offset:
+//      - `xs[0..result]` satisfies the complete RFC 3629 codepoint validity & character-boundary
+//        invariant (1-byte ASCII `0x00..=0x7F`, 2-byte `0xC2..=0xDF`, 3-byte `0xE0..=0xEF`
+//        excluding overlong `0xE0 <0xA0` and surrogates `0xED >=0xA0`, 4-byte `0xF0..=0xF4`
+//        excluding overlong `0xF0 <0x90` and `>U+10FFFF` `0xF4 >0x8F`, no orphan/extra continuations).
+//      - When `result < xs.len`, the sequence starting at `result` violates RFC 3629.
+//      - Combined with `utf8_no_valid_prefix_past_error`, `result == xs.len` iff `xs` is valid
+//        RFC 3629 UTF-8, and `result` is uniquely the exact offset of the first invalid sequence.
+// ============================================================================
+fn utf8_step_multibyte(xs: Slice<u8>, pos: usize) -> usize
+  requires xs.len <= 18446744073709551551
+  requires pos < xs.len && xs[pos] >= 128
+  ensures result <= 4 && result != 1
+  ensures pos + result <= xs.len
+  ensures (result == 2) => (xs[pos] >= 194 && xs[pos] <= 223 && xs[pos + 1] >= 128 && xs[pos + 1] <= 191)
+  ensures (result == 3) => (xs[pos] >= 224 && xs[pos] <= 239 && xs[pos + 1] >= 128 && xs[pos + 1] <= 191 && xs[pos + 2] >= 128 && xs[pos + 2] <= 191 && (xs[pos] != 224 || xs[pos + 1] >= 160) && (xs[pos] != 237 || xs[pos + 1] < 160))
+  ensures (result == 4) => (xs[pos] >= 240 && xs[pos] <= 244 && xs[pos + 1] >= 128 && xs[pos + 1] <= 191 && xs[pos + 2] >= 128 && xs[pos + 2] <= 191 && xs[pos + 3] >= 128 && xs[pos + 3] <= 191 && (xs[pos] != 240 || xs[pos + 1] >= 144) && (xs[pos] != 244 || xs[pos + 1] <= 143))
+  ensures (result == 0) => (
+    ((xs[pos] >= 194 && xs[pos] <= 223) => (pos + 2 > xs.len || xs[pos + 1] < 128 || xs[pos + 1] > 191))
+    && ((xs[pos] >= 224 && xs[pos] <= 239) => (pos + 3 > xs.len || xs[pos + 1] < 128 || xs[pos + 1] > 191 || xs[pos + 2] < 128 || xs[pos + 2] > 191 || (xs[pos] == 224 && xs[pos + 1] < 160) || (xs[pos] == 237 && xs[pos + 1] >= 160)))
+    && ((xs[pos] >= 240 && xs[pos] <= 244) => (pos + 4 > xs.len || xs[pos + 1] < 128 || xs[pos + 1] > 191 || xs[pos + 2] < 128 || xs[pos + 2] > 191 || xs[pos + 3] < 128 || xs[pos + 3] > 191 || (xs[pos] == 240 && xs[pos + 1] < 144) || (xs[pos] == 244 && xs[pos + 1] > 143)))
+  )
+{
+  if pos < xs.len {
+    let rem = xs.len - pos
+    let b0 = xs[pos]
+    if b0 >= 0xC2 && b0 <= 0xDF {
+      if rem >= 2 && pos + 2 <= xs.len {
+        let b1 = xs[pos + 1]
+        if b1 >= 0x80 && b1 <= 0xBF {
+          return 2
+        }
+      }
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if rem >= 3 && pos + 3 <= xs.len {
+        let b1 = xs[pos + 1]
+        let b2 = xs[pos + 2]
+        if b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF {
+          if !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) {
+            return 3
+          }
+        }
+      }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if rem >= 4 && pos + 4 <= xs.len {
+        let b1 = xs[pos + 1]
+        let b2 = xs[pos + 2]
+        let b3 = xs[pos + 3]
+        if b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF {
+          if !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 > 0x8F) {
+            return 4
+          }
+        }
+      }
+    }
+  }
+  0
+} proof {
+  omega
+}
+
+fn utf8_valid_step(xs: Slice<u8>, pos: usize) -> usize
+  requires xs.len <= 18446744073709551551
+  requires pos < xs.len
+  ensures pos + result <= xs.len
+  ensures forall k in pos..(pos + result): (
+    (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+    && ((xs[k] >= 194) => (k + 2 <= pos + result && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+    && ((xs[k] >= 224) => (k + 3 <= pos + result && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+    && ((xs[k] >= 240) => (k + 4 <= pos + result && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+    && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+  )
+  ensures (result == 0) => (
+    xs[pos] >= 128
+    && ((xs[pos] >= 194 && xs[pos] <= 223) => (pos + 2 > xs.len || xs[pos + 1] < 128 || xs[pos + 1] > 191))
+    && ((xs[pos] >= 224 && xs[pos] <= 239) => (pos + 3 > xs.len || xs[pos + 1] < 128 || xs[pos + 1] > 191 || xs[pos + 2] < 128 || xs[pos + 2] > 191 || (xs[pos] == 224 && xs[pos + 1] < 160) || (xs[pos] == 237 && xs[pos + 1] >= 160)))
+    && ((xs[pos] >= 240 && xs[pos] <= 244) => (pos + 4 > xs.len || xs[pos + 1] < 128 || xs[pos + 1] > 191 || xs[pos + 2] < 128 || xs[pos + 2] > 191 || xs[pos + 3] < 128 || xs[pos + 3] > 191 || (xs[pos] == 240 && xs[pos + 1] < 144) || (xs[pos] == 244 && xs[pos + 1] > 143)))
+  )
+{
+  if pos < xs.len {
+    let lanes = u8xN::lanes()
+    if xs[pos] < 0x80 {
+      if pos + lanes <= xs.len {
+        let chunk = u8xN::load(xs, pos)
+        if chunk.movemask() == 0 {
+          use_lemma utf8_chunk_ascii(xs, pos, pos + lanes)
+          return lanes
+        }
+      }
+      use_lemma utf8_chunk_ascii(xs, pos, pos + 1)
+      return 1
+    }
+    let w = utf8_step_multibyte(xs, pos)
+    if w == 0 {
+      return 0
+    }
+    use_lemma utf8_chunk_multibyte(xs, pos, w)
+    return w
+  }
+  0
+} proof {
+  omega
+}
+
+fn simd_utf8_ascii_skip_validate(xs: Slice<u8>) -> usize
+  requires xs.len <= 18446744073709551551
+  ensures result <= xs.len
+  ensures forall k in 0..result: (
+    (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+    && ((xs[k] >= 194) => (k + 2 <= result && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+    && ((xs[k] >= 224) => (k + 3 <= result && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+    && ((xs[k] >= 240) => (k + 4 <= result && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+    && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+    && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+  )
+  ensures (result < xs.len) => (
+    xs[result] >= 128
+    && ((xs[result] >= 194 && xs[result] <= 223) => (result + 2 > xs.len || xs[result + 1] < 128 || xs[result + 1] > 191))
+    && ((xs[result] >= 224 && xs[result] <= 239) => (result + 3 > xs.len || xs[result + 1] < 128 || xs[result + 1] > 191 || xs[result + 2] < 128 || xs[result + 2] > 191 || (xs[result] == 224 && xs[result + 1] < 160) || (xs[result] == 237 && xs[result + 1] >= 160)))
+    && ((xs[result] >= 240 && xs[result] <= 244) => (result + 4 > xs.len || xs[result + 1] < 128 || xs[result + 1] > 191 || xs[result + 2] < 128 || xs[result + 2] > 191 || xs[result + 3] < 128 || xs[result + 3] > 191 || (xs[result] == 240 && xs[result + 1] < 144) || (xs[result] == 244 && xs[result + 1] > 143)))
+  )
+  ensures (forall k in 0..xs.len: xs[k] < 128) => (result == xs.len)
+{
+  let mut pos: usize = simd_utf8_first_non_ascii(xs)
+  use_lemma utf8_chunk_ascii(xs, 0, pos)
+
+  while pos < xs.len
+    invariant pos <= xs.len
+    invariant forall k in 0..pos: (
+      (xs[k] < 192 || (xs[k] >= 194 && xs[k] <= 244))
+      && ((xs[k] >= 194) => (k + 2 <= pos && xs[k + 1] >= 128 && xs[k + 1] <= 191))
+      && ((xs[k] >= 224) => (k + 3 <= pos && xs[k + 2] >= 128 && xs[k + 2] <= 191 && (xs[k] != 224 || xs[k + 1] >= 160) && (xs[k] != 237 || xs[k + 1] < 160)))
+      && ((xs[k] >= 240) => (k + 4 <= pos && xs[k + 3] >= 128 && xs[k + 3] <= 191 && (xs[k] != 240 || xs[k + 1] >= 144) && (xs[k] != 244 || xs[k + 1] <= 143)))
+      && ((xs[k] >= 128 && xs[k] <= 191) => (k >= 1 && xs[k - 1] >= 128))
+      && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191) => (k >= 2 && xs[k - 2] >= 128 && (xs[k - 2] <= 191 || xs[k - 2] >= 224)))
+      && ((xs[k] >= 128 && xs[k] <= 191 && xs[k - 1] <= 191 && xs[k - 2] <= 191) => (k >= 3 && xs[k - 3] >= 240))
+    )
+    decreases xs.len - pos
+  {
+    let w = utf8_valid_step(xs, pos)
+    if w == 0 {
+      return pos
+    }
+    use_lemma utf8_concat(xs, pos, pos + w)
+    pos = pos + w
+  }
+
+  xs.len
+} proof {
+  omega
+}
+
+// ============================================================================
+// 7. Portable SIMD byte counter (`simd_count_byte`)
+//    Proves exact equivalence to `count_byte_spec(xs, needle)` for ALL lane widths `L`!
+// ============================================================================
+fn simd_count_byte(xs: Slice<u8>, needle: u8) -> usize
+  requires xs.len <= 18446744073709551551
+  ensures result == count_byte_spec(xs, needle)
+{
+  let lanes = u8xN::lanes()
+  let vn = u8xN::splat(needle)
+  let mut i: usize = 0
+  let mut total: usize = 0
+
+  while i + lanes <= xs.len
+    invariant i <= xs.len
+    invariant total == count_byte_spec(xs[0..i], needle)
+    decreases xs.len - i
+  {
+    let chunk = u8xN::load(xs, i)
+    total = total + chunk.count_eq(vn)
+    i = i + lanes
+  }
+
+  while i < xs.len
+    invariant i <= xs.len
+    invariant total == count_byte_spec(xs[0..i], needle)
+    decreases xs.len - i
+  {
+    if xs[i] == needle {
+      total = total + 1
+    }
+    i = i + 1
+  }
+
+  total
+} proof {
+  omega; simp
+}
+
+test "verified portable u8xN SIMD kernels match scalar specs" {
+  provide { Alloc } {
+    let mut buf = BufU8::zeros(140)
+    for i in 0..buf.len {
+      buf[i] = (65 + (i % 26)) as u8
+    }
+    check (simd_is_ascii(buf.as_slice()) == 1)
+    check (simd_is_ascii_movemask(buf.as_slice()) == 1)
+    check (simd_utf8_first_non_ascii(buf.as_slice()) == 140)
+    check (simd_utf8_ascii_skip_validate(buf.as_slice()) == 140)
+    check (simd_find_byte(buf.as_slice(), 90) == 25)
+    check (simd_find_byte(buf.as_slice(), 33) == 140)
+    check (simd_find_any2(buf.as_slice(), 34, 92) == 140)
+    check (simd_count_byte(buf.as_slice(), 65) == 6)
+
+    if buf.len == 140 {
+      // Place quote at index 73 and backslash at index 95
+      buf[73] = 34
+      buf[95] = 92
+      check (simd_find_any2(buf.as_slice(), 34, 92) == 73)
+      check (simd_find_byte(buf.as_slice(), 92) == 95)
+      buf[73] = 65
+      check (simd_find_any2(buf.as_slice(), 34, 92) == 95)
+
+      // Place valid 2-byte UTF-8 ("é": 0xC3 0xA9) at offset 70 and 4-byte ("😀": 0xF0 0x9F 0x98 0x80) at offset 120
+      buf[70] = 0xC3
+      buf[71] = 0xA9
+      buf[120] = 0xF0
+      buf[121] = 0x9F
+      buf[122] = 0x98
+      buf[123] = 0x80
+      check (simd_is_ascii(buf.as_slice()) == 0)
+      check (simd_is_ascii_movemask(buf.as_slice()) == 0)
+      check (simd_utf8_first_non_ascii(buf.as_slice()) == 70)
+      check (simd_utf8_ascii_skip_validate(buf.as_slice()) == 140)
+
+      // Corrupt UTF-8 with surrogate 0xED 0xA0 0x80 at offset 120 -> must report 120
+      buf[120] = 0xED
+      buf[121] = 0xA0
+      buf[122] = 0x80
+      check (simd_utf8_ascii_skip_validate(buf.as_slice()) == 120)
+    }
+
+    buf.free()
+  }
+}
+
+fn scalar_is_ascii(xs: Slice<u8>) -> u64 {
+  for i in 0..xs.len {
+    if xs[i] >= 128 {
+      return 0
+    }
+  }
+  1
+}
+
+fn scalar_find_byte(xs: Slice<u8>, needle: u8) -> usize {
+  for i in 0..xs.len {
+    if xs[i] == needle {
+      return i
+    }
+  }
+  xs.len
+}
+
+fn scalar_find_any2(xs: Slice<u8>, a: u8, b: u8) -> usize {
+  for i in 0..xs.len {
+    if xs[i] == a || xs[i] == b {
+      return i
+    }
+  }
+  xs.len
+}
+
+fn scalar_first_non_ascii(xs: Slice<u8>) -> usize {
+  for i in 0..xs.len {
+    if xs[i] >= 128 {
+      return i
+    }
+  }
+  xs.len
+}
+
+fn scalar_count_byte(xs: Slice<u8>, needle: u8) -> usize {
+  let mut n: usize = 0
+  for i in 0..xs.len {
+    if xs[i] == needle {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn scalar_utf8_validate(xs: Slice<u8>) -> usize {
+  let mut pos: usize = 0
+  while pos < xs.len {
+    let b0 = xs[pos]
+    let rem = xs.len - pos
+    if b0 < 0x80 {
+      pos = pos + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if rem >= 2 && pos + 2 <= xs.len {
+        let b1 = xs[pos + 1]
+        if b1 < 0x80 || b1 > 0xBF { return pos }
+        pos = pos + 2
+      } else {
+        return pos
+      }
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if rem >= 3 && pos + 3 <= xs.len {
+        let b1 = xs[pos + 1]
+        let b2 = xs[pos + 2]
+        if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF { return pos }
+        if b0 == 0xE0 && b1 < 0xA0 { return pos }
+        if b0 == 0xED && b1 >= 0xA0 { return pos }
+        pos = pos + 3
+      } else {
+        return pos
+      }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if rem >= 4 && pos + 4 <= xs.len {
+        let b1 = xs[pos + 1]
+        let b2 = xs[pos + 2]
+        let b3 = xs[pos + 3]
+        if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+          return pos
+        }
+        if b0 == 0xF0 && b1 < 0x90 { return pos }
+        if b0 == 0xF4 && b1 > 0x8F { return pos }
+        pos = pos + 4
+      } else {
+        return pos
+      }
+    } else {
+      return pos
+    }
+  }
+  xs.len
+}
+
+test "exhaustive SIMD-vs-scalar parity across 16B/32B/64B boundaries and every lane offset" {
+  provide { Alloc } {
+    let mut lens: [16]usize = [0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 127, 128, 131]
+    for li in 0..16 {
+      let n = lens[li]
+      let mut buf = BufU8::zeros(n)
+      for i in 0..buf.len {
+        buf[i] = (97 + (i % 20)) as u8
+      }
+
+      // All-ASCII baseline
+      let s = buf.as_slice()
+      check (simd_is_ascii(s) == scalar_is_ascii(s))
+      check (simd_is_ascii_movemask(s) == scalar_is_ascii(s))
+      check (simd_find_byte(s, 34) == scalar_find_byte(s, 34))
+      check (simd_find_any2(s, 34, 92) == scalar_find_any2(s, 34, 92))
+      check (simd_utf8_first_non_ascii(s) == scalar_first_non_ascii(s))
+      check (simd_utf8_ascii_skip_validate(s) == scalar_utf8_validate(s))
+      check (simd_count_byte(s, 97) == scalar_count_byte(s, 97))
+
+      // Single-hit sweep at EVERY byte position 0..n
+      for pos in 0..buf.len {
+        let orig = buf[pos]
+        buf[pos] = 34
+        let s1 = buf.as_slice()
+        check (simd_find_byte(s1, 34) == pos)
+        check (simd_find_any2(s1, 34, 92) == pos)
+        check (simd_count_byte(s1, 34) == 1)
+
+        buf[pos] = 92
+        let s2 = buf.as_slice()
+        check (simd_find_byte(s2, 92) == pos)
+        check (simd_find_any2(s2, 34, 92) == pos)
+
+        buf[pos] = 0x80
+        let s3 = buf.as_slice()
+        check (simd_is_ascii(s3) == 0)
+        check (simd_is_ascii_movemask(s3) == 0)
+        check (simd_utf8_first_non_ascii(s3) == pos)
+        check (simd_utf8_ascii_skip_validate(s3) == pos)
+
+        buf[pos] = orig
+      }
+      buf.free()
+    }
+
+    // Mixed valid + invalid UTF-8 parity across chunk boundaries
+    let mut u = BufU8::zeros(160)
+    for i in 0..u.len {
+      u[i] = 65
+    }
+    if u.len == 160 {
+      // Valid 2-byte at 15 (straddling 16B), 3-byte at 31 (straddling 32B), 4-byte at 63 (straddling 64B)
+      u[15] = 0xC3
+      u[16] = 0xA9
+      u[31] = 0xE2
+      u[32] = 0x82
+      u[33] = 0xAC
+      u[63] = 0xF0
+      u[64] = 0x9F
+      u[65] = 0x98
+      u[66] = 0x80
+      let su = u.as_slice()
+      check (simd_utf8_ascii_skip_validate(su) == scalar_utf8_validate(su))
+      check (simd_utf8_ascii_skip_validate(su) == 160)
+      check (simd_utf8_first_non_ascii(su) == 15)
+
+      // Overlong 2-byte 0xC0 0xAF at 129 -> invalid at 129
+      u[129] = 0xC0
+      u[130] = 0xAF
+      let su2 = u.as_slice()
+      check (simd_utf8_ascii_skip_validate(su2) == scalar_utf8_validate(su2))
+      check (simd_utf8_ascii_skip_validate(su2) == 129)
+    }
+    u.free()
+  }
+}

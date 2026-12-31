@@ -1,0 +1,131 @@
+// clbg_binary_trees.fl — Flat-arena CLBG binary-trees (N=16)
+// Matches benches/clbg-kernels/binary-trees-arena/c_arena.c algorithm & exact checksums:
+//   8-byte Node packed as `(left << 32) | right` in `Buf<u64>`, leaf sentinel = 0,
+//   1 power-of-2 arena allocation per tree, full tree construction (no leaf elision),
+//   full tree pointer-chasing `item_check`, 1 free per tree. Zero `unsafe`, 100% static bounds.
+
+fn build_tree(inout nodes: Buf<u64>, depth: u64, inout stack: [32]u64) -> usize {
+  if nodes.len == 0 {
+    return 0
+  }
+  let mask = nodes.len - 1
+  if depth == 0 {
+    nodes[0 & mask] = 0
+    return 0
+  }
+  let mut sp: usize = 0
+  let mut cur: usize = 0
+  let mut d: u64 = depth
+
+  while true {
+    if d == 1 {
+      let left = cur + 1
+      let right = cur + 2
+      nodes[cur & mask] = (left << 32) | right
+      nodes[left & mask] = 0
+      nodes[right & mask] = 0
+      if sp == 0 {
+        return 0
+      }
+      sp = sp - 1
+      let entry = stack[sp & 31]
+      cur = entry >> 8
+      d = entry & 0xFF
+    } else {
+      let nd = d - 1
+      let left = cur + 1
+      let right = cur + (1 << d)
+      nodes[cur & mask] = (left << 32) | right
+      stack[sp & 31] = (right << 8) | nd
+      sp = sp + 1
+      cur = left
+      d = nd
+    }
+  }
+  0
+}
+
+fn item_check(nodes: Slice<u64>, root: usize, inout stack: [32]u64) -> u64 {
+  if nodes.len == 0 {
+    return 0
+  }
+  let mask = nodes.len - 1
+  let mut packed = nodes[root & mask]
+  if packed == 0 {
+    return 1
+  }
+  let mut sp: usize = 0
+  let mut acc: u64 = 1
+
+  while true {
+    let left: usize = packed >> 32
+    let right: usize = packed & 0xFFFFFFFF
+    let lp = nodes[left & mask]
+    let rp = nodes[right & mask]
+    acc = acc + 2
+    if lp != 0 {
+      if rp != 0 {
+        stack[sp & 31] = rp
+        sp = sp + 1
+      }
+      packed = lp
+    } else if rp != 0 {
+      packed = rp
+    } else if sp == 0 {
+      return acc
+    } else {
+      sp = sp - 1
+      packed = stack[sp & 31]
+    }
+  }
+  acc
+}
+
+fn make_and_check_tree(depth: u64, inout stack: [32]u64) -> u64 with { Alloc } {
+  let cap: usize = 1 << (depth + 1)
+  let mut nodes = BufU64::zeros(cap)
+  let root = build_tree(inout nodes, depth, inout stack)
+  let chk = item_check(nodes.as_slice(), root, inout stack)
+  nodes.free()
+  chk
+}
+
+fn main() with { Alloc, Clock, Fs } {
+  let n: u64 = 16
+  let min_depth: u64 = 4
+  let max_depth = select(min_depth + 2 > n, min_depth + 2, n)
+  let stretch_depth = max_depth + 1
+  let mut stack: [32]u64 = [0; 32]
+
+  let t0 = Clock.now_ns()
+
+  let stretch_chk = make_and_check_tree(stretch_depth, inout stack)
+
+  // Long-lived tree
+  let ll_cap: usize = 1 << (max_depth + 1)
+  let mut ll_nodes = BufU64::zeros(ll_cap)
+  let ll_root = build_tree(inout ll_nodes, max_depth, inout stack)
+
+  let mut total_check: u64 = stretch_chk
+  let mut depth = min_depth
+  while depth <= max_depth {
+    let iterations: u64 = 1 << (max_depth - depth + min_depth)
+    let mut chk: u64 = 0
+    for _i in 0..iterations {
+      chk = chk + make_and_check_tree(depth, inout stack)
+    }
+    total_check = total_check + chk
+    depth = depth + 2
+  }
+
+  let ll_chk = item_check(ll_nodes.as_slice(), ll_root, inout stack)
+  ll_nodes.free()
+  total_check = total_check + ll_chk
+
+  let t1 = Clock.now_ns()
+
+  Fs.print_u64(stretch_chk)
+  Fs.print_u64(ll_chk)
+  Fs.print_u64(total_check)
+  Fs.print_u64(t1 - t0)
+}

@@ -1,0 +1,10 @@
+// Negative control: pure function calling Tasks effect MUST fail effect check (F210)
+
+fn pure_caller(xs: Slice<u8>) -> usize {
+  scope {
+    spawn {
+      let _ = xs.len
+    }
+  }
+  0
+}

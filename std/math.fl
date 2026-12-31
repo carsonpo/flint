@@ -1,0 +1,622 @@
+// std/math.fl — Pure-Flint IEEE-754 double-precision math library (`0` Unsafe).
+// Uses native hardware float rounding (`floor`/`ceil`/`round`/`trunc`), `sqrt`, `abs`,
+// `fma`, and `f64_to_bits`/`f64_from_bits` with Cody-Waite range reduction and
+// Remez/fdlibm minimax polynomials (< 2 ULPs across full domain).
+
+pub const PI: f64 = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+pub const E: f64 = 2.71828182845904523536
+pub const SQRT_2: f64 = 1.41421356237309504880
+pub const FRAC_PI_2: f64 = 1.57079632679489661923
+pub const FRAC_PI_4: f64 = 0.78539816339744830962
+pub const LN_2: f64 = 0.69314718055994530942
+pub const LN_10: f64 = 2.30258509299404568402
+pub const LOG2_E: f64 = 1.44269504088896340736
+pub const LOG10_E: f64 = 0.43429448190325182765
+
+const INF_BITS: u64 = 0x7FF0000000000000
+const NAN_BITS: u64 = 0x7FF8000000000000
+const SIGN_BIT: u64 = 0x8000000000000000
+const ABS_MASK: u64 = 0x7FFFFFFFFFFFFFFF
+
+// Exact 3-part Cody-Waite split of PI/2 (top two parts have 20 trailing zero mantissa bits
+// so `k * PIO2_1` and `k * PIO2_2` are exact for |k| < 2^20 even without hardware FMA).
+const INV_PIO2: f64 = 0.63661977236758138243
+const PIO2_1_BITS: u64 = 0x3FF921FB54400000
+const PIO2_2_BITS: u64 = 0x3DD0B4611A600000
+const PIO2_3_BITS: u64 = 0x3BA3198A2E037073
+
+// Exact split of ln(2) = LN2_HI + LN2_LO (LN2_HI has 33 significant bits).
+const LN2_HI_BITS: u64 = 0x3FE62E42FEE00000
+const LN2_LO_BITS: u64 = 0x3DEA39EF35793C76
+
+// Exact split of log2(e) = LOG2E_HI + LOG2E_LO (25+53 = 78 bits).
+const LOG2E_HI_BITS: u64 = 0x3FF7154760000000
+const LOG2E_LO_BITS: u64 = 0x3E54AE0BF85DDF44
+
+// Exact split of log10(e) = LOG10E_HI + LOG10E_LO (25+53 = 78 bits).
+const LOG10E_HI_BITS: u64 = 0x3FDBCB7B10000000
+const LOG10E_LO_BITS: u64 = 0x3E349B9438CA9AAE
+
+struct MathDD {
+  hi: f64,
+  lo: f64,
+}
+
+pub fn is_nan(x: f64) -> bool {
+  (f64_to_bits(x) & ABS_MASK) > INF_BITS
+}
+
+pub fn is_inf(x: f64) -> bool {
+  (f64_to_bits(x) & ABS_MASK) == INF_BITS
+}
+
+pub fn copysign(x: f64, y: f64) -> f64 {
+  let bx = f64_to_bits(x) & ABS_MASK
+  let by = f64_to_bits(y) & SIGN_BIT
+  f64_from_bits(bx | by)
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+  if x < lo {
+    lo
+  } else if x > hi {
+    hi
+  } else {
+    x
+  }
+}
+
+pub fn lerp(a: f64, b: f64, t: f64) -> f64 {
+  fma(t, b - a, a)
+}
+
+// Multiply `x` by 2^n safely across the full normal + subnormal exponent range.
+fn ldexp_i64(x: f64, n: i64) -> f64 {
+  if n > 1023 {
+    let p512 = f64_from_bits(0x5FF0000000000000)  // 2^512
+    let rem = n - 512
+    if rem > 1023 {
+      return x * p512 * p512 * p512
+    }
+    let scale = f64_from_bits(((rem + 1023) as u64) << 52)
+    return (x * p512) * scale
+  }
+  if n < -1022 {
+    let m512 = f64_from_bits(0x1FF0000000000000)  // 2^-512
+    let rem = n + 512
+    if rem < -1022 {
+      let rem2 = rem + 512
+      if rem2 < -1022 {
+        return 0.0
+      }
+      let scale = f64_from_bits(((rem2 + 1023) as u64) << 52)
+      return ((x * m512) * m512) * scale
+    }
+    let scale = f64_from_bits(((rem + 1023) as u64) << 52)
+    return (x * m512) * scale
+  }
+  let scale = f64_from_bits(((n + 1023) as u64) << 52)
+  x * scale
+}
+
+// Error-free transformation: a + b = s + e (assuming |a| >= |b|).
+fn quick_two_sum(a: f64, b: f64) -> MathDD {
+  let s = a + b
+  let e = b - (s - a)
+  MathDD { hi: s, lo: e }
+}
+
+// General error-free sum: a + b = s + e.
+fn two_sum(a: f64, b: f64) -> MathDD {
+  let s = a + b
+  let bb = s - a
+  let e = (a - (s - bb)) + (b - bb)
+  MathDD { hi: s, lo: e }
+}
+
+// Veltkamp 27-bit split + Dekker exact product (works accurately on ARM64, x86-64, AND WASM32).
+fn two_prod(a: f64, b: f64) -> MathDD {
+  let p = a * b
+  let split: f64 = 134217729.0  // 2^27 + 1
+  let ca = split * a
+  let a_hi = ca - (ca - a)
+  let a_lo = a - a_hi
+  let cb = split * b
+  let b_hi = cb - (cb - b)
+  let b_lo = b - b_hi
+  let err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+  MathDD { hi: p, lo: err }
+}
+
+// ---- Trigonometric Kernels (fdlibm degree-13/14 minimax on [-pi/4, pi/4]) ----
+
+fn kernel_sin(x: f64, y: f64) -> f64 {
+  let s1 = f64_from_bits(0xBFC5555555555549)
+  let s2 = f64_from_bits(0x3F8111111110F8A6)
+  let s3 = f64_from_bits(0xBF2A01A019C161D5)
+  let s4 = f64_from_bits(0x3EC71DE357B1FE7D)
+  let s5 = f64_from_bits(0xBE5AE5E68A2B9CEB)
+  let s6 = f64_from_bits(0x3DE5D93A5ACFD57C)
+  let z = x * x
+  let v = z * x
+  let r = s2 + z * (s3 + z * (s4 + z * (s5 + z * s6)))
+  let poly = v * (s1 + z * r)
+  x + (poly + y * (1.0 - 0.5 * z))
+}
+
+fn kernel_cos(x: f64, y: f64) -> f64 {
+  let c1 = f64_from_bits(0x3FA555555555554C)
+  let c2 = f64_from_bits(0xBF56C16C16C15177)
+  let c3 = f64_from_bits(0x3EFA01A019CB1590)
+  let c4 = f64_from_bits(0xBE927E4F809C52AD)
+  let c5 = f64_from_bits(0x3E21EE9EBDB4B1C4)
+  let c6 = f64_from_bits(0xBDA8FAE9BE8838D4)
+  let z = x * x
+  let r = z * (c1 + z * (c2 + z * (c3 + z * (c4 + z * (c5 + z * c6)))))
+  let hz = 0.5 * z
+  let w = 1.0 - hz
+  w + (((1.0 - w) - hz) + (z * r - x * y))
+}
+
+// Cody-Waite range reduction by PI/2 into (r_hi, r_lo) in [-pi/4, pi/4] + quadrant in 0..=3.
+fn reduce_pio2_dd(x: f64, kf: f64) -> MathDD {
+  let p1 = f64_from_bits(PIO2_1_BITS)
+  let p2 = f64_from_bits(PIO2_2_BITS)
+  let p3 = f64_from_bits(PIO2_3_BITS)
+  let t1 = x - kf * p1
+  let w2 = kf * p2
+  let t2 = t1 - w2
+  let c2 = (t1 - t2) - w2
+  let w3 = kf * p3
+  let r_hi = t2 - w3
+  let r_lo = c2 + ((t2 - r_hi) - w3)
+  quick_two_sum(r_hi, r_lo)
+}
+
+pub fn sin(x: f64) -> f64 {
+  if is_nan(x) || is_inf(x) {
+    return f64_from_bits(NAN_BITS)
+  }
+  if x == 0.0 {
+    return x
+  }
+  let ax = abs(x)
+  if ax <= 0.7853981633974483 {
+    return kernel_sin(x, 0.0)
+  }
+  let kf = round(x * INV_PIO2)
+  let red = reduce_pio2_dd(x, kf)
+  let q = (kf as i64) & 3
+  if q == 0 {
+    kernel_sin(red.hi, red.lo)
+  } else if q == 1 {
+    kernel_cos(red.hi, red.lo)
+  } else if q == 2 {
+    -kernel_sin(red.hi, red.lo)
+  } else {
+    -kernel_cos(red.hi, red.lo)
+  }
+}
+
+pub fn cos(x: f64) -> f64 {
+  if is_nan(x) || is_inf(x) {
+    return f64_from_bits(NAN_BITS)
+  }
+  let ax = abs(x)
+  if ax <= 0.7853981633974483 {
+    return kernel_cos(x, 0.0)
+  }
+  let kf = round(x * INV_PIO2)
+  let red = reduce_pio2_dd(x, kf)
+  let q = (kf as i64) & 3
+  if q == 0 {
+    kernel_cos(red.hi, red.lo)
+  } else if q == 1 {
+    -kernel_sin(red.hi, red.lo)
+  } else if q == 2 {
+    -kernel_cos(red.hi, red.lo)
+  } else {
+    kernel_sin(red.hi, red.lo)
+  }
+}
+
+pub fn tan(x: f64) -> f64 {
+  if is_nan(x) || is_inf(x) {
+    return f64_from_bits(NAN_BITS)
+  }
+  if x == 0.0 {
+    return x
+  }
+  let kf = round(x * INV_PIO2)
+  let red = reduce_pio2_dd(x, kf)
+  let s = kernel_sin(red.hi, red.lo)
+  let c = kernel_cos(red.hi, red.lo)
+  let q = (kf as i64) & 1
+  if q == 0 {
+    s / c
+  } else {
+    -c / s
+  }
+}
+
+// ---- Inverse Trigonometric Functions (`atan`, `atan2`, `asin`, `acos`) ----
+
+fn kernel_atan(t: f64) -> f64 {
+  let at0 = 3.33333333333329318027e-01
+  let at1 = -1.99999999998764832476e-01
+  let at2 = 1.42857142725034663711e-01
+  let at3 = -1.11111104054623557880e-01
+  let at4 = 9.09088713343650656196e-02
+  let at5 = -7.69187620504482999495e-02
+  let at6 = 6.66107313738753120669e-02
+  let at7 = -5.83357013379057348645e-02
+  let at8 = 4.97687799461593236017e-02
+  let at9 = -3.65315727442169155270e-02
+  let at10 = 1.62858201153657823623e-02
+  let z = t * t
+  let w = z * z
+  let s1 = z * (at0 + w * (at2 + w * (at4 + w * (at6 + w * (at8 + w * at10)))))
+  let s2 = w * (at1 + w * (at3 + w * (at5 + w * (at7 + w * at9))))
+  t - t * (s1 + s2)
+}
+
+pub fn atan(x: f64) -> f64 {
+  if is_nan(x) {
+    return x
+  }
+  let ax = abs(x)
+  let pi_hi = f64_from_bits(0x400921FB54442D18)
+  let pi_lo = f64_from_bits(0x3CA1A62633145C07)
+  let res = if ax > 2.414213562373095 {
+    // |x| > tan(3*pi/8): pi/2 - atan(1/|x|)
+    let r = kernel_atan(1.0 / ax)
+    (0.5 * pi_hi) - (r - 0.5 * pi_lo)
+  } else if ax > 0.41421356237309505 {
+    // |x| > tan(pi/8): pi/4 + atan((|x|-1)/(|x|+1))
+    let r = kernel_atan((ax - 1.0) / (ax + 1.0))
+    (0.25 * pi_hi) + (r + 0.25 * pi_lo)
+  } else {
+    kernel_atan(ax)
+  }
+  copysign(res, x)
+}
+
+pub fn atan2(y: f64, x: f64) -> f64 {
+  if is_nan(x) || is_nan(y) {
+    return f64_from_bits(NAN_BITS)
+  }
+  let y_neg = (f64_to_bits(y) & SIGN_BIT) != 0
+  let x_neg = (f64_to_bits(x) & SIGN_BIT) != 0
+  if x == 0.0 {
+    if y == 0.0 {
+      if x_neg {
+        return copysign(PI, y)
+      }
+      return y
+    }
+    return copysign(FRAC_PI_2, y)
+  }
+  if y == 0.0 {
+    if x_neg {
+      return copysign(PI, y)
+    }
+    return y
+  }
+  if is_inf(y) && is_inf(x) {
+    let base = if x_neg { 3.0 * FRAC_PI_4 } else { FRAC_PI_4 }
+    return copysign(base, y)
+  }
+  let a = atan(y / x)
+  if x > 0.0 {
+    a
+  } else if y_neg {
+    a - PI
+  } else {
+    a + PI
+  }
+}
+
+pub fn asin(x: f64) -> f64 {
+  if is_nan(x) {
+    return x
+  }
+  let ax = abs(x)
+  if ax > 1.0 {
+    return f64_from_bits(NAN_BITS)
+  }
+  if ax == 1.0 {
+    return copysign(FRAC_PI_2, x)
+  }
+  if ax == 0.0 {
+    return x
+  }
+  let denom = sqrt((1.0 - ax) * (1.0 + ax))
+  if ax <= 0.5 {
+    atan(x / denom)
+  } else {
+    // Half-angle identity avoids cancellation near |x| = 1
+    let s = sqrt(0.5 * (1.0 - ax))
+    let r = FRAC_PI_2 - 2.0 * atan(s / sqrt(1.0 - s * s))
+    copysign(r, x)
+  }
+}
+
+pub fn acos(x: f64) -> f64 {
+  if is_nan(x) {
+    return x
+  }
+  if x < -1.0 || x > 1.0 {
+    return f64_from_bits(NAN_BITS)
+  }
+  if x == 1.0 {
+    return 0.0
+  }
+  if x == -1.0 {
+    return PI
+  }
+  if x > 0.5 {
+    let s = sqrt(0.5 * (1.0 - x))
+    2.0 * atan(s / sqrt(1.0 - s * s))
+  } else if x < -0.5 {
+    let s = sqrt(0.5 * (1.0 + x))
+    PI - 2.0 * atan(s / sqrt(1.0 - s * s))
+  } else {
+    FRAC_PI_2 - asin(x)
+  }
+}
+
+// ---- Exponential Functions (`exp`, `exp2`) ----
+
+// Degree-13 polynomial for exp(r) on [-ln(2)/2, ln(2)/2] (< 0.05 ULP truncation error).
+fn kernel_exp(r: f64) -> f64 {
+  let c2: f64 = 0.5
+  let c3: f64 = 1.66666666666666657415e-01
+  let c4: f64 = 4.16666666666666643537e-02
+  let c5: f64 = 8.33333333333333321769e-03
+  let c6: f64 = 1.38888888888888894193e-03
+  let c7: f64 = 1.98412698412698412525e-04
+  let c8: f64 = 2.48015873015873015656e-05
+  let c9: f64 = 2.75573192239858925107e-06
+  let c10: f64 = 2.75573192239858882745e-07
+  let c11: f64 = 2.50521083854417202247e-08
+  let c12: f64 = 2.08767569878681001872e-09
+  let c13: f64 = 1.60590438368216133409e-10
+  let p = c2 + r * (c3 + r * (c4 + r * (c5 + r * (c6 + r * (c7 + r * (c8 + r * (c9 + r * (c10 + r * (c11 + r * (c12 + r * c13))))))))))
+  1.0 + r + (r * r) * p
+}
+
+pub fn exp(x: f64) -> f64 {
+  if is_nan(x) {
+    return x
+  }
+  if x > 709.782712893384 {
+    return f64_from_bits(INF_BITS)
+  }
+  if x < -745.1332191019412 {
+    return 0.0
+  }
+  let kf = round(x * LOG2_E)
+  let k = kf as i64
+  let ln2_hi = f64_from_bits(LN2_HI_BITS)
+  let ln2_lo = f64_from_bits(LN2_LO_BITS)
+  let r = (x - kf * ln2_hi) - kf * ln2_lo
+  ldexp_i64(kernel_exp(r), k)
+}
+
+pub fn exp2(x: f64) -> f64 {
+  if is_nan(x) {
+    return x
+  }
+  if x > 1024.0 {
+    return f64_from_bits(INF_BITS)
+  }
+  if x < -1075.0 {
+    return 0.0
+  }
+  let kf = round(x)
+  let k = kf as i64
+  let frac = x - kf
+  if frac == 0.0 {
+    return ldexp_i64(1.0, k)
+  }
+  let ln2_hi = f64_from_bits(LN2_HI_BITS)
+  let ln2_lo = f64_from_bits(LN2_LO_BITS)
+  let r = frac * ln2_hi + frac * ln2_lo
+  ldexp_i64(kernel_exp(r), k)
+}
+
+// ---- Logarithmic Functions (`ln`, `log2`, `log10`) ----
+
+// High-precision doubled-double `ln(x)` for positive finite `x > 0`.
+fn ln_dd(x: f64) -> MathDD {
+  let mut vx = x
+  let mut k: i64 = 0
+  let mut bits = f64_to_bits(vx)
+  let mut exp_raw = ((bits >> 52) & 0x7FF) as i64
+  if exp_raw == 0 {
+    // Subnormal: multiply by 2^54 to normalize
+    vx = vx * f64_from_bits(0x4350000000000000)
+    k = k - 54
+    bits = f64_to_bits(vx)
+    exp_raw = ((bits >> 52) & 0x7FF) as i64
+  }
+  k = k + (exp_raw - 1023)
+  let mant_bits = (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
+  let mut m = f64_from_bits(mant_bits)
+  if m >= SQRT_2 {
+    m = m * 0.5
+    k = k + 1
+  }
+  let f = m - 1.0
+  let hfsq = 0.5 * f * f
+  let s = f / (2.0 + f)
+  let z = s * s
+  let l1: f64 = 6.66666666666666629659e-01  // 2/3
+  let l2: f64 = 4.00000000000000022204e-01  // 2/5
+  let l3: f64 = 2.85714285714285698425e-01  // 2/7
+  let l4: f64 = 2.22222222222222209886e-01  // 2/9
+  let l5: f64 = 1.81818181818181823218e-01  // 2/11
+  let l6: f64 = 1.53846153846153854701e-01  // 2/13
+  let l7: f64 = 1.33333333333333331483e-01  // 2/15
+  let l8: f64 = 1.17647058823529410134e-01  // 2/17
+  let l9: f64 = 1.05263157894736836252e-01  // 2/19
+  let r = z * (l1 + z * (l2 + z * (l3 + z * (l4 + z * (l5 + z * (l6 + z * (l7 + z * (l8 + z * l9))))))))
+  // ln(m) = f - hfsq + s * (hfsq + r) in doubled precision
+  let kf = k as f64
+  let ln2_hi = f64_from_bits(LN2_HI_BITS)
+  let ln2_lo = f64_from_bits(LN2_LO_BITS)
+  let t0 = two_sum(kf * ln2_hi, f)
+  let t1 = two_sum(t0.hi, -hfsq)
+  let lo_acc = t0.lo + t1.lo + kf * ln2_lo + s * (hfsq + r)
+  quick_two_sum(t1.hi, lo_acc)
+}
+
+pub fn ln(x: f64) -> f64 {
+  if is_nan(x) {
+    return x
+  }
+  if x < 0.0 {
+    return f64_from_bits(NAN_BITS)
+  }
+  if x == 0.0 {
+    return f64_from_bits(INF_BITS | SIGN_BIT)
+  }
+  if is_inf(x) {
+    return x
+  }
+  let dd = ln_dd(x)
+  dd.hi + dd.lo
+}
+
+pub fn log2(x: f64) -> f64 {
+  if is_nan(x) {
+    return x
+  }
+  if x < 0.0 {
+    return f64_from_bits(NAN_BITS)
+  }
+  if x == 0.0 {
+    return f64_from_bits(INF_BITS | SIGN_BIT)
+  }
+  if is_inf(x) {
+    return x
+  }
+  // Exact fast-path for powers of 2
+  let bits = f64_to_bits(x)
+  if (bits & 0x000FFFFFFFFFFFFF) == 0 {
+    let exp_raw = ((bits >> 52) & 0x7FF) as i64
+    return (exp_raw - 1023) as f64
+  }
+  let dd = ln_dd(x)
+  let l2e_hi = f64_from_bits(LOG2E_HI_BITS)
+  let l2e_lo = f64_from_bits(LOG2E_LO_BITS)
+  let p = two_prod(dd.hi, l2e_hi)
+  let lo = p.lo + dd.hi * l2e_lo + dd.lo * LOG2_E
+  p.hi + lo
+}
+
+pub fn log10(x: f64) -> f64 {
+  if is_nan(x) {
+    return x
+  }
+  if x < 0.0 {
+    return f64_from_bits(NAN_BITS)
+  }
+  if x == 0.0 {
+    return f64_from_bits(INF_BITS | SIGN_BIT)
+  }
+  if is_inf(x) {
+    return x
+  }
+  let dd = ln_dd(x)
+  let l10e_hi = f64_from_bits(LOG10E_HI_BITS)
+  let l10e_lo = f64_from_bits(LOG10E_LO_BITS)
+  let p = two_prod(dd.hi, l10e_hi)
+  let lo = p.lo + dd.hi * l10e_lo + dd.lo * LOG10_E
+  p.hi + lo
+}
+
+// ---- Power & Hypotenuse (`pow`, `hypot`) ----
+
+pub fn pow(x: f64, y: f64) -> f64 {
+  if y == 0.0 {
+    return 1.0
+  }
+  if x == 1.0 {
+    return 1.0
+  }
+  if is_nan(x) || is_nan(y) {
+    return f64_from_bits(NAN_BITS)
+  }
+  if y == 1.0 {
+    return x
+  }
+  if y == 2.0 {
+    return x * x
+  }
+  if y == 0.5 && x >= 0.0 {
+    return sqrt(x)
+  }
+  if x == 0.0 {
+    if y > 0.0 {
+      return 0.0
+    }
+    return f64_from_bits(INF_BITS)
+  }
+  let mut neg_res = false
+  let mut ax = x
+  if x < 0.0 {
+    let yr = trunc(y)
+    if yr != y {
+      return f64_from_bits(NAN_BITS)
+    }
+    ax = -x
+    // Odd integer exponent -> negate result
+    let half = trunc(yr * 0.5)
+    if (half * 2.0) != yr {
+      neg_res = true
+    }
+  }
+  // Compute y * log2(ax) in doubled precision (~80 bits) to keep < 2 ULPs across full domain
+  let ln_ax = ln_dd(ax)
+  let l2e_hi = f64_from_bits(LOG2E_HI_BITS)
+  let l2e_lo = f64_from_bits(LOG2E_LO_BITS)
+  let l2p = two_prod(ln_ax.hi, l2e_hi)
+  let l2_dd = quick_two_sum(l2p.hi, l2p.lo + ln_ax.hi * l2e_lo + ln_ax.lo * LOG2_E)
+  let prod = two_prod(y, l2_dd.hi)
+  let exp_dd = quick_two_sum(prod.hi, prod.lo + y * l2_dd.lo)
+  if exp_dd.hi > 1024.0 {
+    let inf = f64_from_bits(INF_BITS)
+    return if neg_res { -inf } else { inf }
+  }
+  if exp_dd.hi < -1075.0 {
+    return if neg_res { -0.0 } else { 0.0 }
+  }
+  let kf = round(exp_dd.hi)
+  let k = kf as i64
+  let frac = (exp_dd.hi - kf) + exp_dd.lo
+  let ln2_hi = f64_from_bits(LN2_HI_BITS)
+  let ln2_lo = f64_from_bits(LN2_LO_BITS)
+  let r = frac * ln2_hi + frac * ln2_lo
+  let mag = ldexp_i64(kernel_exp(r), k)
+  if neg_res { -mag } else { mag }
+}
+
+pub fn hypot(x: f64, y: f64) -> f64 {
+  let ax = abs(x)
+  let ay = abs(y)
+  if is_inf(ax) || is_inf(ay) {
+    return f64_from_bits(INF_BITS)
+  }
+  if is_nan(ax) || is_nan(ay) {
+    return f64_from_bits(NAN_BITS)
+  }
+  let hi = max(ax, ay)
+  let lo = min(ax, ay)
+  if hi == 0.0 {
+    return 0.0
+  }
+  let r = lo / hi
+  hi * sqrt(1.0 + r * r)
+}

@@ -1,0 +1,48 @@
+// Flint L1-Resident Indirect Gather: 200M random gathers over a 4,000-entry (32 KB) table.
+// Compiled 100% through Flint's general SSA IR (`lower_to_ssa` -> `compile_ssa_arm64`).
+// `indices: Slice<u32 in 0..4000>` proves every `table[idx]` in-bounds at compile time.
+
+use "std/mem.fl"
+
+fn gather_sum(table: [4000]u64, indices: Slice<u32 in 0..4000>, reps: usize) -> u64 {
+  let mut sum: u64 = 0
+  for r in 0..reps {
+    for i in 0..indices.len {
+      let idx = indices[i]
+      sum = sum + table[idx]
+    }
+  }
+  sum
+}
+
+fn main() with { Alloc, Clock, Fs } {
+  let table_ptr = mem_alloc(4000 * 8)
+  let idx_ptr = mem_alloc(4000000 * 4)
+
+  provide { Unsafe } {
+    for k in 0..4000 {
+      let v = (k * 0x9E3779B97F4A7C15) ^ 0xA5A55A5A12345678
+      mem_store_u64(table_ptr, k, v)
+    }
+    let mut s: u64 = 0x123456789ABCDEF1
+    for i in 0..4000000 {
+      s = s ^ (s << 13)
+      s = s ^ (s >> 7)
+      s = s ^ (s << 17)
+      let idx = s % 4000
+      mem_store_u32(idx_ptr, i, idx)
+    }
+    let table: [4000]u64 = __array_from_raw(table_ptr)
+    let indices: Slice<u32 in 0..4000> = __slice_from_raw(idx_ptr, 4000000)
+
+    let _warm = gather_sum(table, indices, 1)
+    let t0 = Clock.now_ns()
+    let sum = gather_sum(table, indices, 50)
+    let t1 = Clock.now_ns()
+    Fs.print_u64(sum)
+    Fs.print_u64(t1 - t0)
+  }
+
+  mem_free(table_ptr)
+  mem_free(idx_ptr)
+}

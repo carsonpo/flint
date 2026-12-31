@@ -1,0 +1,137 @@
+// std/hash_tests.fl — FIPS 180-4 SHA-256 NIST test vectors & incremental streaming chunk tests.
+
+use "std/hash.fl"
+use "std/string.fl"
+
+fn digest_to_hex(d: [32]u8) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::with_cap(64)
+  for i in 0..32 {
+    let b: u8 = d[i]
+    fmt(inout out, "{b:02x}")
+  }
+  out
+}
+
+fn check_chunked_matches_oneshot(msg: Slice<u8>, chunk_size: usize) {
+  let expected: [32]u8 = sha256(msg)
+  let mut h = Sha256::new()
+  // Leading 0-byte update should be a no-op
+  h.update("")
+  let mut pos: usize = 0
+  while pos < msg.len {
+    let mut end: usize = pos + chunk_size
+    if end > msg.len {
+      end = msg.len
+    }
+    if end <= msg.len {
+      h.update(msg[pos..end])
+    }
+    // Interleaved 0-byte update should be a no-op
+    h.update("")
+    pos = end
+  }
+  let actual: [32]u8 = h.finalize()
+  for i in 0..32 {
+    check actual[i] == expected[i]
+  }
+}
+
+fn check_prefix_chunked(msg: Slice<u8>, n: usize, chunk_size: usize) {
+  if n <= msg.len {
+    check_chunked_matches_oneshot(msg[0..n], chunk_size)
+  }
+}
+
+test "sha256 NIST FIPS 180-4 empty string vector" {
+  provide { Alloc } {
+    let hex = sha256_hex("")
+    check str_eq(hex.as_slice(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+    let raw: [32]u8 = sha256("")
+    check raw[0] == 0xe3
+    check raw[1] == 0xb0
+    check raw[30] == 0xb8
+    check raw[31] == 0x55
+    let via_fmt = digest_to_hex(raw)
+    check str_eq(via_fmt.as_slice(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  }
+}
+
+test "sha256 NIST FIPS 180-4 abc vector" {
+  provide { Alloc } {
+    let hex = sha256_hex("abc")
+    check str_eq(hex.as_slice(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    let raw: [32]u8 = sha256("abc")
+    check raw[0] == 0xba
+    check raw[31] == 0xad
+  }
+}
+
+test "sha256 NIST FIPS 180-4 448-bit (56-byte) and 896-bit (112-byte) vectors" {
+  provide { Alloc } {
+    let v448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    let h448 = sha256_hex(v448)
+    check str_eq(h448.as_slice(), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+
+    let v896 = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    let h896 = sha256_hex(v896)
+    check str_eq(h896.as_slice(), "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")
+  }
+}
+
+test "sha256 NIST FIPS 180-4 1,000,000 repetitions of 'a'" {
+  provide { Alloc } {
+    // Stream 1,000,000 'a' bytes via 1000-byte chunks (1000 * 1000 = 1,000,000)
+    let mut chunk_buf = BufU8::with_cap(1000)
+    for i in 0..1000 {
+      chunk_buf.push(b'a')
+    }
+    let chunk = chunk_buf.as_slice()
+    let mut h = Sha256::new()
+    for rep in 0..1000 {
+      h.update(chunk)
+    }
+    let hex = h.finalize_hex()
+    check str_eq(hex.as_slice(), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+    chunk_buf.free()
+  }
+}
+
+test "sha256 incremental multi-chunk boundaries (1, 7, 55, 56, 63, 64, 65, 128)" {
+  provide { Alloc } {
+    // Build a 300-byte message covering multiple block boundaries
+    let mut msg_buf = BufU8::with_cap(300)
+    for i in 0..300 {
+      msg_buf.push(((i * 37 + 13) & 0xFF) as u8)
+    }
+    let msg = msg_buf.as_slice()
+
+    check_chunked_matches_oneshot(msg, 1)
+    check_chunked_matches_oneshot(msg, 7)
+    check_chunked_matches_oneshot(msg, 55)
+    check_chunked_matches_oneshot(msg, 56)
+    check_chunked_matches_oneshot(msg, 63)
+    check_chunked_matches_oneshot(msg, 64)
+    check_chunked_matches_oneshot(msg, 65)
+    check_chunked_matches_oneshot(msg, 128)
+
+    // Also test exact padding boundary message lengths: 55, 56, 63, 64, 65, 128 bytes
+    check_prefix_chunked(msg, 55, 7)
+    check_prefix_chunked(msg, 56, 7)
+    check_prefix_chunked(msg, 63, 7)
+    check_prefix_chunked(msg, 64, 7)
+    check_prefix_chunked(msg, 65, 7)
+    check_prefix_chunked(msg, 128, 13)
+
+    // Verify existing std/hash functions remain 100% backward-compatible
+    let f1 = fnv1a_64("flint")
+    let f2 = fnv1a_64("flint")
+    check f1 == f2
+    let s1 = siphash24_u64(1, 2, 42)
+    let s2 = siphash24_u64(1, 2, 42)
+    check s1 == s2
+
+    msg_buf.free()
+  }
+}

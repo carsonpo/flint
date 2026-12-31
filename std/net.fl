@@ -1,0 +1,788 @@
+// std/net.fl — Composable POSIX TCP networking & kqueue/epoll event-loop primitives (`0` Unsafe).
+// Uses typed `extern "C" fn` declarations for universal POSIX socket/poll/DNS APIs,
+// `@cfg(macos)` / `@cfg(linux)` for OS-specific constants & ABI details, and effect-gated
+// `Ffi.dlsym` for OS-specific `kqueue` (macOS) vs `epoll` (Linux) so the same source runs live
+// on both macOS ARM64 and Linux x86-64.
+
+@link_name("socket")
+extern "C" fn posix_socket(domain: u32, kind: u32, proto: u32) -> i64 with { Net }
+
+@link_name("setsockopt")
+extern "C" fn posix_setsockopt(fd: i64, level: u32, optname: u32, optval: u64, optlen: u32) -> i64 with { Net }
+
+@link_name("bind")
+extern "C" fn posix_bind(fd: i64, addr: u64, addrlen: u32) -> i64 with { Net }
+
+@link_name("listen")
+extern "C" fn posix_listen(fd: i64, backlog: u32) -> i64 with { Net }
+
+@link_name("accept")
+extern "C" fn posix_accept(fd: i64, addr: u64, addrlen: u64) -> i64 with { Net }
+
+@link_name("connect")
+extern "C" fn posix_connect(fd: i64, addr: u64, addrlen: u32) -> i64 with { Net }
+
+@link_name("getsockname")
+extern "C" fn posix_getsockname(fd: i64, addr: u64, addrlen: u64) -> i64 with { Net }
+
+@link_name("read")
+extern "C" fn posix_read(fd: i64, buf: u64, count: usize) -> i64 with { Net }
+
+@link_name("write")
+extern "C" fn posix_write(fd: i64, buf: u64, count: usize) -> i64 with { Net }
+
+@link_name("send")
+extern "C" fn posix_send(fd: i32, buf: u64, count: usize, flags: i32) -> i64 with { Net }
+
+@link_name("recv")
+extern "C" fn posix_recv(fd: i32, buf: u64, count: usize, flags: i32) -> i64 with { Net }
+
+@link_name("shutdown")
+extern "C" fn posix_shutdown(fd: i32, how: i32) -> i32 with { Net }
+
+@link_name("close")
+extern "C" fn posix_close(fd: i64) -> i64 with { Net }
+
+@link_name("poll")
+extern "C" fn posix_poll(fds: u64, nfds: u32, timeout_ms: i64) -> i64 with { Net }
+
+@link_name("signal")
+extern "C" fn posix_signal(sig: i32, handler: u64) -> u64 with { Net }
+
+@link_name("getaddrinfo")
+extern "C" fn posix_getaddrinfo(node: u64, service: u64, hints: u64, res: u64) -> i32 with { Net }
+
+@link_name("freeaddrinfo")
+extern "C" fn posix_freeaddrinfo(res: u64) with { Net }
+
+// On Darwin ARM64, variadic `fcntl(int fd, int cmd, ...)` passes its first variadic arg on the
+// stack at `[sp + 0]` (the 9th integer arg slot in AAPCS64). On Linux x86-64 SysV ABI, the 3rd
+// argument goes in `%rdx`.
+@cfg(macos)
+@link_name("fcntl")
+extern "C" fn posix_fcntl_var(
+  fd: i32,
+  cmd: i32,
+  _r2: u64,
+  _r3: u64,
+  _r4: u64,
+  _r5: u64,
+  _r6: u64,
+  _r7: u64,
+  arg: i64,
+) -> i32 with { Net }
+
+@cfg(linux)
+@link_name("fcntl")
+extern "C" fn posix_fcntl_3(fd: i32, cmd: i32, arg: i64) -> i32 with { Net }
+
+@cfg(macos)
+fn posix_fcntl_arg(fd: i32, cmd: i32, arg: i64) -> i32 with { Net } {
+  posix_fcntl_var(fd, cmd, 0, 0, 0, 0, 0, 0, arg)
+}
+
+@cfg(linux)
+fn posix_fcntl_arg(fd: i32, cmd: i32, arg: i64) -> i32 with { Net } {
+  posix_fcntl_3(fd, cmd, arg)
+}
+
+// ---- Cross-platform POSIX socket / poll / kqueue / epoll constants via `@cfg` ----
+
+pub const NET_AF_INET: u32 = 2
+pub const NET_SOCK_STREAM: u32 = 1
+pub const NET_IPPROTO_TCP: u32 = 6
+pub const NET_TCP_NODELAY: u32 = 1
+pub const NET_SHUT_WR: i32 = 1
+pub const NET_SHUT_RDWR: i32 = 2
+pub const NET_F_GETFL: i32 = 3
+pub const NET_F_SETFL: i32 = 4
+pub const NET_MSG_PEEK: i32 = 2
+pub const NET_POLLIN: u16 = 0x0001
+pub const NET_POLLOUT: u16 = 0x0004
+pub const NET_POLLERR: u16 = 0x0008
+pub const NET_POLLHUP: u16 = 0x0010
+pub const NET_POLLNVAL: u16 = 0x0020
+pub const NET_SIGPIPE: i32 = 13
+pub const NET_SIG_IGN: u64 = 1
+
+// kqueue (macOS) & epoll (Linux) EOF/disconnect flags
+pub const NET_EV_ADD: u16 = 0x0001
+pub const NET_EV_ENABLE: u16 = 0x0004
+pub const NET_EV_ERROR: u16 = 0x4000
+pub const NET_EV_EOF: u16 = 0x8000
+pub const NET_EPOLLIN: u32 = 0x0001
+pub const NET_EPOLLERR: u32 = 0x0008
+pub const NET_EPOLLHUP: u32 = 0x0010
+pub const NET_EPOLLRDHUP: u32 = 0x2000
+
+@cfg(macos)
+pub fn net_sol_socket() -> u32 { 65535 }
+@cfg(linux)
+pub fn net_sol_socket() -> u32 { 1 }
+
+@cfg(macos)
+pub fn net_so_reuseaddr() -> u32 { 4 }
+@cfg(linux)
+pub fn net_so_reuseaddr() -> u32 { 2 }
+
+@cfg(macos)
+pub fn net_so_reuseport() -> u32 { 512 }
+@cfg(linux)
+pub fn net_so_reuseport() -> u32 { 15 }
+
+@cfg(macos)
+pub fn net_o_nonblock() -> i32 { 0x0004 }
+@cfg(linux)
+pub fn net_o_nonblock() -> i32 { 0x0800 }
+
+@cfg(macos)
+pub fn net_msg_nosignal() -> i32 { 0 }
+@cfg(linux)
+pub fn net_msg_nosignal() -> i32 { 0x4000 }
+
+@cfg(macos)
+pub fn net_msg_dontwait() -> i32 { 0x80 }
+@cfg(linux)
+pub fn net_msg_dontwait() -> i32 { 0x40 }
+
+@cfg(macos)
+pub fn net_pollrdhup() -> u16 { 0 }
+@cfg(linux)
+pub fn net_pollrdhup() -> u16 { 0x2000 }
+
+// Offset of `ai_addr` inside `struct addrinfo` (48 bytes total on both 64-bit platforms;
+// BSD/macOS places `ai_canonname` at +24 and `ai_addr` at +32, whereas Linux glibc places
+// `ai_addr` at +24 and `ai_canonname` at +32).
+@cfg(macos)
+fn net_addrinfo_addr_off() -> u64 { 32 }
+@cfg(linux)
+fn net_addrinfo_addr_off() -> u64 { 24 }
+
+@cfg(macos)
+pub fn net_set_nosigpipe(fd: i32) with { Net, Alloc } {
+  let mut one = BufU8::zeros(4)
+  let i0: usize = 0
+  if i0 < one.len {
+    one[i0] = 1
+  }
+  // SO_NOSIGPIPE = 0x1022 (4130) on macOS
+  let _ = posix_setsockopt(fd as i64, 65535, 4130, Ffi.buf_ptr(one), 4)
+  one.free()
+}
+
+@cfg(linux)
+pub fn net_set_nosigpipe(_fd: i32) with { Net, Alloc } {
+  // Linux uses MSG_NOSIGNAL on send(); nothing extra required per-fd.
+}
+
+pub fn net_ignore_sigpipe() with { Net } {
+  let _ = posix_signal(NET_SIGPIPE, NET_SIG_IGN)
+}
+
+// ---- Existing backward-compatible helpers ----
+
+fn fill_ipv4_sockaddr(inout sa: Buf<u8>, port: u32, a: u8, b: u8, c: u8, d: u8) {
+  let base: usize = 0
+  if base + 8 <= sa.len {
+    if Os.is_macos() {
+      sa[base] = 16  // sin_len = 16
+      sa[base + 1] = 2  // sin_family = AF_INET (2)
+    } else {
+      sa[base] = 2  // sin_family = AF_INET (LE u16)
+      sa[base + 1] = 0
+    }
+    sa[base + 2] = ((port >> 8) & 255) as u8
+    sa[base + 3] = (port & 255) as u8
+    sa[base + 4] = a
+    sa[base + 5] = b
+    sa[base + 6] = c
+    sa[base + 7] = d
+  }
+}
+
+fn fill_loopback_sockaddr(inout sa: Buf<u8>, port: u32) {
+  fill_ipv4_sockaddr(inout sa, port, 127, 0, 0, 1)
+}
+
+fn is_posix_err(rc: i64) -> bool {
+  (rc as u64) > 0x7FFF_FFFF_FFFF_FFFF
+}
+
+fn tcp_listen_loopback(port: u32) -> i64 with { Net, Alloc } {
+  let fd = posix_socket(2, 1, 0)
+  if is_posix_err(fd) {
+    return fd
+  }
+  let mut one = BufU8::zeros(4)
+  let i0: usize = 0
+  if i0 < one.len {
+    one[i0] = 1
+  }
+  let sol = net_sol_socket()
+  let so_reuse = net_so_reuseaddr()
+  let _ = posix_setsockopt(fd, sol, so_reuse, Ffi.buf_ptr(one), 4)
+  one.free()
+
+  let mut sa = BufU8::zeros(16)
+  fill_loopback_sockaddr(inout sa, port)
+  let brc = posix_bind(fd, Ffi.buf_ptr(sa), 16)
+  sa.free()
+  if is_posix_err(brc) {
+    let _ = posix_close(fd)
+    return brc
+  }
+  let lrc = posix_listen(fd, 16)
+  if is_posix_err(lrc) {
+    let _ = posix_close(fd)
+    return lrc
+  }
+  fd
+}
+
+fn tcp_local_port(fd: i64) -> u32 with { Net, Alloc } {
+  let mut sa = BufU8::zeros(16)
+  let mut len_buf = BufU8::zeros(4)
+  let i0: usize = 0
+  if i0 < len_buf.len {
+    len_buf[i0] = 16
+  }
+  let rc = posix_getsockname(fd, Ffi.buf_ptr(sa), Ffi.buf_ptr(len_buf))
+  let mut port: u32 = 0
+  let b: usize = 0
+  if rc == 0 && b + 4 <= sa.len {
+    port = (((sa[b + 2] as u32) << 8) | (sa[b + 3] as u32))
+  }
+  sa.free()
+  len_buf.free()
+  port
+}
+
+fn tcp_connect_loopback(port: u32) -> i64 with { Net, Alloc } {
+  let fd = posix_socket(2, 1, 0)
+  if is_posix_err(fd) {
+    return fd
+  }
+  net_set_nosigpipe(fd as i32)
+  let mut sa = BufU8::zeros(16)
+  fill_loopback_sockaddr(inout sa, port)
+  let rc = posix_connect(fd, Ffi.buf_ptr(sa), 16)
+  sa.free()
+  if is_posix_err(rc) {
+    let _ = posix_close(fd)
+    return rc
+  }
+  fd
+}
+
+fn tcp_accept(listen_fd: i64) -> i64 with { Net } {
+  posix_accept(listen_fd, 0, 0)
+}
+
+fn fd_write_slice(fd: i64, data: Slice<u8>) -> i64 with { Net } {
+  posix_write(fd, Ffi.slice_ptr(data), data.len)
+}
+
+fn fd_read_into(fd: i64, inout out: Buf<u8>, max_bytes: usize) -> i64 with { Net, Alloc } {
+  let mut tmp = BufU8::zeros(max_bytes)
+  let n = posix_read(fd, Ffi.buf_ptr(tmp), max_bytes)
+  if !is_posix_err(n) && n > 0 {
+    let cnt = n as usize
+    out.extend_slice(tmp.slice(0, cnt))
+  }
+  tmp.free()
+  n
+}
+
+fn fd_close(fd: i64) -> i64 with { Net } {
+  posix_close(fd)
+}
+
+fn fd_poll_readable(fd: i64, timeout_ms: i64) -> i64 with { Net, Alloc } {
+  let mut pfd = BufU8::zeros(8)
+  let i0: usize = 0
+  let i4: usize = 4
+  if i0 + 4 <= pfd.len {
+    pfd.store_u32_le(i0, fd as u32)
+  }
+  if i4 < pfd.len {
+    pfd[i4] = 1  // POLLIN = 0x0001
+  }
+  let rc = posix_poll(Ffi.buf_ptr(pfd), 1, timeout_ms)
+  pfd.free()
+  rc
+}
+
+// ---- TCP Binding, DNS Resolution, Socket Options & Stream I/O ----
+
+pub struct TcpBound {
+  fd: i32,
+  port: u16,
+}
+
+fn tcp_bind_ipv4(port: u16, a: u8, b: u8, c: u8, d: u8, reuse_port: bool) -> Result<TcpBound, i32> with { Net, Alloc } {
+  net_ignore_sigpipe()
+  let fd64 = posix_socket(NET_AF_INET, NET_SOCK_STREAM, 0)
+  if is_posix_err(fd64) {
+    return Err(-1)
+  }
+  let fd = fd64 as i32
+  net_set_nosigpipe(fd)
+
+  let mut one = BufU8::zeros(4)
+  let i0: usize = 0
+  if i0 < one.len {
+    one[i0] = 1
+  }
+  let sol = net_sol_socket()
+  let _ = posix_setsockopt(fd64, sol, net_so_reuseaddr(), Ffi.buf_ptr(one), 4)
+  if reuse_port {
+    let _ = posix_setsockopt(fd64, sol, net_so_reuseport(), Ffi.buf_ptr(one), 4)
+  }
+  one.free()
+
+  let mut sa = BufU8::zeros(16)
+  fill_ipv4_sockaddr(inout sa, port as u32, a, b, c, d)
+  let brc = posix_bind(fd64, Ffi.buf_ptr(sa), 16)
+  sa.free()
+  if is_posix_err(brc) {
+    let _ = posix_close(fd64)
+    return Err(-2)
+  }
+  let lrc = posix_listen(fd64, 128)
+  if is_posix_err(lrc) {
+    let _ = posix_close(fd64)
+    return Err(-3)
+  }
+  let bound_port = tcp_local_port(fd64) as u16
+  Ok(TcpBound { fd: fd, port: bound_port })
+}
+
+// Bind `0.0.0.0:port` with SO_REUSEADDR + SO_REUSEPORT; returns bound fd & ephemeral port via `getsockname`.
+pub fn tcp_bind_any(port: u16) -> Result<TcpBound, i32> with { Net, Alloc } {
+  tcp_bind_ipv4(port, 0, 0, 0, 0, true)
+}
+
+// Bind `127.0.0.1:port` with SO_REUSEADDR; returns bound fd & ephemeral port via `getsockname`.
+pub fn tcp_bind_loopback(port: u16) -> Result<TcpBound, i32> with { Net, Alloc } {
+  tcp_bind_ipv4(port, 127, 0, 0, 1, false)
+}
+
+pub fn tcp_accept_fd(listen_fd: i32) -> Result<i32, i32> with { Net, Alloc } {
+  let cfd = posix_accept(listen_fd as i64, 0, 0)
+  if is_posix_err(cfd) {
+    return Err(-1)
+  }
+  let fd = cfd as i32
+  net_set_nosigpipe(fd)
+  Ok(fd)
+}
+
+fn net_push_port_cstr(inout out: Buf<u8>, port: u16) with { Alloc } {
+  if port == 0 {
+    out.push(b'0')
+    out.push(0)
+    return
+  }
+  let mut tmp: [8]u8 = [0 as u8; 8]
+  let mut n: usize = 0
+  let mut v: u32 = port as u32
+  while v > 0 {
+    if n < 8 {
+      tmp[n] = ((v % 10) + 48) as u8
+      n = n + 1
+    }
+    v = v / 10
+  }
+  let mut i: usize = n
+  while i > 0 {
+    i = i - 1
+    if i < 8 {
+      out.push(tmp[i])
+    }
+  }
+  out.push(0)
+}
+
+// Resolve `host` (IPv4/IPv6 literal or DNS name) via POSIX `getaddrinfo` and connect TCP.
+pub fn tcp_connect_host(host: Slice<u8>, port: u16) -> Result<i32, i32> with { Net, Ffi, Alloc } {
+  net_ignore_sigpipe()
+  let mut host_c = BufU8::with_cap(host.len + 16)
+  host_c.extend_slice(host)
+  host_c.push(0)
+  let mut port_c = BufU8::with_cap(16)
+  net_push_port_cstr(inout port_c, port)
+
+  // struct addrinfo hints (48 bytes): ai_family = AF_UNSPEC (0), ai_socktype = SOCK_STREAM (1), ai_protocol = IPPROTO_TCP (6)
+  let mut hints = BufU8::zeros(48)
+  let off_socktype: usize = 8
+  let off_proto: usize = 12
+  if off_socktype + 4 <= hints.len && off_proto + 4 <= hints.len {
+    hints.store_u32_le(off_socktype, NET_SOCK_STREAM)
+    hints.store_u32_le(off_proto, NET_IPPROTO_TCP)
+  }
+
+  let res_ptr_buf = BufU8::zeros(8)
+  let gai_rc = posix_getaddrinfo(
+    Ffi.buf_ptr(host_c),
+    Ffi.buf_ptr(port_c),
+    Ffi.buf_ptr(hints),
+    Ffi.buf_ptr(res_ptr_buf),
+  )
+  host_c.free()
+  port_c.free()
+  hints.free()
+
+  let i0: usize = 0
+  let mut head: u64 = 0
+  if i0 + 8 <= res_ptr_buf.len {
+    head = res_ptr_buf.load_u64_le(i0)
+  }
+  res_ptr_buf.free()
+
+  if gai_rc != 0 || head == 0 {
+    if head != 0 {
+      posix_freeaddrinfo(head)
+    }
+    return Err(if gai_rc != 0 { gai_rc } else { -1 })
+  }
+
+  let addr_off = net_addrinfo_addr_off()
+  let mut cur: u64 = head
+  let mut connected_fd: i32 = -1
+  while cur != 0 {
+    let fam = Ffi.read_i32(cur + 4)
+    let st = Ffi.read_i32(cur + 8)
+    let proto = Ffi.read_i32(cur + 12)
+    let addrlen = Ffi.read_u32(cur + 16)
+    let ai_addr = Ffi.read_u64(cur + addr_off)
+    let next = Ffi.read_u64(cur + 40)
+
+    if ai_addr != 0 && addrlen > 0 {
+      let sfd = posix_socket(fam as u32, st as u32, proto as u32)
+      if !is_posix_err(sfd) {
+        let fd = sfd as i32
+        net_set_nosigpipe(fd)
+        let crc = posix_connect(sfd, ai_addr, addrlen)
+        if crc == 0 {
+          connected_fd = fd
+          break
+        }
+        let _ = posix_close(sfd)
+      }
+    }
+    cur = next
+  }
+
+  posix_freeaddrinfo(head)
+  if connected_fd >= 0 {
+    return Ok(connected_fd)
+  }
+  Err(-1)
+}
+
+pub fn set_nonblocking(fd: i32, nb: bool) -> Result<i32, i32> with { Net } {
+  let flags = posix_fcntl_arg(fd, NET_F_GETFL, 0)
+  if flags < 0 {
+    return Err(-1)
+  }
+  let nb_bit = net_o_nonblock()
+  let new_flags = if nb {
+    flags | nb_bit
+  } else {
+    flags & ((0 as i32) - nb_bit - 1)
+  }
+  let rc = posix_fcntl_arg(fd, NET_F_SETFL, new_flags as i64)
+  if rc < 0 {
+    return Err(-1)
+  }
+  Ok(new_flags)
+}
+
+pub fn set_tcp_nodelay(fd: i32, on: bool) -> Result<i32, i32> with { Net, Alloc } {
+  let mut val = BufU8::zeros(4)
+  let i0: usize = 0
+  if i0 < val.len && on {
+    val[i0] = 1
+  }
+  let rc = posix_setsockopt(fd as i64, NET_IPPROTO_TCP, NET_TCP_NODELAY, Ffi.buf_ptr(val), 4)
+  val.free()
+  if is_posix_err(rc) {
+    return Err(-1)
+  }
+  Ok(0)
+}
+
+// Non-blocking peer disconnect detection (works identically on macOS ARM64 & Linux x86-64):
+// checks poll(POLLIN|POLLRDHUP) for POLLHUP/POLLERR/POLLNVAL/POLLRDHUP, and when POLLIN is set,
+// peeks 1 byte with MSG_PEEK|MSG_DONTWAIT (`0` = FIN/EOF, `< 0` = RST).
+pub fn tcp_is_peer_closed(fd: i32) -> bool with { Net, Alloc } {
+  let mut pfd = BufU8::zeros(8)
+  let i0: usize = 0
+  let i4: usize = 4
+  let i5: usize = 5
+  let i6: usize = 6
+  let i7: usize = 7
+  let ev_mask: u16 = NET_POLLIN | net_pollrdhup()
+  if i0 + 4 <= pfd.len {
+    pfd.store_u32_le(i0, fd as u32)
+  }
+  if i4 < pfd.len && i5 < pfd.len {
+    pfd[i4] = (ev_mask & 255) as u8
+    pfd[i5] = ((ev_mask >> 8) & 255) as u8
+  }
+  let rc = posix_poll(Ffi.buf_ptr(pfd), 1, 0)
+  let mut revents: u16 = 0
+  if i6 < pfd.len && i7 < pfd.len {
+    revents = (pfd[i6] as u16) | ((pfd[i7] as u16) << 8)
+  }
+  pfd.free()
+
+  if is_posix_err(rc) {
+    return true
+  }
+  if rc == 0 {
+    return false
+  }
+  let hup_mask: u16 = NET_POLLHUP | NET_POLLERR | NET_POLLNVAL | net_pollrdhup()
+  if (revents & hup_mask) != 0 {
+    return true
+  }
+  if (revents & NET_POLLIN) != 0 {
+    let peek_buf = BufU8::zeros(1)
+    let n = posix_recv(fd, Ffi.buf_ptr(peek_buf), 1, NET_MSG_PEEK | net_msg_dontwait())
+    peek_buf.free()
+    if is_posix_err(n) || n == 0 {
+      return true
+    }
+  }
+  false
+}
+
+pub fn tcp_read_some(fd: i32, inout out: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Net, Alloc } {
+  if max_bytes == 0 {
+    return Ok(0)
+  }
+  let tmp = BufU8::zeros(max_bytes)
+  let n = posix_read(fd as i64, Ffi.buf_ptr(tmp), max_bytes)
+  if is_posix_err(n) {
+    tmp.free()
+    return Err(-1)
+  }
+  let cnt = n as usize
+  if cnt > 0 && cnt <= tmp.len {
+    out.extend_slice(tmp.slice(0, cnt))
+  }
+  tmp.free()
+  Ok(cnt)
+}
+
+pub fn tcp_read_exact(fd: i32, inout out: Buf<u8>, n: usize) -> Result<usize, i32> with { Net, Alloc } {
+  let mut got: usize = 0
+  let mut chunk_cap: usize = 8192
+  if n < chunk_cap {
+    chunk_cap = n
+  }
+  if chunk_cap == 0 {
+    return Ok(0)
+  }
+  let tmp = BufU8::zeros(chunk_cap)
+  while got < n {
+    let mut want = n - got
+    if want > chunk_cap {
+      want = chunk_cap
+    }
+    let r = posix_read(fd as i64, Ffi.buf_ptr(tmp), want)
+    if is_posix_err(r) || r <= 0 {
+      tmp.free()
+      return Err(-1)
+    }
+    let cnt = r as usize
+    if cnt <= tmp.len {
+      out.extend_slice(tmp.slice(0, cnt))
+    }
+    got = got + cnt
+  }
+  tmp.free()
+  Ok(got)
+}
+
+pub fn tcp_write_all(fd: i32, data: Slice<u8>) -> Result<usize, i32> with { Net } {
+  let base_ptr = Ffi.slice_ptr(data)
+  let flags = net_msg_nosignal()
+  let mut sent: usize = 0
+  while sent < data.len {
+    let rem = data.len - sent
+    let n = posix_send(fd, base_ptr + (sent as u64), rem, flags)
+    if is_posix_err(n) || n <= 0 {
+      return Err(-1)
+    }
+    sent = sent + (n as usize)
+  }
+  Ok(sent)
+}
+
+pub fn tcp_shutdown_write(fd: i32) -> i32 with { Net } {
+  posix_shutdown(fd, NET_SHUT_WR)
+}
+
+pub fn tcp_close(fd: i32) -> i32 with { Net } {
+  posix_close(fd as i64) as i32
+}
+
+// ---- Cross-platform OS event loop: `kqueue` (macOS) / `epoll` (Linux) ----
+
+fn rtld_default_handle() -> u64 {
+  if Os.is_macos() {
+    return 0xFFFF_FFFF_FFFF_FFFE
+  }
+  0
+}
+
+fn event_loop_create() -> i64 with { Net, Ffi } {
+  let h = rtld_default_handle()
+  if Os.is_macos() {
+    let fp = Ffi.dlsym(h, "kqueue")
+    if fp == 0 {
+      return -1
+    }
+    return Ffi.call0(fp) as i64
+  }
+  let fp = Ffi.dlsym(h, "epoll_create1")
+  if fp == 0 {
+    return -1
+  }
+  Ffi.call1(fp, 0) as i64
+}
+
+fn event_loop_add_read(ev_fd: i64, target_fd: i64) -> i64 with { Net, Ffi, Alloc } {
+  let h = rtld_default_handle()
+  if Os.is_macos() {
+    let fp = Ffi.dlsym(h, "kevent")
+    if fp == 0 {
+      return -1
+    }
+    // macOS 64-bit `struct kevent` (32 bytes):
+    // [0..8] ident = target_fd, [8..10] filter = EVFILT_READ (-1 = 0xFFFF), [10..12] flags = EV_ADD|EV_ENABLE (5)
+    let mut kev = BufU8::zeros(32)
+    let b: usize = 0
+    if b + 12 <= kev.len {
+      kev.store_u64_le(b, target_fd as u64)
+      kev[b + 8] = 255
+      kev[b + 9] = 255
+      kev[b + 10] = 5
+    }
+    let rc = Ffi.call6(fp, ev_fd as u64, Ffi.buf_ptr(kev), 1, 0, 0, 0) as i64
+    kev.free()
+    return rc
+  }
+  let fp = Ffi.dlsym(h, "epoll_ctl")
+  if fp == 0 {
+    return -1
+  }
+  // Linux x86-64 `struct epoll_event` (12 bytes packed): [0..4] events = EPOLLIN|EPOLLRDHUP, [4..12] data = target_fd
+  let mut ev = BufU8::zeros(16)
+  let i0: usize = 0
+  let i4: usize = 4
+  if i0 + 4 <= ev.len {
+    ev.store_u32_le(i0, NET_EPOLLIN | NET_EPOLLRDHUP)
+  }
+  if i4 + 8 <= ev.len {
+    ev.store_u64_le(i4, target_fd as u64)
+  }
+  let rc = Ffi.call4(fp, ev_fd as u64, 1, target_fd as u64, Ffi.buf_ptr(ev)) as i64
+  ev.free()
+  rc
+}
+
+fn event_loop_wait_one(ev_fd: i64, timeout_ms: i64) -> i64 with { Net, Ffi, Alloc } {
+  let h = rtld_default_handle()
+  if Os.is_macos() {
+    let fp = Ffi.dlsym(h, "kevent")
+    if fp == 0 {
+      return -1
+    }
+    let mut out_ev = BufU8::zeros(32)
+    let mut ts = BufU8::zeros(16)
+    let secs = (timeout_ms / 1000) as u64
+    let nsecs = ((timeout_ms % 1000) * 1000000) as u64
+    let i0: usize = 0
+    let i8: usize = 8
+    if i0 + 8 <= ts.len && i8 + 8 <= ts.len {
+      ts.store_u64_le(i0, secs)
+      ts.store_u64_le(i8, nsecs)
+    }
+    let rc = Ffi.call6(fp, ev_fd as u64, 0, 0, Ffi.buf_ptr(out_ev), 1, Ffi.buf_ptr(ts)) as i64
+    out_ev.free()
+    ts.free()
+    return rc
+  }
+  let fp = Ffi.dlsym(h, "epoll_wait")
+  if fp == 0 {
+    return -1
+  }
+  let mut out_ev = BufU8::zeros(16)
+  let rc = Ffi.call4(fp, ev_fd as u64, Ffi.buf_ptr(out_ev), 1, timeout_ms as u64) as i64
+  out_ev.free()
+  rc
+}
+
+pub struct EventWaitResult {
+  ready: i32,
+  fd: i32,
+  eof: bool,
+  err: bool,
+}
+
+// Wait for 1 event on `kqueue` (detecting `EV_EOF`/`EV_ERROR`) or `epoll` (detecting `EPOLLRDHUP`/`EPOLLHUP`/`EPOLLERR`).
+pub fn event_loop_wait_event(ev_fd: i32, timeout_ms: i32) -> EventWaitResult with { Net, Ffi, Alloc } {
+  let h = rtld_default_handle()
+  if Os.is_macos() {
+    let fp = Ffi.dlsym(h, "kevent")
+    if fp == 0 {
+      return EventWaitResult { ready: -1, fd: -1, eof: false, err: true }
+    }
+    let out_ev = BufU8::zeros(32)
+    let mut ts = BufU8::zeros(16)
+    let ms64 = if timeout_ms < 0 { 0 as i64 } else { timeout_ms as i64 }
+    let secs = (ms64 / 1000) as u64
+    let nsecs = ((ms64 % 1000) * 1000000) as u64
+    let i0: usize = 0
+    let i8: usize = 8
+    if i0 + 8 <= ts.len && i8 + 8 <= ts.len {
+      ts.store_u64_le(i0, secs)
+      ts.store_u64_le(i8, nsecs)
+    }
+    let rc = Ffi.call6(fp, ev_fd as u64, 0, 0, Ffi.buf_ptr(out_ev), 1, Ffi.buf_ptr(ts)) as i64
+    let mut fd: i32 = -1
+    let mut eof = false
+    let mut err = false
+    if rc > 0 && out_ev.len >= 12 {
+      fd = out_ev.load_u64_le(i0) as i32
+      let flags: u16 = (out_ev[10] as u16) | ((out_ev[11] as u16) << 8)
+      eof = (flags & NET_EV_EOF) != 0
+      err = (flags & NET_EV_ERROR) != 0
+    }
+    out_ev.free()
+    ts.free()
+    return EventWaitResult { ready: rc as i32, fd: fd, eof: eof, err: err }
+  }
+  let fp = Ffi.dlsym(h, "epoll_wait")
+  if fp == 0 {
+    return EventWaitResult { ready: -1, fd: -1, eof: false, err: true }
+  }
+  let out_ev = BufU8::zeros(16)
+  let rc = Ffi.call4(fp, ev_fd as u64, Ffi.buf_ptr(out_ev), 1, timeout_ms as u64) as i64
+  let mut fd: i32 = -1
+  let mut eof = false
+  let mut err = false
+  let i0: usize = 0
+  let i4: usize = 4
+  if rc > 0 && out_ev.len >= 12 {
+    let evs = out_ev.load_u32_le(i0)
+    fd = out_ev.load_u64_le(i4) as i32
+    eof = (evs & (NET_EPOLLRDHUP | NET_EPOLLHUP)) != 0
+    err = (evs & NET_EPOLLERR) != 0
+  }
+  out_ev.free()
+  EventWaitResult { ready: rc as i32, fd: fd, eof: eof, err: err }
+}

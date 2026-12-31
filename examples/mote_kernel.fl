@@ -1,0 +1,112 @@
+// A kernel shared by a server and a browser, compiled to BOTH:
+//   - WASM32 + SIMD128 (for browsers, Node, Bun, Cloudflare Workers)
+//   - Native ARM64 + NEON Mach-O
+// Demonstrates: struct, linear struct, enum + exhaustive match, bitwise ops,
+// @import effects, @export, and verified SIMD128 JSON structural scanning.
+
+struct State {
+  score: u64,
+  step: u64,
+}
+
+linear struct MetricToken {
+  id: u64,
+}
+
+enum Event {
+  Step(u64),
+  Reset,
+  Boost(u64),
+}
+
+@import("env", "emit_metric")
+extern fn emit_metric(id: u64, value: u64) with { Telemetry }
+
+fn finish_metric(move tok: MetricToken, value: u64) with { Telemetry } {
+  emit_metric(tok.id, value)
+  consume(move tok)
+}
+
+// 1. SIMD128 / NEON structural JSON character scanner (`{`, `}`, `[`, `]`, `:`, `,`)
+//    Zero bounds checks emitted — proven by Tier-1 range analysis.
+@export
+fn json_count_structural(buf: Slice<u8>) -> u64 {
+  let v_lb = u8x16::splat(b'{')
+  let v_rb = u8x16::splat(b'}')
+  let v_ls = u8x16::splat(b'[')
+  let v_rs = u8x16::splat(b']')
+  let v_cl = u8x16::splat(b':')
+  let v_cm = u8x16::splat(b',')
+
+  let mut i: usize = 0
+  let mut total: u64 = 0
+
+  while i + 16 <= buf.len {
+    let chunk = u8x16::load(buf, i)
+    total = total + chunk.eq(v_lb).count()
+    total = total + chunk.eq(v_rb).count()
+    total = total + chunk.eq(v_ls).count()
+    total = total + chunk.eq(v_rs).count()
+    total = total + chunk.eq(v_cl).count()
+    total = total + chunk.eq(v_cm).count()
+    i = i + 16
+  }
+
+  while i < buf.len {
+    let b = buf[i]
+    if b == b'{' || b == b'}' || b == b'[' || b == b']' || b == b':' || b == b',' {
+      total = total + 1
+    }
+    i = i + 1
+  }
+  total
+}
+
+// 2. FNV-1a 64-bit hash (used for prefix-cache / mote state keys)
+@export
+fn fnv1a_64(buf: Slice<u8>) -> u64 {
+  let mut h: u64 = 0xcbf29ce484222325
+  for i in 0..buf.len {
+    h = h ^ buf[i]
+    h = h * 0x100000001b3
+  }
+  h
+}
+
+// 3. Exhaustive enum reducer + struct mutation + linear resource + effect import
+fn apply_event(score: u64, step: u64, ev: Event) -> u64 {
+  let mut st = State { score: score, step: step }
+  let delta = match ev {
+    Event::Step(n) => { st.step = st.step + 1; n }
+    Event::Boost(n) => { st.step = st.step + 1; n * 3 }
+    Event::Reset => { st.score = 0; st.step = 0; 0 }
+  }
+  st.score = st.score + delta
+  (st.score << 16) | st.step
+}
+
+@export
+fn reduce_pure(score: u64, step: u64, kind: u64, arg: u64) -> u64 {
+  if kind == 0 {
+    let ev = Event::Step(arg)
+    return apply_event(score, step, ev)
+  } else if kind == 1 {
+    let ev = Event::Boost(arg)
+    return apply_event(score, step, ev)
+  }
+  let ev = Event::Reset
+  apply_event(score, step, ev)
+}
+
+@export
+fn run_reducer(score: u64, step: u64, kind: u64, arg: u64) -> u64 with { Telemetry } {
+  let tok = MetricToken { id: 7 }
+  let out = reduce_pure(score, step, kind, arg)
+  finish_metric(move tok, out)
+  out
+}
+
+fn main() -> u64 {
+  // Pure native test: start (10, 2), Boost(5) => score=25, step=3 => (25 << 16) | 3 = 1638403
+  reduce_pure(10, 2, 1, 5)
+}

@@ -1,0 +1,136 @@
+// Page parts: headings and code blocks. `flint.grammar` colors Flint; Mote has the other grammars.
+
+grammar Flint from "./flint.grammar"
+
+shape Head
+  level: number
+  id: string
+  title: string
+
+shape Part
+  k: string
+  text: string
+  level: number
+  id: string
+  title: string
+  raw: string
+  lang: string
+  code: string
+  error: string
+  line: number
+
+fn serif(): string = "'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif"
+fn mono(): string = "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace"
+
+// Normalize code fence language tags to grammar names.
+main fn normLang(raw: string): string
+  let l = raw.trim().toLowerCase()
+  match l
+    "flint", "fl" return "flint"
+    "rs", "rust" return "rust"
+    "c", "h", "cpp", "c++", "cxx", "hpp" return "cpp"
+    "bash", "shell", "zsh", "console", "sh" return "sh"
+    "py", "python" return "python"
+    "ts", "tsx", "typescript" return "ts"
+    "js", "mjs", "jsx", "javascript" return "js"
+    "yml", "yaml" return "yaml"
+    "md", "markdown" return "markdown"
+    "txt", "plain", "output", "text" return "text"
+    else return l
+
+// Token colors.
+main fn tokenTint(kind: string): string
+  match kind
+    "keyword" return "light-dark(#b91c1c, #ff7b72)"
+    "string" return "light-dark(#0f4c81, #a5d6ff)"
+    "number", "constant", "property", "attribute" return "light-dark(#c2410c, #fb923c)"
+    "comment" return "light-dark(#6b7280, #8b949e)"
+    "function", "definition", "meta" return "light-dark(#6d28d9, #d2a8ff)"
+    "type" return "light-dark(#0e7490, #67e8f9)"
+    "tag", "inserted" return "light-dark(#15803d, #4ade80)"
+    "deleted" return "light-dark(#991b1b, #ffa198)"
+    "operator", "punctuation" return "color-mix(in srgb, currentColor 68%, transparent)"
+    else return "inherit"
+
+// Highlight a code string using the Flint PEG grammar or Mote's built-in syntax battery.
+fn highlightLines(code: string, lang: string): {kind: string, text: string}[][]
+  let n = normLang(lang)
+  if n == "flint"
+    return syntax.lines(code, Flint) else code.split("\n").map(l => l == "" ? [] : [{kind: "", text: l}])
+  if n == "" || n == "text"
+    return code.split("\n").map(l => l == "" ? [] : [{kind: "", text: l}])
+  return syntax.lines(code, n) else code.split("\n").map(l => l == "" ? [] : [{kind: "", text: l}])
+
+main fn errorHref(code: string): string
+  match code
+    "F203" return "/errors/f203-match-is-not-complete"
+    "F210" return "/errors/f210-missing-effect"
+    "F220" return "/errors/f220-value-in-use"
+    "F221" return "/errors/f221-threads-write-to-the-same-element"
+    "F222" return "/errors/f222-value-not-released"
+    "F223" return "/errors/f223-old-view"
+    "F301" return "/errors/f301-index-not-proven"
+    "F302" return "/errors/f302-number-not-in-range"
+    "F401" return "/errors/f401-proof-failed"
+    else return "/errors"
+
+// A code block. The header shows the file name, or the error that the compiler gives for the code.
+component CodeFrame(code: string, lang: string, title: string?, error: string?)
+  resource rows: {kind: string, text: string}[][] = highlightLines(code, lang) else code.split("\n").map(l => l == "" ? [] : [{kind: "", text: l}])
+  let head = (title ?? "") != "" || (error ?? "") != ""
+  column group class="code-frame" data-lang=normLang(lang) position=relative min-width=0 max-width=100% border="1px solid" border-color=line border-radius=12 overflow=hidden background="light-dark(#faf7f2,#110f0d)"
+    if head
+      row align-items=center gap=10 min-height=34 padding="0 44px 0 14px" border-bottom="1px solid" border-color=line font-size=12.5 color=dim
+        if (title ?? "") != ""
+          text (title ?? "") font-family=mono() overflow=hidden text-overflow=ellipsis white-space=nowrap
+        if (error ?? "") != ""
+          text "Does not build:"
+          link (error ?? "") href=errorHref(error ?? "") color=accent font-family=mono()
+    view position=absolute right=4 top=(head ? 2 : 6) opacity=0.55 border-radius=8
+      in hover opacity=1
+      CodeBlockCopyButton value=code label="Copy code"
+    view overflow=auto min-width=0 max-width=100%
+      pre margin=0 padding="13px 16px" font-family=mono() font-size=13 line-height=1.6 white-space=pre color=fg text-align=left -webkit-text-size-adjust=100% text-size-adjust=100% class="hk" data-lang=normLang(lang)
+        phone font-size=12 padding="11px 12px"
+        code display=block width=max-content min-width=100% font-family=inherit font-size=inherit -webkit-text-size-adjust=100% text-size-adjust=100%
+          for r in rows
+            view min-height=1lh class="hk-l"
+              for t in r
+                text t.text color=tokenTint(t.kind) class=`hk-${t.kind == "" ? "plain" : t.kind}`
+
+// Heading words with inline backtick code styling.
+component HeadWords(raw: string, title: string)
+  if raw.includes("`")
+    for w, i in raw.split("`")
+      if i % 2 == 1
+        code w font-family=mono() font-size=0.84em font-weight=550 padding="0.08em 0.32em" border-radius=7 background="color-mix(in srgb, var(--fg) 7%, transparent)" letter-spacing=0
+      else
+        text w.replaceAll("*", "")
+  else
+    text title
+
+component HeadLink(to: string)
+  link "#" href=to aria-label="Link to this section" class="head-link" margin-left=10 color=accent text-decoration=none font-weight=400 font-family="system-ui, sans-serif" opacity=0 transition="opacity 140ms"
+    in hover opacity=1
+    focus opacity=1
+
+component Heading(part: Part, base: string)
+  match `${part.level}`
+    "1"
+      h1 id=`h:${part.id}` data-head=part.id class="doc-h1" margin=0 font-size=34 line-height=1.15 font-weight=650 letter-spacing=-0.7 text-wrap=balance overflow-wrap=anywhere
+        phone font-size=28
+        HeadWords raw=part.raw title=part.title
+    "2"
+      h2 id=`h:${part.id}` data-head=part.id data-spy="2" group class="doc-h2" margin=0 font-size=23 line-height=1.25 font-weight=600 letter-spacing=-0.3 text-wrap=balance overflow-wrap=anywhere
+        phone font-size=21
+        HeadWords raw=part.raw title=part.title
+        HeadLink to=`/${base}/${part.id}`
+    "3"
+      h3 id=`h:${part.id}` data-head=part.id data-spy="3" group class="doc-h3" margin=0 font-size=17.5 line-height=1.35 font-weight=600 letter-spacing=-0.2 text-wrap=balance overflow-wrap=anywhere
+        phone font-size=17.5
+        HeadWords raw=part.raw title=part.title
+        HeadLink to=`/${base}/${part.id}`
+    else
+      h4 id=`h:${part.id}` data-head=part.id group class="doc-h4" margin=0 font-size=16 line-height=1.35 font-weight=650 text-wrap=balance overflow-wrap=anywhere
+        HeadWords raw=part.raw title=part.title
+        HeadLink to=`/${base}/${part.id}`

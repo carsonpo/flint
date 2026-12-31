@@ -1,0 +1,381 @@
+// std/compress/brotli_tests.fl — Comprehensive unit & round-trip tests for
+// `std/compress/brotli.fl` (RFC 7932 Brotli encoder & decoder).
+// Runs live on ARM64, WASM32 (Node.js), and x86-64.
+
+use "std/bytes.fl"
+use "std/compress/brotli.fl"
+
+test "brotli empty and tiny inputs round-trip" {
+  provide { Alloc } {
+    // 1. Empty input -> canonical 1-byte RFC 7932 stream `0x06`
+    let c0 = brotli_compress("")
+    check c0.is_ok()
+    match c0 {
+      Ok(cb) => {
+        defer { cb.free() }
+        check cb.len == 1
+        if cb.len >= 1 {
+          check cb[0] == 0x06
+        }
+        let d0 = brotli_decompress(cb.as_slice())
+        check d0.is_ok()
+        match d0 {
+          Ok(db) => {
+            defer { db.free() }
+            check db.len == 0
+          }
+          Err(_) => {
+            check false
+          }
+        }
+      }
+      Err(_) => {
+        check false
+      }
+    }
+
+    // 2. Tiny strings (1, 2, 5, 13, 16, 32 bytes)
+    let s1: Slice<u8> = "a"
+    let s2: Slice<u8> = "hi"
+    let s3: Slice<u8> = "hello"
+    let s4: Slice<u8> = "Hello, Brotli!"
+    let s5: Slice<u8> = "0123456789abcdef"
+    let s6: Slice<u8> = "0123456789abcdef0123456789abcdef"
+
+    let mut dec = brotli_decoder_new()
+    defer { brotli_decoder_free(move dec) }
+    let mut enc = brotli_encoder_new()
+    defer { brotli_encoder_free(move enc) }
+    let mut cbuf = BufU8::zeros(256)
+    defer { cbuf.free() }
+    let mut dbuf = BufU8::zeros(256)
+    defer { dbuf.free() }
+
+    for k in 0..6 {
+      let cur = if k == 0 { s1 }
+      else if k == 1 { s2 }
+      else if k == 2 { s3 }
+      else if k == 3 { s4 }
+      else if k == 4 { s5 }
+      else { s6 }
+      let cr = brotli_compress_into(cur, inout cbuf, inout enc)
+      check cr.is_ok()
+      match cr {
+        Ok(clen) => {
+          check clen > 0
+          if clen <= cbuf.len {
+            let dr = brotli_decompress_into(cbuf.slice(0, clen), inout dbuf, inout dec)
+            check dr.is_ok()
+            match dr {
+              Ok(dlen) => {
+                check dlen == cur.len
+                if dlen <= dbuf.len {
+                  check slice_eq(dbuf.slice(0, dlen), cur)
+                }
+              }
+              Err(_) => { check false }
+            }
+          }
+        }
+        Err(_) => { check false }
+      }
+    }
+  }
+}
+
+test "brotli RLE and repeated pattern high compression ratio" {
+  provide { Alloc } {
+    // 1. Pure RLE run (4096 identical 'A' bytes)
+    let mut rle = BufU8::with_cap(4096)
+    defer { rle.free() }
+    for _i in 0..4096 {
+      rle.push(b'A')
+    }
+    let cr = brotli_compress(rle.as_slice())
+    check cr.is_ok()
+    match cr {
+      Ok(cb) => {
+        defer { cb.free() }
+        // Should compress 4096 bytes down to < 64 bytes!
+        check cb.len < 64
+        let dr = brotli_decompress(cb.as_slice())
+        check dr.is_ok()
+        match dr {
+          Ok(db) => {
+            defer { db.free() }
+            check slice_eq(db.as_slice(), rle.as_slice())
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+
+    // 2. Repeating 7-byte pattern (14,000 bytes)
+    let mut pat = BufU8::with_cap(14000)
+    defer { pat.free() }
+    for _i in 0..2000 {
+      pat.extend_slice("abcdefg")
+    }
+    let cp = brotli_compress(pat.as_slice())
+    check cp.is_ok()
+    match cp {
+      Ok(cb) => {
+        defer { cb.free() }
+        check cb.len < 128
+        let dp = brotli_decompress(cb.as_slice())
+        check dp.is_ok()
+        match dp {
+          Ok(db) => {
+            defer { db.free() }
+            check slice_eq(db.as_slice(), pat.as_slice())
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+  }
+}
+
+test "brotli structured text and multi-metablock round-trip" {
+  provide { Alloc } {
+    // Build > 160 KB of structured English/JSON text to exercise multiple 128 KiB meta-blocks
+    // plus cross-meta-block distance ring buffer & complex Huffman prefix codes
+    let mut msg = BufU8::with_cap(170000)
+    defer { msg.free() }
+    for i in 0..1600 {
+      msg.extend_slice("{\"id\":")
+      msg.push(b'0' + ((i / 1000) % 10) as u8)
+      msg.push(b'0' + ((i / 100) % 10) as u8)
+      msg.push(b'0' + ((i / 10) % 10) as u8)
+      msg.push(b'0' + (i % 10) as u8)
+      msg.extend_slice(",\"title\":\"Alice was beginning to get very tired of sitting by her sister on the bank.\",\"ok\":true}\n")
+    }
+    let raw = msg.as_slice()
+    check raw.len > 140000
+
+    let cr = brotli_compress(raw)
+    check cr.is_ok()
+    match cr {
+      Ok(cb) => {
+        defer { cb.free() }
+        // Structured text should achieve > 10x compression!
+        check cb.len * 10 < raw.len
+        let dr = brotli_decompress(cb.as_slice())
+        check dr.is_ok()
+        match dr {
+          Ok(db) => {
+            defer { db.free() }
+            check db.len == raw.len
+            check slice_eq(db.as_slice(), raw)
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+  }
+}
+
+test "brotli incompressible binary triggers uncompressed fallback without bloat" {
+  provide { Alloc } {
+    // 1. Pure pseudo-random 8192 bytes
+    let mut rnd = BufU8::with_cap(8192)
+    defer { rnd.free() }
+    let mut rng: u64 = 0xdeadbeefcafebabe
+    for _i in 0..8192 {
+      rng = rng * 6364136223846793005 + 1442695040888963407
+      rnd.push(((rng >> 33) & 255) as u8)
+    }
+    let raw = rnd.as_slice()
+    let cr = brotli_compress(raw)
+    check cr.is_ok()
+    match cr {
+      Ok(cb) => {
+        defer { cb.free() }
+        // Uncompressed fallback overhead is <= 16 bytes
+        check cb.len <= raw.len + 16
+        let dr = brotli_decompress(cb.as_slice())
+        check dr.is_ok()
+        match dr {
+          Ok(db) => {
+            defer { db.free() }
+            check slice_eq(db.as_slice(), raw)
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+
+    // 2. Mixed multi-metablock: incompressible 131072 B + compressible 20000 B (tests ring-buffer rollback!)
+    let mut mix = BufU8::with_cap(152000)
+    defer { mix.free() }
+    for _i in 0..131072 {
+      rng = rng * 6364136223846793005 + 1
+      mix.push(((rng >> 40) & 255) as u8)
+    }
+    for j in 0..400 {
+      mix.extend_slice("The quick brown fox jumps over the lazy dog! ")
+      mix.push(b'a' + (j % 26) as u8)
+      mix.push(b'\n')
+    }
+    let cm = brotli_compress(mix.as_slice())
+    check cm.is_ok()
+    match cm {
+      Ok(cb) => {
+        defer { cb.free() }
+        check cb.len < mix.len - 10000
+        let dm = brotli_decompress(cb.as_slice())
+        check dm.is_ok()
+        match dm {
+          Ok(db) => {
+            defer { db.free() }
+            check slice_eq(db.as_slice(), mix.as_slice())
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+  }
+}
+
+test "brotli decodes reference RFC 7932 streams including static dictionary" {
+  provide { Alloc } {
+    // 1. Reference RFC 7932 Brotli-encoded "hello world\n" produced by `brotli -q 11`
+    let mut ref1 = BufU8::new()
+    defer { ref1.free() }
+    ref1.push(0x8f)
+    ref1.push(0x05)
+    ref1.push(0x80)
+    ref1.push(0x68)
+    ref1.push(0x65)
+    ref1.push(0x6c)
+    ref1.push(0x6c)
+    ref1.push(0x6f)
+    ref1.push(0x20)
+    ref1.push(0x77)
+    ref1.push(0x6f)
+    ref1.push(0x72)
+    ref1.push(0x6c)
+    ref1.push(0x64)
+    ref1.push(0x0a)
+    ref1.push(0x03)
+    let d1 = brotli_decompress(ref1.as_slice())
+    check d1.is_ok()
+    match d1 {
+      Ok(db) => {
+        defer { db.free() }
+        check slice_eq(db.as_slice(), "hello world\n")
+      }
+      Err(_) => { check false }
+    }
+
+    // 2. Reference `brotli -q 11` stream using RFC 7932 Appendix A static dictionary & transforms:
+    // "The quick brown fox jumps over the lazy dog. Welcome to the world of compression!\n"
+    let mut ref2 = BufU8::with_cap(68)
+    defer { ref2.free() }
+    ref2.push(0x1f); ref2.push(0x51); ref2.push(0x00); ref2.push(0xe0)
+    ref2.push(0x1d); ref2.push(0x09); ref2.push(0x76); ref2.push(0x0c)
+    ref2.push(0xb2); ref2.push(0x0e); ref2.push(0x67); ref2.push(0x84)
+    ref2.push(0x7c); ref2.push(0xa1); ref2.push(0x4a); ref2.push(0x81)
+    ref2.push(0x0a); ref2.push(0x62); ref2.push(0x78); ref2.push(0x44)
+    ref2.push(0x7a); ref2.push(0x81); ref2.push(0xa4); ref2.push(0xf4)
+    ref2.push(0x42); ref2.push(0x56); ref2.push(0xd0); ref2.push(0x56)
+    ref2.push(0x61); ref2.push(0x6f); ref2.push(0x8e); ref2.push(0x71)
+    ref2.push(0xe0); ref2.push(0x30); ref2.push(0xd8); ref2.push(0xc3)
+    ref2.push(0xfe); ref2.push(0xc2); ref2.push(0xd7); ref2.push(0xe0)
+    ref2.push(0x21); ref2.push(0x6b); ref2.push(0xf1); ref2.push(0x6c)
+    ref2.push(0x8a); ref2.push(0x66); ref2.push(0xba); ref2.push(0x1c)
+    ref2.push(0x11); ref2.push(0xf4); ref2.push(0xa0); ref2.push(0xc4)
+    ref2.push(0xc3); ref2.push(0xb8); ref2.push(0x07); ref2.push(0xec)
+    ref2.push(0xb6); ref2.push(0xff); ref2.push(0xb0); ref2.push(0xa9)
+    ref2.push(0xbb); ref2.push(0xc1); ref2.push(0xda); ref2.push(0x7f)
+    ref2.push(0xc1); ref2.push(0x3f); ref2.push(0x10); ref2.push(0x0a)
+    let d2 = brotli_decompress(ref2.as_slice())
+    check d2.is_ok()
+    match d2 {
+      Ok(db) => {
+        defer { db.free() }
+        check slice_eq(db.as_slice(), "The quick brown fox jumps over the lazy dog. Welcome to the world of compression!\n")
+      }
+      Err(_) => { check false }
+    }
+  }
+}
+
+test "brotli malformed and truncated inputs are cleanly rejected" {
+  provide { Alloc } {
+    // 1. Empty slice (not even WBITS)
+    let r0 = brotli_decompress("")
+    check r0.is_err()
+    match r0 {
+      Ok(b) => { b.free(); check false }
+      Err(e) => { check e == BROTLI_ERR_TRUNCATED }
+    }
+
+    // 2. Invalid WBITS reserved sequence (0b0010001 = 0x11: bit0=1, n=0, m=1 -> reserved!)
+    let mut bad_wbits = BufU8::new()
+    defer { bad_wbits.free() }
+    bad_wbits.push(0x11)
+    bad_wbits.push(0x00)
+    let r1 = brotli_decompress(bad_wbits.as_slice())
+    check r1.is_err()
+    match r1 {
+      Ok(b) => { b.free(); check false }
+      Err(e) => { check e == BROTLI_ERR_BAD_HEADER }
+    }
+
+    // 3. Non-zero trailing padding bits on empty stream (0x86 instead of 0x06)
+    let mut bad_pad = BufU8::new()
+    defer { bad_pad.free() }
+    bad_pad.push(0x86)
+    let r2 = brotli_decompress(bad_pad.as_slice())
+    check r2.is_err()
+    match r2 {
+      Ok(b) => { b.free(); check false }
+      Err(e) => { check e == BROTLI_ERR_CORRUPT }
+    }
+
+    // 4. Truncated compressed stream (take valid compressed text and cut in half)
+    let mut src = BufU8::with_cap(2048)
+    defer { src.free() }
+    for _i in 0..64 {
+      src.extend_slice("The quick brown fox jumps over the lazy dog!\n")
+    }
+    let vc = brotli_compress(src.as_slice())
+    check vc.is_ok()
+    match vc {
+      Ok(cb) => {
+        defer { cb.free() }
+        let half = cb.len / 2
+        if half > 0 && half < cb.len {
+          let r3 = brotli_decompress(cb.slice(0, half))
+          check r3.is_err()
+          match r3 {
+            Ok(b) => { b.free(); check false }
+            Err(e) => { check e != BROTLI_OK }
+          }
+        }
+      }
+      Err(_) => { check false }
+    }
+
+    // 5. Truncated uncompressed meta-block
+    let mut trunc_u = BufU8::new()
+    defer { trunc_u.free() }
+    trunc_u.push(0x8f)
+    trunc_u.push(0x05)
+    trunc_u.push(0x80)
+    trunc_u.push(0x68)
+    trunc_u.push(0x65)
+    let r4 = brotli_decompress(trunc_u.as_slice())
+    check r4.is_err()
+    match r4 {
+      Ok(b) => { b.free(); check false }
+      Err(e) => { check e == BROTLI_ERR_TRUNCATED }
+    }
+  }
+}

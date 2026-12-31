@@ -1,0 +1,10 @@
+// Negative control: unconsumed `linear struct` MUST fail with F222!
+
+linear struct GpuBuf {
+  handle: u64,
+}
+
+fn leak_gpu_buf() {
+  let buf = GpuBuf { handle: 123 }
+  let _ = buf.handle
+}

@@ -1,0 +1,5 @@
+fn f(n: u64) -> u64
+  ensures result == n
+{ let n = 3
+  n } proof { omega }
+fn main() with { Fs } { Fs.print_u64(f(7)) }

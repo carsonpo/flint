@@ -1,0 +1,309 @@
+// std/collections/heap.fl — Generic `BinaryHeap<T>` (max-heap) & `MinHeap<T>` (min-heap)
+// using structural `cmp_ord`, with formal proofs of parent/child index bounds and sift termination.
+// Zero `Unsafe`, zero `@trusted`, works across ARM64, x86-64, and WASM32.
+
+// ============================================================================
+// Formal Invariant Proofs: Parent/Child Index Bounds & Sift Termination
+// ============================================================================
+
+// Proves parent index `(i - 1) / 2` is strictly smaller than `i` for any `i > 0`.
+pub fn heap_parent(i: usize) -> usize
+  requires i > 0
+  ensures result < i && result == (i - 1) / 2
+{
+  (i - 1) / 2
+} proof {
+  omega
+}
+
+// Proves left child index `2 * i + 1` is strictly greater than `i` without overflow.
+pub fn heap_left(i: usize) -> usize
+  requires i <= 4611686018427387900
+  ensures result > i && result == 2 * i + 1
+{
+  2 * i + 1
+} proof {
+  omega
+}
+
+// Proves right child index `2 * i + 2` is strictly greater than `i` without overflow.
+pub fn heap_right(i: usize) -> usize
+  requires i <= 4611686018427387900
+  ensures result > i && result == 2 * i + 2
+{
+  2 * i + 2
+} proof {
+  omega
+}
+
+// Proves both children map back to their exact parent `i` under `(child - 1) / 2`.
+theorem heap_children_parent_inverse(i: usize)
+  requires i <= 4611686018427387900
+  ensures ((2 * i + 1) - 1) / 2 == i && ((2 * i + 2) - 1) / 2 == i
+{
+  omega
+}
+
+// Proves sift-up terminates from any starting index `start` (strictly decreasing `idx`).
+pub fn heap_sift_up_terminates(start: usize) -> usize
+  ensures result == 0
+{
+  let mut idx = start
+  while idx > 0
+    invariant idx <= start
+    decreases idx
+  {
+    idx = heap_parent(idx)
+  }
+  idx
+} proof {
+  omega
+}
+
+// Proves sift-down terminates for any heap size `n > 0` while staying strictly in `0..n`.
+pub fn heap_sift_down_terminates(start: usize, n: usize, prefer_right: usize) -> usize
+  requires n > 0 && start < n && n <= 4611686018427387900
+  ensures result < n
+{
+  let mut idx = start
+  while idx < n
+    invariant idx < n
+    decreases n - idx
+  {
+    let left = heap_left(idx)
+    if left >= n {
+      return idx
+    }
+    let right = heap_right(idx)
+    if prefer_right != 0 && right < n {
+      idx = right
+    } else {
+      idx = left
+    }
+  }
+  idx
+} proof {
+  omega
+}
+
+// ============================================================================
+// `BinaryHeap<T>` — Binary Max-Heap (`cmp_ord`)
+// ============================================================================
+
+pub linear struct BinaryHeap<T> {
+  data: Buf<T>,
+}
+
+impl<T> BinaryHeap<T> {
+  pub fn with_cap(cap: usize) -> BinaryHeap<T> with { Alloc } {
+    let c = if cap < 8 { 8 } else { cap }
+    BinaryHeap { data: Buf<T>::with_cap(c) }
+  }
+
+  pub fn new() -> BinaryHeap<T> with { Alloc } {
+    BinaryHeap::<T>::with_cap(16)
+  }
+
+  pub fn len(self) -> usize {
+    self.data.len
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.data.len == 0
+  }
+
+  pub fn peek(self) -> Option<T> {
+    if self.data.len == 0 {
+      return None
+    }
+    Some(self.data[0])
+  }
+
+  pub fn push(inout self, v: T) with { Alloc } {
+    self.data.push(v)
+    if self.data.len <= 1 {
+      return
+    }
+    let mut idx = self.data.len - 1
+    while idx > 0 {
+      let parent = (idx - 1) / 2
+      if idx < self.data.len && parent < self.data.len {
+        let child_v = self.data[idx]
+        let parent_v = self.data[parent]
+        if cmp_ord(child_v, parent_v) > 0 {
+          self.data[idx] = parent_v
+          self.data[parent] = child_v
+          idx = parent
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+    }
+  }
+
+  pub fn pop(inout self) -> Option<T> {
+    if self.data.len == 0 {
+      return None
+    }
+    let top = self.data[0]
+    let last = self.data.pop()
+    let n = self.data.len
+    if n > 0 {
+      self.data[0] = last
+      let mut idx: usize = 0
+      while idx < n {
+        let left = 2 * idx + 1
+        if left >= n {
+          break
+        }
+        let right = left + 1
+        let mut best = left
+        if right < n && right < self.data.len && left < self.data.len {
+          if cmp_ord(self.data[right], self.data[left]) > 0 {
+            best = right
+          }
+        }
+        if idx < self.data.len && best < self.data.len {
+          let cur_v = self.data[idx]
+          let best_v = self.data[best]
+          if cmp_ord(best_v, cur_v) > 0 {
+            self.data[idx] = best_v
+            self.data[best] = cur_v
+            idx = best
+          } else {
+            break
+          }
+        } else {
+          break
+        }
+      }
+    }
+    Some(top)
+  }
+
+  pub fn clear(inout self) {
+    self.data.clear()
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.data.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.data.free()
+    consume(move self)
+  }
+}
+
+// ============================================================================
+// `MinHeap<T>` — Binary Min-Heap (`cmp_ord`)
+// ============================================================================
+
+pub linear struct MinHeap<T> {
+  data: Buf<T>,
+}
+
+impl<T> MinHeap<T> {
+  pub fn with_cap(cap: usize) -> MinHeap<T> with { Alloc } {
+    let c = if cap < 8 { 8 } else { cap }
+    MinHeap { data: Buf<T>::with_cap(c) }
+  }
+
+  pub fn new() -> MinHeap<T> with { Alloc } {
+    MinHeap::<T>::with_cap(16)
+  }
+
+  pub fn len(self) -> usize {
+    self.data.len
+  }
+
+  pub fn is_empty(self) -> bool {
+    self.data.len == 0
+  }
+
+  pub fn peek(self) -> Option<T> {
+    if self.data.len == 0 {
+      return None
+    }
+    Some(self.data[0])
+  }
+
+  pub fn push(inout self, v: T) with { Alloc } {
+    self.data.push(v)
+    if self.data.len <= 1 {
+      return
+    }
+    let mut idx = self.data.len - 1
+    while idx > 0 {
+      let parent = (idx - 1) / 2
+      if idx < self.data.len && parent < self.data.len {
+        let child_v = self.data[idx]
+        let parent_v = self.data[parent]
+        if cmp_ord(child_v, parent_v) < 0 {
+          self.data[idx] = parent_v
+          self.data[parent] = child_v
+          idx = parent
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+    }
+  }
+
+  pub fn pop(inout self) -> Option<T> {
+    if self.data.len == 0 {
+      return None
+    }
+    let top = self.data[0]
+    let last = self.data.pop()
+    let n = self.data.len
+    if n > 0 {
+      self.data[0] = last
+      let mut idx: usize = 0
+      while idx < n {
+        let left = 2 * idx + 1
+        if left >= n {
+          break
+        }
+        let right = left + 1
+        let mut best = left
+        if right < n && right < self.data.len && left < self.data.len {
+          if cmp_ord(self.data[right], self.data[left]) < 0 {
+            best = right
+          }
+        }
+        if idx < self.data.len && best < self.data.len {
+          let cur_v = self.data[idx]
+          let best_v = self.data[best]
+          if cmp_ord(best_v, cur_v) < 0 {
+            self.data[idx] = best_v
+            self.data[best] = cur_v
+            idx = best
+          } else {
+            break
+          }
+        } else {
+          break
+        }
+      }
+    }
+    Some(top)
+  }
+
+  pub fn clear(inout self) {
+    self.data.clear()
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.data.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.data.free()
+    consume(move self)
+  }
+}

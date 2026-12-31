@@ -1,0 +1,290 @@
+// packages/verified_weights/tests.fl
+// Native cross-target unit tests (ARM64, x86-64, WASM32) for verified Safetensors & GGUF v2/v3 loaders.
+
+use "pkg:verified_weights/py_api.fl"
+
+fn push_u32_le(inout b: Buf<u8>, v: u32) with { Alloc } {
+  b.push((v & 255) as u8)
+  b.push(((v >> 8) & 255) as u8)
+  b.push(((v >> 16) & 255) as u8)
+  b.push(((v >> 24) & 255) as u8)
+}
+
+fn push_u64_le(inout b: Buf<u8>, v: u64) with { Alloc } {
+  b.push((v & 255) as u8)
+  b.push(((v >> 8) & 255) as u8)
+  b.push(((v >> 16) & 255) as u8)
+  b.push(((v >> 24) & 255) as u8)
+  b.push(((v >> 32) & 255) as u8)
+  b.push(((v >> 40) & 255) as u8)
+  b.push(((v >> 48) & 255) as u8)
+  b.push(((v >> 56) & 255) as u8)
+}
+
+fn push_gguf_str(inout b: Buf<u8>, s: Slice<u8>) with { Alloc } {
+  push_u64_le(inout b, s.len as u64)
+  b.extend_slice(s)
+}
+
+test "verified proofs: Safetensors framing, zero-hole coverage, sub-byte dtypes, permutation, and unique keys" {
+  provide { Alloc } {
+    // Valid 3-tensor table with a zero-sized tensor in the middle: [0,16), [16,16), [16,48)
+    let mut raw = BufU8::new()
+    defer { raw.free() }
+    push_u64_le(inout raw, 2)
+    raw.push(b'{')
+    raw.push(b'}')
+    for k in 0..48 {
+      raw.push(k as u8)
+    }
+
+    let mut starts = BufU64::new()
+    defer { starts.free() }
+    let mut ends = BufU64::new()
+    defer { ends.free() }
+    let mut elems = BufU64::new()
+    defer { elems.free() }
+    let mut dbits = BufU64::new()
+    defer { dbits.free() }
+    starts.push(0); ends.push(16); elems.push(4); dbits.push(32)
+    starts.push(16); ends.push(16); elems.push(0); dbits.push(32)
+    starts.push(16); ends.push(48); elems.push(16); dbits.push(16)
+
+    check st_verify_end_to_end(raw.as_slice(), starts.as_slice(), ends.as_slice(), elems.as_slice(), dbits.as_slice(), 1) == 1
+
+    // Reject payload hole: [0,16) then [20,48)
+    let mut hole_s = BufU64::new()
+    defer { hole_s.free() }
+    let mut hole_e = BufU64::new()
+    defer { hole_e.free() }
+    let mut hole_c = BufU64::new()
+    defer { hole_c.free() }
+    let mut hole_d = BufU64::new()
+    defer { hole_d.free() }
+    hole_s.push(0); hole_e.push(16); hole_c.push(4); hole_d.push(32)
+    hole_s.push(20); hole_e.push(48); hole_c.push(14); hole_d.push(16)
+    check st_verify_end_to_end(raw.as_slice(), hole_s.as_slice(), hole_e.as_slice(), hole_c.as_slice(), hole_d.as_slice(), 0) == 0
+
+    // Shape [1, 0] (zero after non-zero dim) MUST be accepted!
+    let mut dims = BufU64::new()
+    defer { dims.free() }
+    dims.push(1); dims.push(0)
+    check st_verify_shape_product(dims.as_slice(), 0, 2, 32, 0, 0) == 1
+    // Sub-byte 4-bit (F4: 2 elems = 1 byte) and 6-bit (F6: 4 elems = 3 bytes)
+    check st_verify_tensor_entry(2, 4, 0, 1, 1) == 1
+    check st_verify_tensor_entry(1, 4, 0, 1, 1) == 0
+    check st_verify_tensor_entry(4, 6, 0, 3, 3) == 1
+    check st_verify_tensor_entry(2, 6, 0, 2, 2) == 0
+
+    // Verified bijection / permutation certificate
+    let mut ord = BufU64::new()
+    defer { ord.free() }
+    let mut inv = BufU64::new()
+    defer { inv.free() }
+    ord.push(2); ord.push(0); ord.push(1)
+    inv.push(1); inv.push(2); inv.push(0)
+    check vw_verify_order_bijection(ord.as_slice(), inv.as_slice()) == 1
+    inv[0] = 0
+    check vw_verify_order_bijection(ord.as_slice(), inv.as_slice()) == 0
+
+    // Unique sorted keys
+    let mut keys = BufU64::new()
+    defer { keys.free() }
+    keys.push(10); keys.push(42); keys.push(99)
+    check vw_verify_unique_sorted_keys(keys.as_slice()) == 1
+    keys.push(99)
+    check vw_verify_unique_sorted_keys(keys.as_slice()) == 0
+  }
+}
+
+test "verified GGUF v3: strict sequential packed alignment, custom align > 4096, 0-tensor, new types, rejections" {
+  provide { Alloc } {
+    // Valid GGUF v3 file with align=64, tensor 0 F32 [4,2] (32B @0), tensor 1 Q4_K [256,2] (288B @64)
+    let mut buf = BufU8::new()
+    defer { buf.free() }
+    buf.push(b'G'); buf.push(b'G'); buf.push(b'U'); buf.push(b'F')
+    push_u32_le(inout buf, 3)
+    push_u64_le(inout buf, 2)
+    push_u64_le(inout buf, 2)
+
+    push_gguf_str(inout buf, "general.architecture")
+    push_u32_le(inout buf, 8)
+    push_gguf_str(inout buf, "llama")
+
+    push_gguf_str(inout buf, "general.alignment")
+    push_u32_le(inout buf, 4)
+    push_u32_le(inout buf, 64)
+
+    // Tensor 0 (offset 0): embd F32 [4, 2]
+    push_gguf_str(inout buf, "embd")
+    push_u32_le(inout buf, 2)
+    push_u64_le(inout buf, 4)
+    push_u64_le(inout buf, 2)
+    push_u32_le(inout buf, 0)
+    push_u64_le(inout buf, 0)
+
+    // Tensor 1 (offset 64): blk.0.w Q4_K [256, 2]
+    push_gguf_str(inout buf, "blk.0.w")
+    push_u32_le(inout buf, 2)
+    push_u64_le(inout buf, 256)
+    push_u64_le(inout buf, 2)
+    push_u32_le(inout buf, 12)
+    push_u64_le(inout buf, 64)
+
+    let aligned_base = gguf_align_offset(buf.len as u64, 64) as usize
+    while buf.len < aligned_base {
+      buf.push(0)
+    }
+    for i in 0..352 {
+      buf.push((i & 255) as u8)
+    }
+
+    let gf = gguf_open(buf.as_slice())
+    check gf.valid
+    check gf.version == 3
+    check gf.tensor_count == 2
+    check gf.alignment == 64
+    check gf.data_base == aligned_base as u64
+    check slice_eq(gguf_arch(gf, buf.as_slice()), "llama")
+
+    let t0 = gguf_find(gf, "embd")
+    check t0.ok && t0.byte_size == 32
+    let s0 = gguf_tensor_slice(gf, buf.as_slice(), t0)
+    check s0.len == 32 && s0[0] == 0 && s0[31] == 31
+
+    let t1 = gguf_find(gf, "blk.0.w")
+    check t1.ok && t1.ggml_type == 12 && t1.byte_size == 288
+    let s1 = gguf_tensor_slice(gf, buf.as_slice(), t1)
+    check s1.len == 288 && s1[0] == 64
+    gguf_free(move gf)
+
+    // Zero-tensor GGUF v3 file with align=8192 and NO trailing padding (llama.cpp accepts!)
+    let mut zbuf = BufU8::new()
+    defer { zbuf.free() }
+    zbuf.push(b'G'); zbuf.push(b'G'); zbuf.push(b'U'); zbuf.push(b'F')
+    push_u32_le(inout zbuf, 3)
+    push_u64_le(inout zbuf, 0)
+    push_u64_le(inout zbuf, 1)
+    push_gguf_str(inout zbuf, "general.alignment")
+    push_u32_le(inout zbuf, 4)
+    push_u32_le(inout zbuf, 8192)
+    let gfz = gguf_open(zbuf.as_slice())
+    check gfz.valid && gfz.alignment == 8192 && gfz.tensor_count == 0
+    gguf_free(move gfz)
+
+    // Newer GGML block types: IQ2_XXS(16), MXFP4(39), NVFP4(40), F8_E4M3(43), PTQ1_0(143)
+    check gguf_quant_block_elems(16) == 256 && gguf_quant_block_bytes(16) == 66
+    check gguf_quant_block_elems(39) == 32 && gguf_quant_block_bytes(39) == 17
+    check gguf_quant_block_elems(40) == 64 && gguf_quant_block_bytes(40) == 36
+    check gguf_quant_block_elems(43) == 1 && gguf_quant_block_bytes(43) == 1
+    check gguf_quant_block_elems(143) == 128 && gguf_quant_block_bytes(143) == 28
+
+    // Adversarial: Q4_0 with dim0=16, dim1=2 (numel=32 divisible by 32, but dim0=16 NOT divisible by 32!)
+    check gguf_verify_quant_row_bytes(16, 2, 32, 18, 18, 1024) == 0
+    check gguf_verify_quant_row_bytes(32, 2, 32, 18, 36, 1024) == 1
+    check gguf_align_idempotent_check(37, 64) == 1
+    check gguf_verify_outer_product(4, 3, 2, 5, 30) == 1
+    check gguf_verify_outer_product(4, 3, 2, 5, 31) == 0
+  }
+}
+
+test "verified Safetensors open: [1,0] shapes, sub-byte dtypes, JSON escape keys, duplicate detection, holes" {
+  provide { Alloc } {
+    // Valid unsorted file with [1,0] shape, \u00e9 escaped key, F4, F6_E2M3, F8_E4M3FNUZ, C64
+    let hdr = r#"{"b":{"dtype":"U8","shape":[4],"data_offsets":[16,20]},"z":{"dtype":"F32","shape":[1,0],"data_offsets":[16,16]},"\u00e9":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"f4":{"dtype":"F4","shape":[2],"data_offsets":[20,21]},"f6":{"dtype":"F6_E2M3","shape":[4],"data_offsets":[21,24]},"c64":{"dtype":"C64","shape":[1],"data_offsets":[24,32]}}"#
+    let mut raw = BufU8::new()
+    defer { raw.free() }
+    push_u64_le(inout raw, hdr.len as u64)
+    raw.extend_slice(hdr)
+    for k in 0..32 {
+      raw.push((k + 1) as u8)
+    }
+    let st = vw_st_open(raw.as_slice(), 0)
+    check vw_st_is_valid(st)
+    check vw_st_count(st) == 6
+    // Lookup decoded UTF-8 key "é" matches JSON "\u00e9"!
+    let te = vw_st_find(st, "é")
+    check te.ok && te.byte_size == 16
+    let tz = vw_st_find(st, "z")
+    check tz.ok && tz.byte_size == 0
+    let tf4 = vw_st_find(st, "f4")
+    check tf4.ok && tf4.byte_size == 1
+    let tf6 = vw_st_find(st, "f6")
+    check tf6.ok && tf6.byte_size == 3
+    let tc64 = vw_st_find(st, "c64")
+    check tc64.ok && tc64.byte_size == 8
+    vw_st_free(move st)
+
+    // Reject file with 4-byte trailing hole
+    raw.push(0); raw.push(0); raw.push(0); raw.push(0)
+    let st_bad = vw_st_open(raw.as_slice(), 0)
+    check !vw_st_is_valid(st_bad)
+    vw_st_free(move st_bad)
+
+    // Reject duplicate key across raw "é" and escaped "\u00e9"
+    let dup_hdr = r#"{"é":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"\u00e9":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#
+    let mut dup_raw = BufU8::new()
+    defer { dup_raw.free() }
+    push_u64_le(inout dup_raw, dup_hdr.len as u64)
+    dup_raw.extend_slice(dup_hdr)
+    dup_raw.push(1); dup_raw.push(2)
+    let st_dup = vw_st_open(dup_raw.as_slice(), 0)
+    check !vw_st_is_valid(st_dup)
+    vw_st_free(move st_dup)
+  }
+}
+
+test "all 37 live llama.cpp GGML block types and removed/unknown types match expected table" {
+  // Exhaustive check of all 37 live GGML (type_id, blck_size, type_size) triples in llama.cpp
+  check gguf_quant_block_elems(0) == 1 && gguf_quant_block_bytes(0) == 4  // F32
+  check gguf_quant_block_elems(1) == 1 && gguf_quant_block_bytes(1) == 2  // F16
+  check gguf_quant_block_elems(2) == 32 && gguf_quant_block_bytes(2) == 18  // Q4_0
+  check gguf_quant_block_elems(3) == 32 && gguf_quant_block_bytes(3) == 20  // Q4_1
+  check gguf_quant_block_elems(6) == 32 && gguf_quant_block_bytes(6) == 22  // Q5_0
+  check gguf_quant_block_elems(7) == 32 && gguf_quant_block_bytes(7) == 24  // Q5_1
+  check gguf_quant_block_elems(8) == 32 && gguf_quant_block_bytes(8) == 34  // Q8_0
+  check gguf_quant_block_elems(9) == 32 && gguf_quant_block_bytes(9) == 36  // Q8_1
+  check gguf_quant_block_elems(10) == 256 && gguf_quant_block_bytes(10) == 84  // Q2_K
+  check gguf_quant_block_elems(11) == 256 && gguf_quant_block_bytes(11) == 110  // Q3_K
+  check gguf_quant_block_elems(12) == 256 && gguf_quant_block_bytes(12) == 144  // Q4_K
+  check gguf_quant_block_elems(13) == 256 && gguf_quant_block_bytes(13) == 176  // Q5_K
+  check gguf_quant_block_elems(14) == 256 && gguf_quant_block_bytes(14) == 210  // Q6_K
+  check gguf_quant_block_elems(15) == 256 && gguf_quant_block_bytes(15) == 292  // Q8_K
+  check gguf_quant_block_elems(16) == 256 && gguf_quant_block_bytes(16) == 66  // IQ2_XXS
+  check gguf_quant_block_elems(17) == 256 && gguf_quant_block_bytes(17) == 74  // IQ2_XS
+  check gguf_quant_block_elems(18) == 256 && gguf_quant_block_bytes(18) == 98  // IQ3_XXS
+  check gguf_quant_block_elems(19) == 256 && gguf_quant_block_bytes(19) == 50  // IQ1_S
+  check gguf_quant_block_elems(20) == 32 && gguf_quant_block_bytes(20) == 18  // IQ4_NL
+  check gguf_quant_block_elems(21) == 256 && gguf_quant_block_bytes(21) == 110  // IQ3_S
+  check gguf_quant_block_elems(22) == 256 && gguf_quant_block_bytes(22) == 82  // IQ2_S
+  check gguf_quant_block_elems(23) == 256 && gguf_quant_block_bytes(23) == 136  // IQ4_XS
+  check gguf_quant_block_elems(24) == 1 && gguf_quant_block_bytes(24) == 1  // I8
+  check gguf_quant_block_elems(25) == 1 && gguf_quant_block_bytes(25) == 2  // I16
+  check gguf_quant_block_elems(26) == 1 && gguf_quant_block_bytes(26) == 4  // I32
+  check gguf_quant_block_elems(27) == 1 && gguf_quant_block_bytes(27) == 8  // I64
+  check gguf_quant_block_elems(28) == 1 && gguf_quant_block_bytes(28) == 8  // F64
+  check gguf_quant_block_elems(29) == 256 && gguf_quant_block_bytes(29) == 56  // IQ1_M
+  check gguf_quant_block_elems(30) == 1 && gguf_quant_block_bytes(30) == 2  // BF16
+  check gguf_quant_block_elems(34) == 256 && gguf_quant_block_bytes(34) == 54  // TQ1_0
+  check gguf_quant_block_elems(35) == 256 && gguf_quant_block_bytes(35) == 66  // TQ2_0
+  check gguf_quant_block_elems(39) == 32 && gguf_quant_block_bytes(39) == 17  // MXFP4
+  check gguf_quant_block_elems(40) == 64 && gguf_quant_block_bytes(40) == 36  // NVFP4
+  check gguf_quant_block_elems(41) == 128 && gguf_quant_block_bytes(41) == 18  // Q1_0
+  check gguf_quant_block_elems(42) == 64 && gguf_quant_block_bytes(42) == 18  // Q2_0
+  check gguf_quant_block_elems(43) == 1 && gguf_quant_block_bytes(43) == 1  // F8_E4M3
+  check gguf_quant_block_elems(143) == 128 && gguf_quant_block_bytes(143) == 28  // PTQ1_0
+
+  // Removed and out-of-range type IDs MUST return (0, 0)
+  let mut live_count: u64 = 0
+  let mut t: u64 = 0
+  while t < 200 {
+    let be = gguf_quant_block_elems(t)
+    let bb = gguf_quant_block_bytes(t)
+    check (be == 0) == (bb == 0)
+    if be > 0 {
+      live_count = live_count + 1
+    }
+    t = t + 1
+  }
+  check live_count == 37
+}

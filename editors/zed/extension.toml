@@ -1,0 +1,14 @@
+id = "flint"
+name = "Flint"
+description = "Flint systems programming language syntax highlighting and built-in `flint lsp` language server support."
+version = "0.1.0"
+schema_version = 1
+authors = ["Flint Contributors"]
+repository = "https://flintlang.sh"
+
+[language_servers.flint-lsp]
+name = "Flint Language Server"
+languages = ["Flint"]
+
+[language_servers.flint-lsp.language_ids]
+"Flint" = "flint"

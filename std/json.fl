@@ -1,0 +1,1205 @@
+// std/json.fl — Zero-copy SIMD structural JSON scanner + full RFC 8259 DOM/Tape (`JsonDoc`)
+// + streaming JSON & SSE encoder (`JsonWriter`).
+// Zero `Unsafe`, zero `@trusted`, works identically on ARM64, x86-64, and WASM32.
+
+use "std/string.fl"
+use "std/utf8.fl"
+
+// ============================================================================
+// Part 1: Zero-Copy SIMD Structural Scanner & Cursor Utilities (Pure `with {}`)
+// ============================================================================
+
+fn json_is_ws(b: u8) -> bool {
+  b == b' ' || b == b'\n' || b == b'\r' || b == b'\t'
+}
+
+fn json_skip_ws(xs: Slice<u8>, pos: usize) -> usize {
+  let mut i = pos
+  while i < xs.len {
+    if !json_is_ws(xs[i]) {
+      return i
+    }
+    i = i + 1
+  }
+  i
+}
+
+// SIMD128 / NEON structural token counter (`{`, `}`, `[`, `]`, `:`, `,`).
+fn json_count_structural_simd(xs: Slice<u8>) -> u64 {
+  let v_lb = u8x16::splat(b'{')
+  let v_rb = u8x16::splat(b'}')
+  let v_ls = u8x16::splat(b'[')
+  let v_rs = u8x16::splat(b']')
+  let v_cl = u8x16::splat(b':')
+  let v_cm = u8x16::splat(b',')
+
+  let mut i: usize = 0
+  let mut total: u64 = 0
+  while i + 16 <= xs.len {
+    let chunk = u8x16::load(xs, i)
+    total = total + chunk.eq(v_lb).count()
+    total = total + chunk.eq(v_rb).count()
+    total = total + chunk.eq(v_ls).count()
+    total = total + chunk.eq(v_rs).count()
+    total = total + chunk.eq(v_cl).count()
+    total = total + chunk.eq(v_cm).count()
+    i = i + 16
+  }
+  while i < xs.len {
+    let b = xs[i]
+    if b == b'{' || b == b'}' || b == b'[' || b == b']' || b == b':' || b == b',' {
+      total = total + 1
+    }
+    i = i + 1
+  }
+  total
+}
+
+// Given `pos` pointing at the opening `"` of a JSON string, return the index of the closing `"`,
+// or `xs.len` if unterminated. Handles `\"` and `\\` escapes.
+fn json_scan_string_end(xs: Slice<u8>, open_quote_pos: usize) -> usize {
+  let mut i = open_quote_pos + 1
+  while i < xs.len {
+    let b = xs[i]
+    if b == b'\\' {
+      i = i + 2
+      continue
+    }
+    if b == b'"' {
+      return i
+    }
+    i = i + 1
+  }
+  xs.len
+}
+
+struct JsonU64 {
+  val: u64,
+  next_pos: usize,
+  ok: bool,
+}
+
+// Parse an unsigned base-10 integer starting at `pos` (after skipping whitespace).
+fn json_parse_u64(xs: Slice<u8>, pos: usize) -> JsonU64 {
+  let mut i = json_skip_ws(xs, pos)
+  let start = i
+  let mut acc: u64 = 0
+  while i < xs.len {
+    let b = xs[i]
+    if b < b'0' || b > b'9' {
+      break
+    }
+    acc = acc * 10 + (b - b'0')
+    i = i + 1
+  }
+  JsonU64 { val: acc, next_pos: i, ok: i > start }
+}
+
+// Find `"key": <val>` inside a JSON slice, returning the byte offset of `<val>` (or `xs.len` if absent).
+fn json_find_key_value(xs: Slice<u8>, key: Slice<u8>) -> usize {
+  let mut i: usize = 0
+  while i < xs.len {
+    if xs[i] == b'"' {
+      let end = json_scan_string_end(xs, i)
+      if end >= xs.len {
+        return xs.len
+      }
+      let slen = end - (i + 1)
+      if slen == key.len {
+        let mut eq = true
+        let mut k: usize = 0
+        while k < key.len {
+          let p = i + 1 + k
+          if p >= xs.len {
+            eq = false
+            break
+          }
+          if xs[p] != key[k] {
+            eq = false
+            break
+          }
+          k = k + 1
+        }
+        if eq {
+          let after = json_skip_ws(xs, end + 1)
+          if after < xs.len {
+            if xs[after] == b':' {
+              return json_skip_ws(xs, after + 1)
+            }
+          }
+        }
+      }
+      i = end + 1
+      continue
+    }
+    i = i + 1
+  }
+  xs.len
+}
+
+// ============================================================================
+// Part 2: Full RFC 8259 DOM/Tape (`JsonDoc`)
+// ============================================================================
+
+pub enum JsonKind {
+  Null,
+  Bool,
+  Int,
+  Float,
+  Str,
+  Array,
+  Object,
+}
+
+// Error codes returned in `JsonErr.code`:
+//   1 = UnexpectedEof
+//   2 = UnexpectedByte
+//   3 = InvalidEscape
+//   4 = InvalidUnicode (bad \uXXXX or lone surrogate)
+//   5 = InvalidNumber
+//   6 = TrailingGarbage
+//   7 = MaxDepth
+//   8 = InvalidUtf8
+//   9 = TrailingComma
+//  10 = UnescapedControlChar
+pub struct JsonErr {
+  pos: usize,
+  code: u32,
+}
+
+pub struct JsonNode {
+  kind: u8,  // 0=Null, 1=Bool, 2=Int, 3=Float, 4=Str, 5=Array, 6=Object
+  ival: i64,  // Bool (0/1) or Int
+  fval: f64,  // Float
+  off: u32,  // Str: byte offset in `strings`; Array/Object: start index in `children`
+  len: u32,  // Str: byte length; Array: elem count; Object: pair count (2*len u32s in `children`)
+}
+
+pub linear struct JsonDoc {
+  nodes: Buf<JsonNode>,
+  strings: Buf<u8>,
+  children: Buf<u32>,
+  root_id: u32,
+}
+
+// Internal parser cursor + error + container scratch stack.
+linear struct JsonParseState {
+  pos: usize,
+  stack: Buf<u32>,
+  err_pos: usize,
+  err_code: u32,
+}
+
+fn json_hex_nibble(b: u8) -> i32 {
+  if b >= b'0' && b <= b'9' {
+    return (b - b'0') as i32
+  }
+  if b >= b'a' && b <= b'f' {
+    return (b - b'a' + 10) as i32
+  }
+  if b >= b'A' && b <= b'F' {
+    return (b - b'A' + 10) as i32
+  }
+  -1
+}
+
+fn json_kind_from_u8(k: u8) -> JsonKind {
+  if k == 1 { return JsonKind::Bool }
+  if k == 2 { return JsonKind::Int }
+  if k == 3 { return JsonKind::Float }
+  if k == 4 { return JsonKind::Str }
+  if k == 5 { return JsonKind::Array }
+  if k == 6 { return JsonKind::Object }
+  JsonKind::Null
+}
+
+fn jp_byte(input: Slice<u8>, idx: usize) -> u8 {
+  if idx < input.len {
+    return input[idx]
+  }
+  0
+}
+
+fn jp_fail_at(inout st: JsonParseState, pos: usize, code: u32) -> u32 {
+  if st.err_code == 0 {
+    st.err_pos = pos
+    st.err_code = code
+  }
+  0xFFFFFFFF
+}
+
+fn jp_fail(inout st: JsonParseState, code: u32) -> u32 {
+  if st.err_code == 0 {
+    st.err_pos = st.pos
+    st.err_code = code
+  }
+  0xFFFFFFFF
+}
+
+fn jp_skip_ws(input: Slice<u8>, inout st: JsonParseState) {
+  let mut i = st.pos
+  while i < input.len {
+    let b = input[i]
+    if b == b' ' || b == b'\n' || b == b'\r' || b == b'\t' {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  st.pos = i
+}
+
+fn jp_push_node(inout doc: JsonDoc, node: JsonNode) -> u32 with { Alloc } {
+  let id: u32 = doc.nodes.len as u32
+  doc.nodes.push(node)
+  id
+}
+
+fn jp_parse_hex4(input: Slice<u8>, inout st: JsonParseState) -> i32 {
+  let p = st.pos
+  if p + 4 > input.len {
+    let _ = jp_fail(inout st, 4)
+    return -1
+  }
+  let mut val: i32 = 0
+  let mut k: usize = 0
+  while k < 4 {
+    let idx = p + k
+    let d = json_hex_nibble(jp_byte(input, idx))
+    if d < 0 {
+      let _ = jp_fail_at(inout st, idx, 4)
+      return -1
+    }
+    val = (val << 4) | d
+    k = k + 1
+  }
+  st.pos = p + 4
+  val
+}
+
+fn jp_parse_string(input: Slice<u8>, inout doc: JsonDoc, inout st: JsonParseState) -> u32 with { Alloc } {
+  if st.pos >= input.len || jp_byte(input, st.pos) != b'"' {
+    return jp_fail(inout st, 2)
+  }
+  st.pos = st.pos + 1
+  let str_off: u32 = doc.strings.len as u32
+  while st.pos < input.len {
+    let b = jp_byte(input, st.pos)
+    if b == b'"' {
+      st.pos = st.pos + 1
+      let str_len: u32 = (doc.strings.len as u32) - str_off
+      return jp_push_node(inout doc, JsonNode {
+        kind: 4,
+        ival: 0,
+        fval: 0.0,
+        off: str_off,
+        len: str_len,
+      })
+    }
+    if b < 0x20 {
+      return jp_fail(inout st, 10)
+    }
+    if b == b'\\' {
+      st.pos = st.pos + 1
+      if st.pos >= input.len {
+        return jp_fail(inout st, 1)
+      }
+      let esc = jp_byte(input, st.pos)
+      st.pos = st.pos + 1
+      if esc == b'"' {
+        doc.strings.push(b'"')
+      } else if esc == b'\\' {
+        doc.strings.push(b'\\')
+      } else if esc == b'/' {
+        doc.strings.push(b'/')
+      } else if esc == b'b' {
+        doc.strings.push(0x08)
+      } else if esc == b'f' {
+        doc.strings.push(0x0C)
+      } else if esc == b'n' {
+        doc.strings.push(b'\n')
+      } else if esc == b'r' {
+        doc.strings.push(b'\r')
+      } else if esc == b't' {
+        doc.strings.push(b'\t')
+      } else if esc == b'u' {
+        let u1_i = jp_parse_hex4(input, inout st)
+        if u1_i < 0 {
+          return 0xFFFFFFFF
+        }
+        let u1: u32 = u1_i as u32
+        if u1 >= 0xDC00 && u1 <= 0xDFFF {
+          // Lone low surrogate is invalid in RFC 8259 / Unicode scalar values
+          return jp_fail(inout st, 4)
+        }
+        if u1 >= 0xD800 && u1 <= 0xDBFF {
+          // High surrogate: must be immediately followed by `\u` + low surrogate (0xDC00..=0xDFFF)
+          if st.pos + 2 > input.len {
+            return jp_fail(inout st, 4)
+          }
+          if jp_byte(input, st.pos) != b'\\' || jp_byte(input, st.pos + 1) != b'u' {
+            return jp_fail(inout st, 4)
+          }
+          st.pos = st.pos + 2
+          let u2_i = jp_parse_hex4(input, inout st)
+          if u2_i < 0 {
+            return 0xFFFFFFFF
+          }
+          let u2: u32 = u2_i as u32
+          if u2 < 0xDC00 || u2 > 0xDFFF {
+            return jp_fail(inout st, 4)
+          }
+          let cp: u32 = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00))
+          let w = encode_char(cp, inout doc.strings)
+          if w == 0 {
+            return jp_fail(inout st, 4)
+          }
+        } else {
+          let w = encode_char(u1, inout doc.strings)
+          if w == 0 {
+            return jp_fail(inout st, 4)
+          }
+        }
+      } else {
+        let ep = st.pos - 1
+        return jp_fail_at(inout st, ep, 3)
+      }
+    } else {
+      doc.strings.push(b)
+      st.pos = st.pos + 1
+    }
+  }
+  jp_fail(inout st, 1)
+}
+
+fn jp_parse_number(input: Slice<u8>, inout doc: JsonDoc, inout st: JsonParseState) -> u32 with { Alloc } {
+  let start = st.pos
+  let n = input.len
+  let mut i = start
+  if i < n {
+    if jp_byte(input, i) == b'-' {
+      i = i + 1
+    }
+  }
+  if i >= n {
+    return jp_fail_at(inout st, start, 5)
+  }
+  let d0 = jp_byte(input, i)
+  if d0 == b'0' {
+    i = i + 1
+    // RFC 8259 forbids leading zeros like `00` or `01` or `-01`
+    if i < n {
+      let next_b = jp_byte(input, i)
+      if next_b >= b'0' && next_b <= b'9' {
+        return jp_fail_at(inout st, i, 5)
+      }
+    }
+  } else if d0 >= b'1' && d0 <= b'9' {
+    i = i + 1
+    while i < n {
+      let b = jp_byte(input, i)
+      if b >= b'0' && b <= b'9' {
+        i = i + 1
+      } else {
+        break
+      }
+    }
+  } else {
+    return jp_fail_at(inout st, i, 5)
+  }
+
+  let mut is_float = false
+  if i < n {
+    if jp_byte(input, i) == b'.' {
+      is_float = true
+      i = i + 1
+      let frac_start = i
+      while i < n {
+        let b = jp_byte(input, i)
+        if b >= b'0' && b <= b'9' {
+          i = i + 1
+        } else {
+          break
+        }
+      }
+      if i == frac_start {
+        return jp_fail_at(inout st, i, 5)
+      }
+    }
+  }
+
+  if i < n {
+    let eb = jp_byte(input, i)
+    if eb == b'e' || eb == b'E' {
+      is_float = true
+      i = i + 1
+      if i < n {
+        let sb = jp_byte(input, i)
+        if sb == b'+' || sb == b'-' {
+          i = i + 1
+        }
+      }
+      let exp_start = i
+      while i < n {
+        let b = jp_byte(input, i)
+        if b >= b'0' && b <= b'9' {
+          i = i + 1
+        } else {
+          break
+        }
+      }
+      if i == exp_start {
+        return jp_fail_at(inout st, i, 5)
+      }
+    }
+  }
+
+  st.pos = i
+  let num_sl = if start <= i && i <= input.len { input[start..i] } else { "" }
+  if !is_float {
+    let pi = str_parse_i64(num_sl)
+    if pi.ok {
+      return jp_push_node(inout doc, JsonNode {
+        kind: 2,
+        ival: pi.val,
+        fval: pi.val as f64,
+        off: 0,
+        len: 0,
+      })
+    }
+  }
+  let pf = str_parse_f64(num_sl)
+  if !pf.ok {
+    return jp_fail_at(inout st, start, 5)
+  }
+  jp_push_node(inout doc, JsonNode {
+    kind: 3,
+    ival: 0,
+    fval: pf.val,
+    off: 0,
+    len: 0,
+  })
+}
+
+fn jp_match_lit(input: Slice<u8>, inout st: JsonParseState, lit: Slice<u8>) -> bool {
+  let base = st.pos
+  if base + lit.len > input.len {
+    return false
+  }
+  let mut k: usize = 0
+  while k < lit.len {
+    if jp_byte(input, base + k) != lit[k] {
+      return false
+    }
+    k = k + 1
+  }
+  st.pos = base + lit.len
+  true
+}
+
+fn jp_parse_array(input: Slice<u8>, inout doc: JsonDoc, inout st: JsonParseState, depth: usize) -> u32 with { Alloc } {
+  if depth >= 128 {
+    return jp_fail(inout st, 7)
+  }
+  st.pos = st.pos + 1  // consume '['
+  jp_skip_ws(input, inout st)
+  let base = st.stack.len
+  if st.pos < input.len {
+    if jp_byte(input, st.pos) == b']' {
+      st.pos = st.pos + 1
+      let off: u32 = doc.children.len as u32
+      return jp_push_node(inout doc, JsonNode {
+        kind: 5,
+        ival: 0,
+        fval: 0.0,
+        off: off,
+        len: 0,
+      })
+    }
+  }
+  while true {
+    jp_skip_ws(input, inout st)
+    if st.pos >= input.len {
+      return jp_fail(inout st, 1)
+    }
+    let elem = jp_parse_value(input, inout doc, inout st, depth + 1)
+    if st.err_code != 0 {
+      return 0xFFFFFFFF
+    }
+    st.stack.push(elem)
+    jp_skip_ws(input, inout st)
+    if st.pos >= input.len {
+      return jp_fail(inout st, 1)
+    }
+    let c = jp_byte(input, st.pos)
+    if c == b',' {
+      st.pos = st.pos + 1
+      jp_skip_ws(input, inout st)
+      if st.pos < input.len {
+        if jp_byte(input, st.pos) == b']' {
+          return jp_fail(inout st, 9)
+        }
+      }
+      continue
+    }
+    if c == b']' {
+      st.pos = st.pos + 1
+      break
+    }
+    return jp_fail(inout st, 2)
+  }
+  let count = st.stack.len - base
+  let off: u32 = doc.children.len as u32
+  let mut i: usize = 0
+  while i < count {
+    let si = base + i
+    if si < st.stack.len {
+      doc.children.push(st.stack[si])
+    }
+    i = i + 1
+  }
+  while st.stack.len > base {
+    let _ = st.stack.pop()
+  }
+  jp_push_node(inout doc, JsonNode {
+    kind: 5,
+    ival: 0,
+    fval: 0.0,
+    off: off,
+    len: count as u32,
+  })
+}
+
+fn jp_parse_object(input: Slice<u8>, inout doc: JsonDoc, inout st: JsonParseState, depth: usize) -> u32 with { Alloc } {
+  if depth >= 128 {
+    return jp_fail(inout st, 7)
+  }
+  st.pos = st.pos + 1  // consume '{'
+  jp_skip_ws(input, inout st)
+  let base = st.stack.len
+  if st.pos < input.len {
+    if jp_byte(input, st.pos) == b'}' {
+      st.pos = st.pos + 1
+      let off: u32 = doc.children.len as u32
+      return jp_push_node(inout doc, JsonNode {
+        kind: 6,
+        ival: 0,
+        fval: 0.0,
+        off: off,
+        len: 0,
+      })
+    }
+  }
+  while true {
+    jp_skip_ws(input, inout st)
+    if st.pos >= input.len {
+      return jp_fail(inout st, 1)
+    }
+    if jp_byte(input, st.pos) != b'"' {
+      return jp_fail(inout st, 2)
+    }
+    let key_id = jp_parse_string(input, inout doc, inout st)
+    if st.err_code != 0 {
+      return 0xFFFFFFFF
+    }
+    jp_skip_ws(input, inout st)
+    if st.pos >= input.len {
+      return jp_fail(inout st, 1)
+    }
+    if jp_byte(input, st.pos) != b':' {
+      return jp_fail(inout st, 2)
+    }
+    st.pos = st.pos + 1
+    jp_skip_ws(input, inout st)
+    let val_id = jp_parse_value(input, inout doc, inout st, depth + 1)
+    if st.err_code != 0 {
+      return 0xFFFFFFFF
+    }
+    st.stack.push(key_id)
+    st.stack.push(val_id)
+    jp_skip_ws(input, inout st)
+    if st.pos >= input.len {
+      return jp_fail(inout st, 1)
+    }
+    let c = jp_byte(input, st.pos)
+    if c == b',' {
+      st.pos = st.pos + 1
+      jp_skip_ws(input, inout st)
+      if st.pos < input.len {
+        if jp_byte(input, st.pos) == b'}' {
+          return jp_fail(inout st, 9)
+        }
+      }
+      continue
+    }
+    if c == b'}' {
+      st.pos = st.pos + 1
+      break
+    }
+    return jp_fail(inout st, 2)
+  }
+  let raw_count = st.stack.len - base
+  let pair_count = raw_count / 2
+  let off: u32 = doc.children.len as u32
+  let mut i: usize = 0
+  while i < raw_count {
+    let si = base + i
+    if si < st.stack.len {
+      doc.children.push(st.stack[si])
+    }
+    i = i + 1
+  }
+  while st.stack.len > base {
+    let _ = st.stack.pop()
+  }
+  jp_push_node(inout doc, JsonNode {
+    kind: 6,
+    ival: 0,
+    fval: 0.0,
+    off: off,
+    len: pair_count as u32,
+  })
+}
+
+fn jp_parse_value(input: Slice<u8>, inout doc: JsonDoc, inout st: JsonParseState, depth: usize) -> u32 with { Alloc } {
+  jp_skip_ws(input, inout st)
+  if st.pos >= input.len {
+    return jp_fail(inout st, 1)
+  }
+  let b = jp_byte(input, st.pos)
+  if b == b'"' {
+    return jp_parse_string(input, inout doc, inout st)
+  }
+  if b == b'{' {
+    return jp_parse_object(input, inout doc, inout st, depth)
+  }
+  if b == b'[' {
+    return jp_parse_array(input, inout doc, inout st, depth)
+  }
+  if b == b't' {
+    if jp_match_lit(input, inout st, "true") {
+      return jp_push_node(inout doc, JsonNode {
+        kind: 1,
+        ival: 1,
+        fval: 0.0,
+        off: 0,
+        len: 0,
+      })
+    }
+    return jp_fail(inout st, 2)
+  }
+  if b == b'f' {
+    if jp_match_lit(input, inout st, "false") {
+      return jp_push_node(inout doc, JsonNode {
+        kind: 1,
+        ival: 0,
+        fval: 0.0,
+        off: 0,
+        len: 0,
+      })
+    }
+    return jp_fail(inout st, 2)
+  }
+  if b == b'n' {
+    if jp_match_lit(input, inout st, "null") {
+      return jp_push_node(inout doc, JsonNode {
+        kind: 0,
+        ival: 0,
+        fval: 0.0,
+        off: 0,
+        len: 0,
+      })
+    }
+    return jp_fail(inout st, 2)
+  }
+  if b == b'-' || (b >= b'0' && b <= b'9') {
+    return jp_parse_number(input, inout doc, inout st)
+  }
+  jp_fail(inout st, 2)
+}
+
+fn jp_state_free(move st: JsonParseState) with { Alloc } {
+  st.stack.free()
+  consume(move st)
+}
+
+impl JsonDoc {
+  pub fn parse(input: Slice<u8>) -> Result<JsonDoc, JsonErr> with { Alloc } {
+    if !is_valid_utf8(input) {
+      let mut epos: usize = 0
+      match validate_utf8_err_pos(input) {
+        Some(idx) => { epos = idx },
+        None => {},
+      }
+      return Err(JsonErr { pos: epos, code: 8 })
+    }
+    let mut doc = JsonDoc {
+      nodes: Buf<JsonNode>::with_cap(16),
+      strings: BufU8::with_cap(64),
+      children: BufU32::with_cap(32),
+      root_id: 0,
+    }
+    let mut st = JsonParseState {
+      pos: 0,
+      stack: BufU32::with_cap(32),
+      err_pos: 0,
+      err_code: 0,
+    }
+    let root_id = jp_parse_value(input, inout doc, inout st, 0)
+    if st.err_code != 0 {
+      let err = JsonErr { pos: st.err_pos, code: st.err_code }
+      jp_state_free(move st)
+      doc.free()
+      return Err(err)
+    }
+    jp_skip_ws(input, inout st)
+    if st.pos != input.len {
+      let err = JsonErr { pos: st.pos, code: 6 }
+      jp_state_free(move st)
+      doc.free()
+      return Err(err)
+    }
+    jp_state_free(move st)
+    doc.root_id = root_id
+    Ok(doc)
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.nodes.free()
+    self.strings.free()
+    self.children.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.nodes.free()
+    self.strings.free()
+    self.children.free()
+    consume(move self)
+  }
+
+  pub fn root(self) -> u32 {
+    self.root_id
+  }
+
+  pub fn node_count(self) -> usize {
+    self.nodes.len
+  }
+
+  pub fn kind(self, id: u32) -> JsonKind {
+    let idx: usize = id as usize
+    if idx >= self.nodes.len {
+      return JsonKind::Null
+    }
+    let n = self.nodes[idx]
+    json_kind_from_u8(n.kind)
+  }
+
+  pub fn is_null(self, id: u32) -> bool {
+    let idx: usize = id as usize
+    if idx >= self.nodes.len {
+      return false
+    }
+    let n = self.nodes[idx]
+    n.kind == 0
+  }
+
+  pub fn as_bool(self, id: u32) -> Option<bool> {
+    let idx: usize = id as usize
+    if idx >= self.nodes.len {
+      return None
+    }
+    let n = self.nodes[idx]
+    if n.kind != 1 {
+      return None
+    }
+    Some(n.ival != 0)
+  }
+
+  pub fn as_i64(self, id: u32) -> Option<i64> {
+    let idx: usize = id as usize
+    if idx >= self.nodes.len {
+      return None
+    }
+    let n = self.nodes[idx]
+    if n.kind != 2 {
+      return None
+    }
+    Some(n.ival)
+  }
+
+  pub fn as_f64(self, id: u32) -> Option<f64> {
+    let idx: usize = id as usize
+    if idx >= self.nodes.len {
+      return None
+    }
+    let n = self.nodes[idx]
+    if n.kind == 3 {
+      return Some(n.fval)
+    }
+    if n.kind == 2 {
+      return Some(n.ival as f64)
+    }
+    None
+  }
+
+  pub fn as_str(self, id: u32) -> Option<Slice<u8>> {
+    let idx: usize = id as usize
+    if idx >= self.nodes.len {
+      return None
+    }
+    let n = self.nodes[idx]
+    if n.kind != 4 {
+      return None
+    }
+    let start: usize = n.off as usize
+    let slen: usize = n.len as usize
+    if start + slen > self.strings.len {
+      return None
+    }
+    Some(self.strings.slice(start, start + slen))
+  }
+
+  pub fn arr_len(self, id: u32) -> usize {
+    let idx: usize = id as usize
+    if idx >= self.nodes.len {
+      return 0
+    }
+    let n = self.nodes[idx]
+    if n.kind != 5 {
+      return 0
+    }
+    n.len as usize
+  }
+
+  pub fn arr_get(self, arr: u32, idx: usize) -> Option<u32> {
+    let aid: usize = arr as usize
+    if aid >= self.nodes.len {
+      return None
+    }
+    let n = self.nodes[aid]
+    if n.kind != 5 {
+      return None
+    }
+    let alen: usize = n.len as usize
+    if idx >= alen {
+      return None
+    }
+    let ci: usize = (n.off as usize) + idx
+    if ci >= self.children.len {
+      return None
+    }
+    Some(self.children[ci])
+  }
+
+  pub fn obj_len(self, id: u32) -> usize {
+    let idx: usize = id as usize
+    if idx >= self.nodes.len {
+      return 0
+    }
+    let n = self.nodes[idx]
+    if n.kind != 6 {
+      return 0
+    }
+    n.len as usize
+  }
+
+  pub fn obj_key(self, obj: u32, idx: usize) -> Option<Slice<u8>> {
+    let oid: usize = obj as usize
+    if oid >= self.nodes.len {
+      return None
+    }
+    let n = self.nodes[oid]
+    if n.kind != 6 {
+      return None
+    }
+    let olen: usize = n.len as usize
+    if idx >= olen {
+      return None
+    }
+    let ci: usize = (n.off as usize) + idx * 2
+    if ci >= self.children.len {
+      return None
+    }
+    let key_node_id = self.children[ci]
+    self.as_str(key_node_id)
+  }
+
+  pub fn obj_val(self, obj: u32, idx: usize) -> Option<u32> {
+    let oid: usize = obj as usize
+    if oid >= self.nodes.len {
+      return None
+    }
+    let n = self.nodes[oid]
+    if n.kind != 6 {
+      return None
+    }
+    let olen: usize = n.len as usize
+    if idx >= olen {
+      return None
+    }
+    let ci: usize = (n.off as usize) + idx * 2 + 1
+    if ci >= self.children.len {
+      return None
+    }
+    Some(self.children[ci])
+  }
+
+  pub fn obj_get(self, obj: u32, key: Slice<u8>) -> Option<u32> {
+    let oid: usize = obj as usize
+    if oid >= self.nodes.len {
+      return None
+    }
+    let n = self.nodes[oid]
+    if n.kind != 6 {
+      return None
+    }
+    let olen: usize = n.len as usize
+    let base: usize = n.off as usize
+    let mut i: usize = 0
+    while i < olen {
+      let ki = base + i * 2
+      let vi = ki + 1
+      if ki < self.children.len && vi < self.children.len {
+        let knid = self.children[ki]
+        match self.as_str(knid) {
+          Some(ksl) => {
+            if str_eq(ksl, key) {
+              return Some(self.children[vi])
+            }
+          },
+          None => {},
+        }
+      }
+      i = i + 1
+    }
+    None
+  }
+
+  pub fn get_str(self, obj: u32, key: Slice<u8>) -> Option<Slice<u8>> {
+    match self.obj_get(obj, key) {
+      Some(vid) => self.as_str(vid),
+      None => None,
+    }
+  }
+
+  pub fn get_i64(self, obj: u32, key: Slice<u8>) -> Option<i64> {
+    match self.obj_get(obj, key) {
+      Some(vid) => self.as_i64(vid),
+      None => None,
+    }
+  }
+
+  pub fn get_f64(self, obj: u32, key: Slice<u8>) -> Option<f64> {
+    match self.obj_get(obj, key) {
+      Some(vid) => self.as_f64(vid),
+      None => None,
+    }
+  }
+
+  pub fn get_bool(self, obj: u32, key: Slice<u8>) -> Option<bool> {
+    match self.obj_get(obj, key) {
+      Some(vid) => self.as_bool(vid),
+      None => None,
+    }
+  }
+}
+
+// ============================================================================
+// Part 3: Streaming `JsonWriter` & SSE Framing (`0` `Unsafe`)
+// ============================================================================
+
+pub linear struct JsonWriter {
+  out: StrBuf,
+  need_comma: Buf<u8>,
+  expect_val: bool,
+}
+
+impl JsonWriter {
+  pub fn with_cap(cap: usize) -> JsonWriter with { Alloc } {
+    JsonWriter {
+      out: StrBuf::with_cap(cap),
+      need_comma: BufU8::with_cap(16),
+      expect_val: false,
+    }
+  }
+
+  pub fn new() -> JsonWriter with { Alloc } {
+    JsonWriter::with_cap(128)
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.out.free()
+    self.need_comma.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.out.free()
+    self.need_comma.free()
+    consume(move self)
+  }
+
+  fn before_value(inout self) with { Alloc } {
+    if self.expect_val {
+      self.expect_val = false
+      return
+    }
+    if self.need_comma.len > 0 {
+      let top = self.need_comma.len - 1
+      if top < self.need_comma.len {
+        if self.need_comma[top] != 0 {
+          self.out.push_byte(b',')
+        }
+        self.need_comma[top] = 1
+      }
+    }
+  }
+
+  pub fn begin_obj(inout self) with { Alloc } {
+    self.before_value()
+    self.out.push_byte(b'{')
+    self.need_comma.push(0)
+  }
+
+  pub fn end_obj(inout self) with { Alloc } {
+    if self.need_comma.len > 0 {
+      let _ = self.need_comma.pop()
+    }
+    self.out.push_byte(b'}')
+    self.expect_val = false
+  }
+
+  pub fn begin_arr(inout self) with { Alloc } {
+    self.before_value()
+    self.out.push_byte(b'[')
+    self.need_comma.push(0)
+  }
+
+  pub fn end_arr(inout self) with { Alloc } {
+    if self.need_comma.len > 0 {
+      let _ = self.need_comma.pop()
+    }
+    self.out.push_byte(b']')
+    self.expect_val = false
+  }
+
+  pub fn key(inout self, k: Slice<u8>) with { Alloc } {
+    if self.need_comma.len > 0 {
+      let top = self.need_comma.len - 1
+      if top < self.need_comma.len {
+        if self.need_comma[top] != 0 {
+          self.out.push_byte(b',')
+        }
+        self.need_comma[top] = 1
+      }
+    }
+    self.out.push_quoted(k)
+    self.out.push_byte(b':')
+    self.expect_val = true
+  }
+
+  pub fn str_val(inout self, s: Slice<u8>) with { Alloc } {
+    self.before_value()
+    self.out.push_quoted(s)
+  }
+
+  pub fn i64_val(inout self, v: i64) with { Alloc } {
+    self.before_value()
+    self.out.push_i64(v)
+  }
+
+  pub fn u64_val(inout self, v: u64) with { Alloc } {
+    self.before_value()
+    self.out.push_u64(v)
+  }
+
+  pub fn f64_val(inout self, v: f64) with { Alloc } {
+    self.before_value()
+    let bits: u64 = f64_to_bits(v)
+    let exp: u64 = (bits >> 52) & 0x7FF
+    if exp == 0x7FF {
+      // RFC 8259 does not permit NaN/Inf; emit `null`
+      self.out.push_str("null")
+      return
+    }
+    self.out.push_f64(v)
+  }
+
+  pub fn bool_val(inout self, v: bool) with { Alloc } {
+    self.before_value()
+    self.out.push_bool(v)
+  }
+
+  pub fn null_val(inout self) with { Alloc } {
+    self.before_value()
+    self.out.push_str("null")
+  }
+
+  pub fn field_str(inout self, k: Slice<u8>, v: Slice<u8>) with { Alloc } {
+    self.key(k)
+    self.str_val(v)
+  }
+
+  pub fn field_i64(inout self, k: Slice<u8>, v: i64) with { Alloc } {
+    self.key(k)
+    self.i64_val(v)
+  }
+
+  pub fn field_u64(inout self, k: Slice<u8>, v: u64) with { Alloc } {
+    self.key(k)
+    self.u64_val(v)
+  }
+
+  pub fn field_f64(inout self, k: Slice<u8>, v: f64) with { Alloc } {
+    self.key(k)
+    self.f64_val(v)
+  }
+
+  pub fn field_bool(inout self, k: Slice<u8>, v: bool) with { Alloc } {
+    self.key(k)
+    self.bool_val(v)
+  }
+
+  pub fn field_null(inout self, k: Slice<u8>) with { Alloc } {
+    self.key(k)
+    self.null_val()
+  }
+
+  pub fn len(self) -> usize {
+    self.out.len()
+  }
+
+  pub fn as_slice(self) -> Slice<u8> {
+    self.out.as_slice()
+  }
+
+  pub fn into_strbuf(move self) -> StrBuf with { Alloc } {
+    let res = StrBuf::from_slice(self.out.as_slice())
+    self.out.free()
+    self.need_comma.free()
+    consume(move self)
+    res
+  }
+}
+
+// Emit a Server-Sent Events (SSE) frame into `out`:
+// - If `event.len > 0`: emits `event: <event>\n`
+// - Emits `data: <line>\n` for each line in `json_data`, terminated by an extra `\n`.
+pub fn write_sse_event(inout out: StrBuf, event: Slice<u8>, json_data: Slice<u8>) with { Alloc } {
+  if event.len > 0 {
+    out.push_str("event: ")
+    out.push_str(event)
+    out.push_byte(b'\n')
+  }
+  out.push_str("data: ")
+  let mut i: usize = 0
+  while i < json_data.len {
+    let b = json_data[i]
+    if b == b'\n' {
+      out.push_str("\ndata: ")
+    } else if b != b'\r' {
+      out.push_byte(b)
+    }
+    i = i + 1
+  }
+  out.push_str("\n\n")
+}

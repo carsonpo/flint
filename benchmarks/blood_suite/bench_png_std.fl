@@ -1,0 +1,115 @@
+// bench_png_std.fl — Production benchmark & verification driver for `std/image/png.fl`.
+// Zero `Unsafe` blocks, zero `@trusted` functions.
+//
+// Auto-detects workload from input file:
+//   - `.png`  (PNG signature) -> DECODE `iters` times via `png_decode_with_ws`
+//       Outputs: w, h, decoded_rgba_bytes, fnv1a_rgba, elapsed_ns
+//   - `.rgba` (u32le w, u32le h, w*h*4 RGBA8) -> ENCODE `iters` times via `png_encode_rgba_with_ws`
+//       If `iters == 64`: encodes once and dumps `nbytes` + u64le words for external libpng/Blood verification.
+//       Else: outputs w, h, encoded_png_bytes, fnv1a_png, elapsed_ns.
+
+use "std/image/png.fl"
+
+fn main() with { Alloc, Clock, Fs, Env } {
+  let path = Args.file_path()
+  let iters = Args.threads()
+  let src = Fs.mmap(path)
+  let slen = src.len
+
+  let p0: usize = 0
+  let mut is_png = false
+  if p0 <= slen && p0 + 8 <= slen {
+    if src.load_u64_le(p0) == 0x0a1a0a0d474e5089 {
+      is_png = true
+    }
+  }
+
+  if is_png {
+    let mut info = png_info_empty()
+    let _ = png_probe(src, inout info)
+    let out_cap = png_decode_required_buf_len(info)
+    let mut out = BufU8::zeros(out_cap)
+    let mut ws = png_decode_ws_new()
+
+    let t0 = Clock.now_ns()
+    let mut digest: u64 = 0
+    let mut nbytes: usize = 0
+    for it in 0..iters {
+      nbytes = png_decode_with_ws(src, inout info, inout out, inout ws)
+      if it == 0 {
+        digest = png_fnv1a(out.as_slice(), nbytes)
+      }
+    }
+    let t1 = Clock.now_ns()
+
+    png_decode_ws_free(move ws)
+    out.free()
+
+    Fs.print_u64(info.w)
+    Fs.print_u64(info.h)
+    Fs.print_u64(nbytes)
+    Fs.print_u64(digest)
+    Fs.print_u64(t1 - t0)
+    return
+  }
+
+  // Raw `.rgba` input: 8-byte u32le header (w, h) + w*h*4 RGBA8 pixels
+  let mut w: usize = 0
+  let mut h: usize = 0
+  if p0 <= slen && p0 + 8 <= slen {
+    w = src.load_u32_le(p0)
+    h = src.load_u32_le(p0 + 4)
+  }
+  let pix_end = 8 + w * h * 4
+  if w > 0 && h > 0 && pix_end >= 8 && pix_end <= src.len {
+    let pixels = src[8..pix_end]
+    let raw_est = (1 + w * 4) * h + 4096
+    let mut out = BufU8::zeros(raw_est)
+    let mut ws = png_encode_ws_new()
+
+    if iters == 64 {
+      let enc_len = png_encode_rgba_with_ws(pixels, w, h, inout out, inout ws)
+      Fs.print_u64(enc_len)
+      let out_sl = out.as_slice()
+      let olen = out_sl.len
+      let mut i: usize = 0
+      while i <= olen && i + 8 <= enc_len && i + 8 <= olen {
+        Fs.print_u64(out_sl.load_u64_le(i))
+        i = i + 8
+      }
+      if i < enc_len {
+        let mut tail: u64 = 0
+        let mut sh: u64 = 0
+        while i < enc_len && i < olen {
+          let b: u64 = out_sl[i]
+          tail = tail | (b << sh)
+          sh = sh + 8
+          i = i + 1
+        }
+        Fs.print_u64(tail)
+      }
+      png_encode_ws_free(move ws)
+      out.free()
+      return
+    }
+
+    let t0 = Clock.now_ns()
+    let mut enc_len: usize = 0
+    for it in 0..iters {
+      enc_len = png_encode_rgba_with_ws(pixels, w, h, inout out, inout ws)
+    }
+    let t1 = Clock.now_ns()
+    let digest = png_fnv1a(out.as_slice(), enc_len)
+
+    png_encode_ws_free(move ws)
+    out.free()
+
+    Fs.print_u64(w)
+    Fs.print_u64(h)
+    Fs.print_u64(enc_len)
+    Fs.print_u64(digest)
+    Fs.print_u64(t1 - t0)
+  } else {
+    Fs.print_u64(0)
+  }
+}

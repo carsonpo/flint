@@ -1,0 +1,14 @@
+// Negative control: non-exhaustive `match` MUST fail with F203!
+
+enum Mode {
+  Fast,
+  Safe,
+  Verify,
+}
+
+fn bad_match(m: Mode) -> u64 {
+  match m {
+    Mode::Fast => 1,
+    Mode::Safe => 2,
+  }
+}

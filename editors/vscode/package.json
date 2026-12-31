@@ -1,0 +1,55 @@
+{
+  "name": "flint-lang",
+  "displayName": "Flint Language",
+  "description": "Syntax highlighting and built-in LSP (`flint lsp`) support for the Flint systems programming language.",
+  "version": "0.1.0",
+  "publisher": "flintlang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:flint"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "flint",
+        "aliases": [
+          "Flint",
+          "flint"
+        ],
+        "extensions": [
+          ".fl"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "flint",
+        "scopeName": "source.flint",
+        "path": "./syntaxes/flint.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Flint",
+      "properties": {
+        "flint.serverPath": {
+          "type": "string",
+          "default": "flint",
+          "description": "Path to the `flint` compiler binary used to launch `flint lsp`."
+        },
+        "flint.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in `flint lsp` language server."
+        }
+      }
+    }
+  }
+}

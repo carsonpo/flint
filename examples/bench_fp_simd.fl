@@ -1,0 +1,166 @@
+// bench_fp_simd.fl — Real-world ML inference FP32 + Portable Native-Width SIMD benchmark:
+// 4096-dim RMSNorm (x200 iters) + 512x4096 FP32 MatVec (x8 iters = 16.78M FMAs)
+// using 100% memory-safe `Buf<f32>` + portable `f32xN` (`0` `Unsafe` blocks, `0` runtime bounds checks):
+//   - ARM64 NEON / WASM128 / x86-64 SSE2 (`--simd sse2`): 4x f32x4 = 16 floats/iter
+//   - x86-64 AVX2+FMA3 (`--simd avx2`):                   4x f32x8 = 32 floats/iter
+//   - x86-64 AVX-512 (`--simd avx512` / `--simd auto`):   4x f32x16 = 64 floats/iter
+// Prints:
+//   <scalar_checksum_u32_bits>
+//   <simd_checksum_u32_bits>
+//   <scalar_kernel_ns>
+//   <simd_kernel_ns>
+
+fn dot_f32_scalar(a: Slice<f32>, b: Slice<f32>, n: usize) -> f32 {
+  let mut acc: f32 = 0.0
+  let mut i: usize = 0
+  while i < n && i < a.len && i < b.len {
+    acc = fma(a[i], b[i], acc)
+    i = i + 1
+  }
+  acc
+}
+
+fn dot_f32xN(a: Slice<f32>, b: Slice<f32>, n: usize) -> f32 {
+  let lanes = f32xN::lanes()
+  let step = 4 * lanes
+  let mut acc0 = f32xN::splat(0.0)
+  let mut acc1 = f32xN::splat(0.0)
+  let mut acc2 = f32xN::splat(0.0)
+  let mut acc3 = f32xN::splat(0.0)
+  let mut i: usize = 0
+  while i + step <= n && i + step <= a.len && i + step <= b.len {
+    let a0 = f32xN::load(a, i)
+    let b0 = f32xN::load(b, i)
+    acc0 = acc0.fma(a0, b0)
+
+    let a1 = f32xN::load(a, i + lanes)
+    let b1 = f32xN::load(b, i + lanes)
+    acc1 = acc1.fma(a1, b1)
+
+    let a2 = f32xN::load(a, i + 2 * lanes)
+    let b2 = f32xN::load(b, i + 2 * lanes)
+    acc2 = acc2.fma(a2, b2)
+
+    let a3 = f32xN::load(a, i + 3 * lanes)
+    let b3 = f32xN::load(b, i + 3 * lanes)
+    acc3 = acc3.fma(a3, b3)
+
+    i = i + step
+  }
+  let sum01 = acc0.add(acc1)
+  let sum23 = acc2.add(acc3)
+  let mut total: f32 = sum01.add(sum23).hsum()
+  while i < n && i < a.len && i < b.len {
+    total = fma(a[i], b[i], total)
+    i = i + 1
+  }
+  total
+}
+
+fn rmsnorm_f32xN(x: Slice<f32>, w: Slice<f32>, inout out: Buf<f32>, n: usize, eps: f32) -> f32 {
+  let lanes = f32xN::lanes()
+  let ss = dot_f32xN(x, x, n)
+  let inv = 1.0f32 / sqrt(ss / (n as f32) + eps)
+  let vinv = f32xN::splat(inv)
+  let mut i: usize = 0
+  while i + lanes <= n && i + lanes <= x.len && i + lanes <= w.len && i + lanes <= out.len {
+    let vx = f32xN::load(x, i)
+    let vw = f32xN::load(w, i)
+    let vy = vx.mul(vinv).mul(vw)
+    vy.store(out, i)
+    i = i + lanes
+  }
+  inv
+}
+
+fn rmsnorm_f32_scalar(x: Slice<f32>, w: Slice<f32>, inout out: Buf<f32>, n: usize, eps: f32) -> f32 {
+  let ss = dot_f32_scalar(x, x, n)
+  let inv = 1.0f32 / sqrt(ss / (n as f32) + eps)
+  let mut i: usize = 0
+  while i < n && i < x.len && i < w.len && i < out.len {
+    out[i] = x[i] * inv * w[i]
+    i = i + 1
+  }
+  inv
+}
+
+fn main() with { Alloc, Clock, Fs } {
+  let dim: usize = 4096
+  let rows: usize = 512
+  let mut x = BufF32::zeros(dim)
+  let mut w = BufF32::zeros(dim)
+  let mut y = BufF32::zeros(dim)
+  let mut mat = BufF32::zeros(rows * dim)
+
+  // Deterministic non-trivial FP32 inputs (exact integer-divided fractions for clean bit parity)
+  for i in 0..x.len {
+    let v: f32 = (((i * 17 + 3) & 63) as f32 - 31.5f32) * 0.03125f32
+    x[i] = v
+    if i < w.len {
+      let wi: f32 = ((((i * 13 + 7) & 31) as f32) + 16.0f32) * 0.03125f32
+      w[i] = wi
+    }
+  }
+  for r in 0..rows {
+    let base = r * dim
+    for c in 0..dim {
+      let idx = base + c
+      if idx < mat.len {
+        let mv: f32 = ((((r * 31 + c * 7 + 5) & 63) as f32) - 31.5f32) * 0.015625f32
+        mat[idx] = mv
+      }
+    }
+  }
+
+  let xs = x.as_slice()
+  let ws = w.as_slice()
+  let eps: f32 = 0.00001f32
+
+  // Warmup
+  let _ = rmsnorm_f32_scalar(xs, ws, inout y, dim, eps)
+  let _ = rmsnorm_f32xN(xs, ws, inout y, dim, eps)
+
+  // 1. Timed scalar FP32 kernel: 200x RMSNorm + 8x MatVec (512x4096)
+  let t0 = Clock.now_ns()
+  let mut acc_s: f32 = 0.0
+  for _it in 0..200 {
+    acc_s = acc_s + rmsnorm_f32_scalar(xs, ws, inout y, dim, eps)
+  }
+  let ys = y.as_slice()
+  for _rep in 0..8 {
+    for r in 0..rows {
+      let row_lo = r * dim
+      let row_hi = row_lo + dim
+      let row = mat.slice(row_lo, row_hi)
+      acc_s = acc_s + dot_f32_scalar(row, ys, dim)
+    }
+  }
+  let t1 = Clock.now_ns()
+
+  // 2. Timed portable f32xN kernel: 200x RMSNorm + 8x MatVec (512x4096)
+  let t2 = Clock.now_ns()
+  let mut acc_v: f32 = 0.0
+  for _it in 0..200 {
+    acc_v = acc_v + rmsnorm_f32xN(xs, ws, inout y, dim, eps)
+  }
+  let ys2 = y.as_slice()
+  for _rep in 0..8 {
+    for r in 0..rows {
+      let row_lo = r * dim
+      let row_hi = row_lo + dim
+      let row = mat.slice(row_lo, row_hi)
+      acc_v = acc_v + dot_f32xN(row, ys2, dim)
+    }
+  }
+  let t3 = Clock.now_ns()
+
+  x.free()
+  w.free()
+  y.free()
+  mat.free()
+
+  Fs.print_u64(f32_to_bits(acc_s))
+  Fs.print_u64(f32_to_bits(acc_v))
+  Fs.print_u64(t1 - t0)
+  Fs.print_u64(t3 - t2)
+}

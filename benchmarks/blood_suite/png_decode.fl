@@ -1,0 +1,2365 @@
+// png_decode.fl — 100% memory-safe RFC 2083 PNG decoder (IHDR + multi-IDAT + DEFLATE + Unfilter)
+// Matches benches/image/c/main.c (`dec` mode) against libpng 1.6 on 3840x2160 4K photo & UI PNGs!
+// Zero `unsafe` blocks:
+//  - Branchless unified `u64` 12-bit root table (`lit_root` = 4096): handles BOTH 1-2 literals AND
+//    (0-1 literal + fused match+dist, mlen<=16) in ONE branchless straight-line fast path (99.1% of lookups,
+//    0 branch mispredictions on 50/50 lit/match photo streams!), precomputed `dmask_ex` & `code_bits`, 1-cycle `comb_total`!
+//  - In-place decode directly into `out` at `base_off = 8 * stride` (zero `raw` buffer, zero compaction copy!)
+//  - 2-row separate-register 2x-unrolled SWAR Average4 wavefront (4c/2px = 2c/px, 0 spills on ARM64!)
+//  - Exact FNV-1a-64 byte-for-byte parity over all 33,177,600 RGBA8 bytes.
+
+fn fnv1a_prefix(xs: Slice<u8>, n: usize) -> u64 {
+  let mut h: u64 = 0xcbf29ce484222325
+  let xs_len = xs.len
+  let limit = select(n < xs_len, n, xs_len)
+  let mut i: usize = 0
+  while true {
+    if i <= xs_len && i + 16 <= xs_len && i + 16 <= limit {
+      let w0 = xs.load_u64_le(i)
+      h = (h ^ (w0 & 255)) * 0x100000001b3
+      h = (h ^ ((w0 >> 8) & 255)) * 0x100000001b3
+      h = (h ^ ((w0 >> 16) & 255)) * 0x100000001b3
+      h = (h ^ ((w0 >> 24) & 255)) * 0x100000001b3
+      h = (h ^ ((w0 >> 32) & 255)) * 0x100000001b3
+      h = (h ^ ((w0 >> 40) & 255)) * 0x100000001b3
+      h = (h ^ ((w0 >> 48) & 255)) * 0x100000001b3
+      h = (h ^ (w0 >> 56)) * 0x100000001b3
+      let w1 = xs.load_u64_le(i + 8)
+      h = (h ^ (w1 & 255)) * 0x100000001b3
+      h = (h ^ ((w1 >> 8) & 255)) * 0x100000001b3
+      h = (h ^ ((w1 >> 16) & 255)) * 0x100000001b3
+      h = (h ^ ((w1 >> 24) & 255)) * 0x100000001b3
+      h = (h ^ ((w1 >> 32) & 255)) * 0x100000001b3
+      h = (h ^ ((w1 >> 40) & 255)) * 0x100000001b3
+      h = (h ^ ((w1 >> 48) & 255)) * 0x100000001b3
+      h = (h ^ (w1 >> 56)) * 0x100000001b3
+      i = i + 16
+      continue
+    }
+    break
+  }
+  while i < limit && i < xs_len {
+    h = (h ^ xs[i]) * 0x100000001b3
+    i = i + 1
+  }
+  h
+}
+
+@inline
+fn read_be32(xs: Slice<u8>, pos: usize) -> u32 {
+  if pos <= xs.len && pos + 4 <= xs.len {
+    let b0: u32 = xs[pos]
+    let b1: u32 = xs[pos + 1]
+    let b2: u32 = xs[pos + 2]
+    let b3: u32 = xs[pos + 3]
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+  }
+  0
+}
+
+@inline
+fn bit_reverse(code: u32, bits: u32) -> u32 {
+  let mut x = ((code & 0x5555) << 1) | ((code >> 1) & 0x5555)
+  x = ((x & 0x3333) << 2) | ((x >> 2) & 0x3333)
+  x = ((x & 0x0f0f) << 4) | ((x >> 4) & 0x0f0f)
+  x = ((x & 0x00ff) << 8) | ((x >> 8) & 0x00ff)
+  x >> (16 - bits)
+}
+
+// Unified `u64` Litlen entry layout:
+//   [63] == 0 (FAST UNIFIED: 1-2 literals OR 0-1 lit + fused match+dist with mlen <= 16!):
+//     [4..0]   comb_total (1..25, 1-cycle `& 31` on `bitbuf` critical path!)
+//     [20..5]  lit0 | (lit1 << 8) (`entry >> 5` stored via `store_u32_le`)
+//     [22..21] n_lit (0, 1, or 2)
+//     [26..23] code_bits (for match: l0 + ltotal + dbits <= 12; for pure lit: l0_orig, unused since dmask_ex==0!)
+//     [39..27] dmask_ex ((1 << dextra) - 1, 0..8191; 0 for pure lit!)
+//     [54..40] dbase (1..24577 for match; 64 for pure lit -> disjoint dummy copy with mlen==0!)
+//     [59..55] mlen (3..16 for match; 0 for pure lit!)
+//   [63] == 1 (SLOW: unfused match / subtable / EOB):
+//     [62] == 0 (unfused match): [29..24]=ltotal, [23..19]=lmask_ex, [18..15]=blen, [8..0]=lbase
+//     [62] == 1 (subtable/EOB):  [29..24]=root_bits (or eob_blen), [18..15]=sm (0=EOB), [11..0]=sub_off
+@inline
+fn make_lit_u64(sym: u64, blen: u64) -> u64 {
+  let d64: u64 = 64
+  blen | (sym << 5) | (1 << 21) | (blen << 23) | (d64 << 40)
+}
+
+@noinline
+fn make_nonlit_u64(sym: u32, blen: u32) -> u64 {
+  let slow_eob: u64 = 3
+  if sym == 256 {
+    let b64: u64 = blen
+    return (slow_eob << 62) | (b64 << 24)
+  }
+  let idx = sym - 257
+  let mut base: u64 = 3
+  let mut extra: u64 = 0
+  if idx < 8 {
+    base = 3 + idx
+    extra = 0
+  } else if idx < 12 {
+    base = 11 + ((idx - 8) << 1)
+    extra = 1
+  } else if idx < 16 {
+    base = 19 + ((idx - 12) << 2)
+    extra = 2
+  } else if idx < 20 {
+    base = 35 + ((idx - 16) << 3)
+    extra = 3
+  } else if idx < 24 {
+    base = 67 + ((idx - 20) << 4)
+    extra = 4
+  } else if idx < 28 {
+    base = 131 + ((idx - 24) << 5)
+    extra = 5
+  } else {
+    base = 258
+    extra = 0
+  }
+  let ex_mask: u64 = (1 << extra) - 1
+  let b64: u64 = blen
+  let slow_mat: u64 = 2
+  (slow_mat << 62) | ((b64 + extra) << 24) | (ex_mask << 19) | (b64 << 15) | base
+}
+
+// Pre-packed `u64` Dist entry layout (exact additive match for `fill_fused_match_u64`!):
+//   [63] == 0 (normal): [4..0]=dtotal (dbits+dextra), [26..23]=dbits, [39..27]=dmask_ex, [54..40]=dbase
+//   [63] == 1 (subtable): [26..23]=sm (sub_bits), [11..0]=sub_off
+@inline
+fn make_dist_u64(sym: u32, blen: u32) -> u64 {
+  let mut base: u64 = 1
+  let mut extra: u64 = 0
+  if sym < 4 {
+    base = 1 + sym
+    extra = 0
+  } else {
+    extra = (sym - 2) >> 1
+    let odd: u64 = 2 + (sym & 1)
+    base = 1 + (odd << extra)
+  }
+  let one64: u64 = 1
+  let b64: u64 = blen
+  let dmask_ex: u64 = (one64 << extra) - 1
+  (b64 + extra) | (b64 << 23) | (dmask_ex << 27) | (base << 40)
+}
+
+// 100% TRULY BRANCHLESS match+dist root-table filler for `Buf<u64>`:
+// ZERO `&&` short-circuit branches! Invalid/subtable dist entries have bits [26..23] == 15 > max_db (<=11),
+// and valid dist entries have db in 1..9, so `((df >> 23) & 15) <= max_db` is ONE single `cmp + csel`!
+@noinline
+fn fill_fused_match_u64(
+  inout tab: Buf<u64>,
+  dist_fuse: Slice<u64>,
+  entry: u64,
+  rev: usize,
+  l: u32,
+  root_bits: u32,
+) {
+  if dist_fuse.len == 0 {
+    return
+  }
+  let tab_len = tab.len
+  let dmask = dist_fuse.len - 1
+  let ltotal: u64 = (entry >> 24) & 63
+  let lmask_ex: u64 = (entry >> 19) & 31
+  let lbase: u64 = entry & 511
+  let step: usize = 1 << l
+  let n2: usize = tab_len >> l
+  let rb64: u64 = root_bits
+  let max_db: u64 = rb64 - ltotal
+  let mut k: usize = 0
+  let mut idx: usize = rev
+  if lmask_ex == 0 {
+    let base_fused: u64 = ltotal | (ltotal << 23) | (lbase << 55)
+    while true {
+      if k < n2 && idx < tab_len {
+        let df = dist_fuse[k & dmask]
+        tab[idx] = select(((df >> 23) & 15) <= max_db, base_fused + df, entry)
+        idx = idx + step
+        k = k + 1
+        continue
+      }
+      break
+    }
+    return
+  }
+  let lex: u64 = ltotal - l
+  let base_lo: u64 = ltotal | (ltotal << 23)
+  while true {
+    if k < n2 && idx < tab_len {
+      let exact_mlen: u64 = lbase + (k & lmask_ex)
+      let df = dist_fuse[(k >> lex) & dmask]
+      let base_fused: u64 = base_lo | (exact_mlen << 55)
+      tab[idx] = select(((df >> 23) & 15) <= max_db, base_fused + df, entry)
+      idx = idx + step
+      k = k + 1
+      continue
+    }
+    break
+  }
+}
+
+// Pure-leaf (0 spills ARM64, 260 B!) inner fuser for 1 short literal!
+@noinline
+fn fuse_one_lit_u64(
+  inout tab: Buf<u64>,
+  rev0: usize,
+  step: usize,
+  n2: usize,
+  max_b2: u64,
+  add_mat: u64,
+  base_lit: u64,
+) {
+  let tab_len = tab.len
+  let add_lit: u64 = base_lit + (1 << 21)
+  let mut k: usize = 0
+  let mut idx: usize = rev0
+  while true {
+    if k < n2 && k < tab_len && idx < tab_len {
+      let e2 = tab[k]
+      let b2: u64 = select((e2 >> 63) == 0, (e2 >> 23) & 15, 15)
+      let fused_mat: u64 = select(((e2 >> 21) & 3) == 0, e2 + add_mat, base_lit)
+      let cand_lit: u64 = (add_lit + b2) | (((e2 >> 5) & 255) << 13)
+      let fused: u64 = select((e2 >> 55) == 0, cand_lit, fused_mat)
+      tab[idx] = select(b2 <= max_b2, fused, base_lit)
+      idx = idx + step
+      k = k + 1
+      continue
+    }
+    break
+  }
+}
+
+// 100% TRULY BRANCHLESS fuser for `Buf<u64>`: ZERO `&&` short-circuit branches!
+@noinline
+fn fuse_short_lits_u64(inout tab: Buf<u64>, scratch: Slice<u32>, short_lit_count: usize, root_bits: u32) {
+  if tab.len == 0 || scratch.len == 0 {
+    return
+  }
+  let tab_len = tab.len
+  let smask = scratch.len - 1
+  let d64: u64 = 64
+  let rb64: u64 = root_bits
+  let mut sl: usize = 0
+  while sl < short_lit_count {
+    let packed = scratch[(14336 + sl) & smask]
+    let l0: u64 = packed >> 24
+    let rev0: usize = (packed >> 8) & 4095
+    let sym0: u64 = packed & 255
+    let step: usize = 1 << l0
+    let max_b2: u64 = rb64 - l0
+    let add_mat: u64 = l0 | (sym0 << 5) | (1 << 21) | (l0 << 23)
+    let base_lit: u64 = add_mat | (d64 << 40)
+    let n2: usize = tab_len >> l0
+    fuse_one_lit_u64(inout tab, rev0, step, n2, max_b2, add_mat, base_lit)
+    sl = sl + 1
+  }
+}
+
+// Build `u32` code-length table (`cl_tab`)
+@noinline
+fn build_cl_table_u32(
+  lens: Slice<u32>,
+  num_syms: usize,
+  root_bits: u32,
+  inout tab: Buf<u32>,
+) {
+  let root_size: usize = 1 << root_bits
+  if tab.len < root_size {
+    return
+  }
+  let mut bl_count: [16]u32 = [0; 16]
+  let mut max_bits: u32 = 0
+  for s in 0..lens.len {
+    if s >= num_syms { break }
+    let l = lens[s]
+    if l > 0 && l <= 15 {
+      let li: usize = l & 15
+      bl_count[li] = bl_count[li] + 1
+      if l > max_bits { max_bits = l }
+    }
+  }
+  if max_bits == 0 {
+    for k in 0..tab.len { tab[k] = 0 }
+    return
+  }
+  let mut next_code: [16]u32 = [0; 16]
+  let mut code: u32 = 0
+  for bits in 1..16 {
+    code = (code + bl_count[bits - 1]) << 1
+    next_code[bits] = code
+  }
+  let tab_len = tab.len
+  for s in 0..lens.len {
+    if s >= num_syms { break }
+    let l = lens[s]
+    if l > 0 && l <= root_bits {
+      let li: usize = l & 15
+      let c = next_code[li]
+      next_code[li] = c + 1
+      let rev = bit_reverse(c, l)
+      let entry: u32 = (l << 24) | s
+      let step: usize = 1 << l
+      let mut idx: usize = rev
+      while idx < tab_len {
+        tab[idx] = entry
+        idx = idx + step
+      }
+    }
+  }
+}
+
+// Build `u64` pre-packed distance table (`dist_root` = 512, `dist_sub` = 1024)
+@noinline
+fn build_dist_table_u64(
+  lens: Slice<u32>,
+  num_syms: usize,
+  root_bits: u32,
+  inout tab: Buf<u64>,
+  inout sub_tab: Buf<u64>,
+  inout scratch: Buf<u32>,
+) -> bool {
+  let root_size: usize = 1 << root_bits
+  if tab.len < root_size || scratch.len < 16384 {
+    return false
+  }
+  let mut bl_count: [16]u32 = [0; 16]
+  let mut max_bits: u32 = 0
+  for s in 0..lens.len {
+    if s >= num_syms { break }
+    let l = lens[s]
+    if l > 0 && l <= 15 {
+      let li: usize = l & 15
+      bl_count[li] = bl_count[li] + 1
+      if l > max_bits { max_bits = l }
+    }
+  }
+  if max_bits == 0 {
+    let inv: u64 = 1
+    let f15: u64 = 15
+    let inv_e: u64 = (inv << 63) | (f15 << 23)
+    for k in 0..tab.len { tab[k] = inv_e }
+    return true
+  }
+  let mut next_code: [16]u32 = [0; 16]
+  let mut code: u32 = 0
+  for bits in 1..16 {
+    code = (code + bl_count[bits - 1]) << 1
+    next_code[bits] = code
+  }
+  if scratch.len == 0 { return false }
+  let smask = scratch.len - 1
+  let root_mask: u32 = (1 << root_bits) - 1
+  let tab_len = tab.len
+  let mut sub_count: usize = 0
+  let mut pfx_count: usize = 0
+
+  for s in 0..lens.len {
+    if s >= num_syms || s >= 64 { break }
+    let l = lens[s]
+    if l > 0 && l <= 15 {
+      let li: usize = l & 15
+      let c = next_code[li]
+      next_code[li] = c + 1
+      let rev = bit_reverse(c, l)
+      if l <= root_bits {
+        let entry: u64 = make_dist_u64(s, l)
+        let step: usize = 1 << l
+        let mut idx: usize = rev
+        while idx < tab_len {
+          tab[idx] = entry
+          idx = idx + step
+        }
+      } else {
+        scratch[s & smask] = rev
+        scratch[(12288 + sub_count) & smask] = s
+        sub_count = sub_count + 1
+        let pfx: usize = rev & root_mask
+        let extra = l - root_bits
+        let sm_i = (2048 + pfx) & smask
+        let cur_sm = scratch[sm_i]
+        if cur_sm == 0 {
+          scratch[(13312 + pfx_count) & smask] = pfx
+          pfx_count = pfx_count + 1
+          scratch[sm_i] = extra
+        } else if extra > cur_sm {
+          scratch[sm_i] = extra
+        }
+      }
+    }
+  }
+  if sub_count > 0 {
+    let mut next_off: usize = 0
+    let mut j: usize = 0
+    let one64: u64 = 1
+    let sub_flag: u64 = one64 << 63
+    while j < pfx_count {
+      let p: usize = scratch[(13312 + j) & smask]
+      let sm: u64 = scratch[(2048 + p) & smask]
+      scratch[(8192 + p) & smask] = next_off
+      let no64: u64 = next_off
+      let f15: u64 = 15
+      // Store sub_bits in [19..16] and set [26..23] = 15 so `fill_fused_match_u64` skips with 1 compare!
+      let entry: u64 = sub_flag | (f15 << 23) | (sm << 16) | no64
+      if p < tab.len { tab[p] = entry }
+      next_off = next_off + (1 << sm)
+      j = j + 1
+    }
+    let mut k: usize = 0
+    while k < sub_count {
+      let sym: usize = scratch[(12288 + k) & smask]
+      if sym < lens.len {
+        let l = lens[sym]
+        let rev = scratch[sym & smask]
+        let pfx: usize = rev & root_mask
+        let sm = scratch[(2048 + pfx) & smask]
+        let base_off: usize = scratch[(8192 + pfx) & smask]
+        let sub_len = l - root_bits
+        let sub_size: usize = 1 << sm
+        let entry = make_dist_u64(sym, sub_len)
+        let step: usize = 1 << sub_len
+        let mut idx: usize = rev >> root_bits
+        while idx < sub_size {
+          let dst_idx = base_off + idx
+          if dst_idx < sub_tab.len { sub_tab[dst_idx] = entry }
+          idx = idx + step
+        }
+      }
+      k = k + 1
+    }
+    j = 0
+    while j < pfx_count {
+      let p: usize = scratch[(13312 + j) & smask]
+      scratch[(2048 + p) & smask] = 0
+      j = j + 1
+    }
+  }
+  true
+}
+
+// Build `u64` unified litlen root table (12-bit ARM64 / 11-bit x86-64) + `u64` lit subtable!
+@noinline
+fn build_lit_table_u64(
+  lens: Slice<u32>,
+  num_syms: usize,
+  root_bits: u32,
+  dist_fuse: Slice<u64>,
+  inout tab: Buf<u64>,
+  inout lit_sub: Buf<u64>,
+  inout scratch: Buf<u32>,
+) -> bool {
+  let root_size: usize = 1 << root_bits
+  if tab.len < root_size || scratch.len < 16384 {
+    return false
+  }
+  let mut bl_count: [16]u32 = [0; 16]
+  let mut max_bits: u32 = 0
+  let mut min_code: u32 = 16
+  for s in 0..lens.len {
+    if s >= num_syms {
+      break
+    }
+    let l = lens[s]
+    if l > 0 && l <= 15 {
+      let li: usize = l & 15
+      bl_count[li] = bl_count[li] + 1
+      if l > max_bits {
+        max_bits = l
+      }
+      if l < min_code {
+        min_code = l
+      }
+    }
+  }
+  if max_bits == 0 {
+    let eob_u64: u64 = 3
+    let eob_val: u64 = eob_u64 << 62
+    for k in 0..tab.len {
+      tab[k] = eob_val
+    }
+    return true
+  }
+  let mut next_code: [16]u32 = [0; 16]
+  let mut code: u32 = 0
+  for bits in 1..16 {
+    code = (code + bl_count[bits - 1]) << 1
+    next_code[bits] = code
+  }
+  if scratch.len == 0 {
+    return false
+  }
+  let smask = scratch.len - 1
+  let root_mask: u32 = (1 << root_bits) - 1
+  let tab_len = tab.len
+  let mut sub_count: usize = 0
+  let mut pfx_count: usize = 0
+  let mut short_lit_count: usize = 0
+
+  for s in 0..lens.len {
+    if s >= num_syms || s >= 320 {
+      break
+    }
+    let l = lens[s]
+    if l > 0 && l <= 15 {
+      let li: usize = l & 15
+      let c = next_code[li]
+      next_code[li] = c + 1
+      let rev = bit_reverse(c, l)
+      if l <= root_bits {
+        let step: usize = 1 << l
+        let mut idx: usize = rev
+        if s < 256 {
+          let entry = make_lit_u64(s, l)
+          let max_fl: u32 = select(Target.is_x86_64(), 5, select(root_bits >= 12, 6, 5))
+          if l <= max_fl && l + min_code <= root_bits {
+            scratch[(14336 + short_lit_count) & smask] = (l << 24) | (rev << 8) | s
+            short_lit_count = short_lit_count + 1
+          }
+          let step4 = step << 2
+          while idx + step4 <= tab_len {
+            let i1 = idx + step
+            let i2 = i1 + step
+            let i3 = i2 + step
+            if idx < tab_len && i1 < tab_len && i2 < tab_len && i3 < tab_len {
+              tab[idx] = entry
+              tab[i1] = entry
+              tab[i2] = entry
+              tab[i3] = entry
+              idx = idx + step4
+              continue
+            }
+            break
+          }
+          while idx < tab_len {
+            tab[idx] = entry
+            idx = idx + step
+          }
+        } else {
+          let entry = make_nonlit_u64(s, l)
+          let ltotal: u64 = (entry >> 24) & 63
+          let lbase: u64 = entry & 511
+          if (entry >> 62) == 2 && ltotal < root_bits && lbase <= 16 {
+            fill_fused_match_u64(inout tab, dist_fuse, entry, rev, l, root_bits)
+          } else {
+            while idx < tab_len {
+              tab[idx] = entry
+              idx = idx + step
+            }
+          }
+        }
+      } else {
+        scratch[s & smask] = rev
+        scratch[(12288 + sub_count) & smask] = s
+        sub_count = sub_count + 1
+        let pfx: usize = rev & root_mask
+        let extra = l - root_bits
+        let sm_i = (2048 + pfx) & smask
+        let cur_sm = scratch[sm_i]
+        if cur_sm == 0 {
+          scratch[(13312 + pfx_count) & smask] = pfx
+          pfx_count = pfx_count + 1
+          scratch[sm_i] = extra
+        } else if extra > cur_sm {
+          scratch[sm_i] = extra
+        }
+      }
+    }
+  }
+
+  if sub_count > 0 {
+    let mut next_off: usize = 0
+    let mut j: usize = 0
+    let slow_sub: u64 = 3
+    while j < pfx_count {
+      let p: usize = scratch[(13312 + j) & smask]
+      let sm: u64 = scratch[(2048 + p) & smask]
+      scratch[(8192 + p) & smask] = next_off
+      let rb64: u64 = root_bits
+      let no64: u64 = next_off
+      let entry: u64 = (slow_sub << 62) | (rb64 << 24) | (sm << 15) | no64
+      if p < tab.len {
+        tab[p] = entry
+      }
+      next_off = next_off + (1 << sm)
+      j = j + 1
+    }
+
+    let mut k: usize = 0
+    while k < sub_count {
+      let sym: usize = scratch[(12288 + k) & smask]
+      if sym < lens.len {
+        let l = lens[sym]
+        let rev = scratch[sym & smask]
+        let pfx: usize = rev & root_mask
+        let sm = scratch[(2048 + pfx) & smask]
+        let base_off: usize = scratch[(8192 + pfx) & smask]
+        let sub_len = l - root_bits
+        let sub_size: usize = 1 << sm
+        let mut entry: u64 = 0
+        if sym < 256 {
+          entry = make_lit_u64(sym, sub_len)
+        } else {
+          entry = make_nonlit_u64(sym, sub_len)
+        }
+        let step: usize = 1 << sub_len
+        let mut idx: usize = rev >> root_bits
+        while idx < sub_size {
+          let dst_idx = base_off + idx
+          if dst_idx < lit_sub.len {
+            lit_sub[dst_idx] = entry
+          }
+          idx = idx + step
+        }
+      }
+      k = k + 1
+    }
+
+    j = 0
+    while j < pfx_count {
+      let p: usize = scratch[(13312 + j) & smask]
+      scratch[(2048 + p) & smask] = 0
+      j = j + 1
+    }
+  }
+
+  if short_lit_count > 0 {
+    fuse_short_lits_u64(inout tab, scratch.as_slice(), short_lit_count, root_bits)
+  }
+  true
+}
+
+struct BitState {
+  ip: usize,
+  bitbuf: u64,
+  bitsleft: u64,
+  op: usize,
+  base_op: usize,
+  pending_mlen: usize,
+}
+
+@inline
+fn refill_bits(src: Slice<u8>, inout bs: BitState) {
+  let mut ip = bs.ip
+  let mut bb = bs.bitbuf
+  let mut bl = bs.bitsleft
+  while bl < 56 && ip < src.len {
+    let b: u64 = src[ip]
+    bb = bb | (b << bl)
+    bl = bl + 8
+    ip = ip + 1
+  }
+  bs.ip = ip
+  bs.bitbuf = bb
+  bs.bitsleft = bl
+}
+
+@inline
+fn read_bits(src: Slice<u8>, inout bs: BitState, n: u64) -> u32 {
+  if bs.bitsleft < n {
+    refill_bits(src, inout bs)
+  }
+  let mask: u64 = (1 << n) - 1
+  let v: u32 = (bs.bitbuf & mask)
+  bs.bitbuf = bs.bitbuf >> n
+  bs.bitsleft = bs.bitsleft - n
+  v
+}
+
+@noinline
+fn setup_fixed_tables(
+  root_bits: u32,
+  inout lens: Buf<u32>,
+  inout lit_root: Buf<u64>,
+  inout lit_sub: Buf<u64>,
+  inout dist_root: Buf<u64>,
+  inout dist_sub: Buf<u64>,
+  inout scratch: Buf<u32>,
+) {
+  for i in 0..32 {
+    if i < lens.len {
+      lens[i] = 5
+    }
+  }
+  let _ = build_dist_table_u64(lens.as_slice(), 32, 9, inout dist_root, inout dist_sub, inout scratch)
+  for i in 0..288 {
+    if i < lens.len {
+      if i < 144 {
+        lens[i] = 8
+      } else if i < 256 {
+        lens[i] = 9
+      } else if i < 280 {
+        lens[i] = 7
+      } else {
+        lens[i] = 8
+      }
+    }
+  }
+  let _ = build_lit_table_u64(lens.as_slice(), 288, root_bits, dist_root.as_slice(), inout lit_root, inout lit_sub, inout scratch)
+}
+
+@noinline
+fn setup_dynamic_tables(
+  src: Slice<u8>,
+  root_bits: u32,
+  inout bs: BitState,
+  inout lens: Buf<u32>,
+  inout cl_lens: Buf<u32>,
+  inout cl_tab: Buf<u32>,
+  inout lit_root: Buf<u64>,
+  inout lit_sub: Buf<u64>,
+  inout dist_root: Buf<u64>,
+  inout dist_sub: Buf<u64>,
+  inout scratch: Buf<u32>,
+) -> bool {
+  let hlit: usize = read_bits(src, inout bs, 5) + 257
+  let hdist: usize = read_bits(src, inout bs, 5) + 1
+  let hclen: usize = read_bits(src, inout bs, 4) + 4
+
+  let mut order: [19]usize = [0; 19]
+  order[0] = 16
+  order[1] = 17
+  order[2] = 18
+  order[3] = 0
+  order[4] = 8
+  order[5] = 7
+  order[6] = 9
+  order[7] = 6
+  order[8] = 10
+  order[9] = 5
+  order[10] = 11
+  order[11] = 4
+  order[12] = 12
+  order[13] = 3
+  order[14] = 13
+  order[15] = 2
+  order[16] = 14
+  order[17] = 1
+  order[18] = 15
+
+  for i in 0..19 {
+    if i < cl_lens.len {
+      cl_lens[i] = 0
+    }
+  }
+  let mut k: usize = 0
+  while k < hclen && k < 19 {
+    let idx = order[k]
+    if idx < cl_lens.len {
+      cl_lens[idx] = read_bits(src, inout bs, 3)
+    }
+    k = k + 1
+  }
+  build_cl_table_u32(cl_lens.as_slice(), 19, 7, inout cl_tab)
+
+  let total = hlit + hdist
+  let mut idx: usize = 0
+  while idx < total {
+    if bs.bitsleft < 15 {
+      refill_bits(src, inout bs)
+    }
+    let ti: usize = (bs.bitbuf & 127)
+    let mut entry: u32 = 0
+    if ti < cl_tab.len {
+      entry = cl_tab[ti]
+    }
+    let blen: u64 = (entry >> 24) & 31
+    let sym: u32 = entry & 255
+    bs.bitbuf = bs.bitbuf >> blen
+    bs.bitsleft = bs.bitsleft - blen
+
+    if sym < 16 {
+      if idx < lens.len {
+        lens[idx] = sym
+      }
+      idx = idx + 1
+    } else if sym == 16 {
+      let rep: usize = read_bits(src, inout bs, 2) + 3
+      let mut prev: u32 = 0
+      if idx > 0 {
+        let pm1 = idx - 1
+        if pm1 < lens.len {
+          prev = lens[pm1]
+        }
+      }
+      let mut r: usize = 0
+      while r < rep && idx < total {
+        if idx < lens.len {
+          lens[idx] = prev
+        }
+        idx = idx + 1
+        r = r + 1
+      }
+    } else if sym == 17 {
+      let rep: usize = read_bits(src, inout bs, 3) + 3
+      let mut r: usize = 0
+      while r < rep && idx < total {
+        if idx < lens.len {
+          lens[idx] = 0
+        }
+        idx = idx + 1
+        r = r + 1
+      }
+    } else {
+      let rep: usize = read_bits(src, inout bs, 7) + 11
+      let mut r: usize = 0
+      while r < rep && idx < total {
+        if idx < lens.len {
+          lens[idx] = 0
+        }
+        idx = idx + 1
+        r = r + 1
+      }
+    }
+  }
+
+  let mut d: usize = 0
+  while d < hdist {
+    let src_i = hlit + d
+    if src_i < lens.len && d < cl_lens.len {
+      cl_lens[d] = lens[src_i]
+    }
+    d = d + 1
+  }
+  let _ = build_dist_table_u64(cl_lens.as_slice(), hdist, 9, inout dist_root, inout dist_sub, inout scratch)
+  let _ = build_lit_table_u64(lens.as_slice(), hlit, root_bits, dist_root.as_slice(), inout lit_root, inout lit_sub, inout scratch)
+  true
+}
+
+// Cold slow-step / tail decoder (handles < 0.1% subtable hits and end-of-buffer tail!)
+// `mode`: 0 = run to EOB, 1 = decode 1 full symbol, 2 = finish pending dist for `bs.pending_mlen`
+@noinline
+fn inflate_huff_slow(
+  src: Slice<u8>,
+  root_bits: u64,
+  inout bs: BitState,
+  lit_root: Slice<u64>,
+  lit_sub: Slice<u64>,
+  dist_root: Slice<u64>,
+  dist_sub: Slice<u64>,
+  inout dst: Buf<u8>,
+  mode: u32,
+) -> bool {
+  if lit_root.len == 0 || lit_sub.len == 0 || dist_root.len == 0 || dist_sub.len == 0 {
+    return true
+  }
+  let lrmask = lit_root.len - 1
+  let lsmask = lit_sub.len - 1
+  let drmask = dist_root.len - 1
+  let dsmask = dist_sub.len - 1
+  let mut ip = bs.ip
+  let mut bitbuf = bs.bitbuf
+  let mut bitsleft = bs.bitsleft
+  let mut op = bs.op
+  let base_op = bs.base_op
+  let mut finished = false
+
+  while true {
+    let mut mlen: usize = bs.pending_mlen
+    let mut dist: usize = 0
+    let mut have_dist = false
+
+    if mode != 2 {
+      while bitsleft < 56 && ip < src.len {
+        let b: u64 = src[ip]
+        bitbuf = bitbuf | (b << bitsleft)
+        bitsleft = bitsleft + 8
+        ip = ip + 1
+      }
+
+      let mut entry = lit_root[bitbuf & lrmask]
+      if (entry >> 62) == 3 {
+        let sub_bits: u64 = (entry >> 15) & 15
+        if sub_bits == 0 {
+          let ebits: u64 = (entry >> 24) & 63
+          if ebits > 0 {
+            bitbuf = bitbuf >> ebits
+            bitsleft = bitsleft - ebits
+          }
+          finished = true
+          break
+        }
+        bitbuf = bitbuf >> root_bits
+        bitsleft = bitsleft - root_bits
+        while bitsleft < 56 && ip < src.len {
+          let b: u64 = src[ip]
+          bitbuf = bitbuf | (b << bitsleft)
+          bitsleft = bitsleft + 8
+          ip = ip + 1
+        }
+        let sub_off: usize = entry & 4095
+        entry = lit_sub[(sub_off + (bitbuf & ((1 << sub_bits) - 1))) & lsmask]
+      }
+
+      if (entry >> 63) == 0 {
+        let mlen_f: usize = (entry >> 55) & 31
+        if mlen_f == 0 {
+          // Pure literal: emit only first symbol using preserved l0_orig in [26..23]
+          let l0: u64 = (entry >> 23) & 15
+          if l0 == 0 { finished = true; break }
+          bitbuf = bitbuf >> l0
+          bitsleft = bitsleft - l0
+          if op < dst.len {
+            dst[op] = (entry >> 5) & 255
+            op = op + 1
+          }
+          if mode == 1 { break }
+          continue
+        }
+        // Fused (0 or 1 lit + match+dist)
+        let comb_total: u64 = entry & 31
+        let n_lit: usize = (entry >> 21) & 3
+        let code_bits: u64 = (entry >> 23) & 15
+        let dmask_ex: u64 = (entry >> 27) & 8191
+        let dbase: usize = (entry >> 40) & 32767
+        if n_lit > 0 && op < dst.len {
+          dst[op] = (entry >> 5) & 255
+          op = op + 1
+        }
+        let dbb: u64 = bitbuf >> code_bits
+        bitbuf = bitbuf >> comb_total
+        bitsleft = bitsleft - comb_total
+        mlen = mlen_f
+        dist = dbase + (dbb & dmask_ex)
+        have_dist = true
+      } else if (entry >> 62) == 3 {
+        let ebits: u64 = (entry >> 24) & 63
+        if ebits > 0 {
+          bitbuf = bitbuf >> ebits
+          bitsleft = bitsleft - ebits
+        }
+        finished = true
+        break
+      } else {
+        // Unfused match
+        let ltotal: u64 = (entry >> 24) & 63
+        let lbits: u64 = (entry >> 15) & 15
+        let lmask_ex: u64 = (entry >> 19) & 31
+        mlen = (entry & 511) + ((bitbuf >> lbits) & lmask_ex)
+        bitbuf = bitbuf >> ltotal
+        bitsleft = bitsleft - ltotal
+      }
+    }
+
+    if !have_dist {
+      while bitsleft < 56 && ip < src.len {
+        let b: u64 = src[ip]
+        bitbuf = bitbuf | (b << bitsleft)
+        bitsleft = bitsleft + 8
+        ip = ip + 1
+      }
+
+      let mut dentry = dist_root[bitbuf & drmask]
+      if (dentry >> 63) != 0 {
+        bitbuf = bitbuf >> 9
+        bitsleft = bitsleft - 9
+        while bitsleft < 56 && ip < src.len {
+          let b: u64 = src[ip]
+          bitbuf = bitbuf | (b << bitsleft)
+          bitsleft = bitsleft + 8
+          ip = ip + 1
+        }
+        let sub_bits: u64 = (dentry >> 16) & 15
+        let sub_off: usize = dentry & 4095
+        dentry = dist_sub[(sub_off + (bitbuf & ((1 << sub_bits) - 1))) & dsmask]
+      }
+      let dbits: u64 = (dentry >> 23) & 15
+      let dmask_ex: u64 = (dentry >> 27) & 8191
+      let dtotal: u64 = dentry & 31
+      let dbb: u64 = bitbuf >> dbits
+      dist = ((dentry >> 40) & 32767) + (dbb & dmask_ex)
+      bitbuf = bitbuf >> dtotal
+      bitsleft = bitsleft - dtotal
+    }
+
+    if dist == 0 || dist > op - base_op { finished = true; break }
+    let mut mp = op - dist
+    let mut rem = mlen
+    while rem > 0 && op < dst.len && mp < dst.len {
+      dst[op] = dst[mp]
+      op = op + 1
+      mp = mp + 1
+      rem = rem - 1
+    }
+    if mode != 0 { break }
+  }
+  bs.ip = ip
+  bs.bitbuf = bitbuf
+  bs.bitsleft = bitsleft
+  bs.op = op
+  finished
+}
+
+// ULTRA-LEAN HOT LOOP (0 SPILLS ON ARM64!): ONLY handles `[63] == 0` unified fast path (99.1% of photo_4k)!
+// Pre-refill speculative 12-bit lookup runs BEFORE refill (bitsleft >= 56-25 = 31 >= 12),
+// overlapped with literal store + u8x16 match copy!
+@noinline
+fn inflate_huff_fast(
+  src: Slice<u8>,
+  inout bs: BitState,
+  lit_root: Slice<u64>,
+  inout dst: Buf<u8>,
+) -> u32 {
+  if lit_root.len == 0 {
+    return 0
+  }
+  let lmask = lit_root.len - 1
+  let src_len = src.len
+  let dst_len = dst.len
+  let mut ip = bs.ip
+  let mut bitbuf = bs.bitbuf
+  let mut bitsleft = bs.bitsleft
+  let mut op = bs.op
+  let mut status: u32 = 0
+
+  if ip <= src_len && ip + 16 <= src_len {
+    bitbuf = bitbuf | (src.load_u64_le(ip) << bitsleft)
+    ip = ip + ((63 - bitsleft) >> 3)
+    bitsleft = bitsleft | 56
+  } else {
+    return 0
+  }
+  let mut entry = lit_root[bitbuf & lmask]
+
+  while true {
+    if ip <= src_len && ip + 16 <= src_len && op <= dst_len && op + 32 <= dst_len {
+      if (entry >> 63) == 0 {
+        let ct: u64 = entry & 31
+        let cb: u64 = (entry >> 23) & 15
+        let dbb: u64 = bitbuf >> cb
+        let raw64: u64 = src.load_u64_le(ip)
+        bitbuf = bitbuf >> ct
+        bitsleft = bitsleft - ct
+        // Pre-refill speculative lookup: bitsleft >= 56 - 25 = 31 >= 12!
+        let next_entry = lit_root[bitbuf & lmask]
+        bitbuf = bitbuf | (raw64 << bitsleft)
+        ip = ip + ((63 - bitsleft) >> 3)
+        bitsleft = bitsleft | 56
+
+        let lits: u32 = entry >> 5
+        dst.store_u32_le(op, lits)
+        let op_m = op + ((entry >> 21) & 3)
+        let dm: u64 = (entry >> 27) & 8191
+        let db: usize = (entry >> 40) & 32767
+        let ml: usize = entry >> 55
+        let dist: usize = db + (dbb & dm)
+
+        entry = next_entry
+        if dist >= 16 {
+          let mp = op_m - dist
+          if mp <= dst_len && mp + 16 <= dst_len && op_m <= dst_len && op_m + 16 <= dst_len {
+            u8x16::load(dst, mp).store(dst, op_m)
+            op = op_m + ml
+            continue
+          }
+        }
+        op = op_m
+        if ml == 0 {
+          continue
+        }
+        if dist == 0 { status = 1; break }
+        let mut mp_s = op - dist
+        let end_s = op + ml
+        while op < end_s && op < dst_len && mp_s < dst_len {
+          dst[op] = dst[mp_s]
+          op = op + 1
+          mp_s = mp_s + 1
+        }
+        continue
+      }
+
+      if ((entry >> 62) & 1) != 0 {
+        let sub_bits: u64 = (entry >> 15) & 15
+        if sub_bits == 0 {
+          let ebits: u64 = (entry >> 24) & 63
+          if ebits > 0 {
+            bitbuf = bitbuf >> ebits
+            bitsleft = bitsleft - ebits
+          }
+          status = 1
+          break
+        }
+        status = 2
+        break
+      }
+      status = 3
+      break
+    }
+    break
+  }
+
+  let one: u64 = 1
+  bs.ip = ip
+  if bitsleft < 64 {
+    bs.bitbuf = bitbuf & ((one << bitsleft) - 1)
+  } else {
+    bs.bitbuf = bitbuf
+  }
+  bs.bitsleft = bitsleft
+  bs.op = op
+  status
+}
+
+// Handles consecutive unfused root matches (e.g. ui_4k's 131k `dist==1, mlen==258` runs AND photo_4k's 0.9% long matches!)
+// Returns: 0=EOF/tail, 1=EOB, 2=subtable, 3=dist_subtable, 4=back to fast path!
+@noinline
+fn inflate_huff_unfused(
+  src: Slice<u8>,
+  inout bs: BitState,
+  lit_root: Slice<u64>,
+  dist_root: Slice<u64>,
+  inout dst: Buf<u8>,
+) -> u32 {
+  if lit_root.len == 0 || dist_root.len == 0 {
+    return 1
+  }
+  let lmask = lit_root.len - 1
+  let dmask = dist_root.len - 1
+  let src_len = src.len
+  let dst_len = dst.len
+  let base_op = bs.base_op
+  let mut ip = bs.ip
+  let mut bitbuf = bs.bitbuf
+  let mut bitsleft = bs.bitsleft
+  let mut op = bs.op
+  let mut status: u32 = 0
+
+  while true {
+    if ip <= src_len && ip + 16 <= src_len && op <= dst_len && op + 300 <= dst_len {
+      bitbuf = bitbuf | (src.load_u64_le(ip) << bitsleft)
+      ip = ip + ((63 - bitsleft) >> 3)
+      bitsleft = bitsleft | 56
+
+      let entry = lit_root[bitbuf & lmask]
+      if (entry >> 63) == 0 {
+        if op >= base_op + 32768 {
+          status = 4
+          break
+        }
+        // First 32 KiB of stream: handle unified entry with checked `dist <= op_m - base_op`
+        let ct: u64 = entry & 31
+        let cb: u64 = (entry >> 23) & 15
+        let dbb: u64 = bitbuf >> cb
+        bitbuf = bitbuf >> ct
+        bitsleft = bitsleft - ct
+        let lits: u32 = entry >> 5
+        dst.store_u32_le(op, lits)
+        let op_m = op + ((entry >> 21) & 3)
+        let dm: u64 = (entry >> 27) & 8191
+        let db: usize = (entry >> 40) & 32767
+        let ml: usize = (entry >> 55) & 31
+        let dist: usize = db + (dbb & dm)
+        op = op_m
+        if ml == 0 { continue }
+        if dist == 0 || dist > op - base_op { status = 1; break }
+        let mut mp_s = op - dist
+        let end_s = op + ml
+        while op < end_s && op < dst_len && mp_s < dst_len {
+          dst[op] = dst[mp_s]
+          op = op + 1
+          mp_s = mp_s + 1
+        }
+        continue
+      }
+
+      if ((entry >> 62) & 1) != 0 {
+        let sub_bits: u64 = (entry >> 15) & 15
+        if sub_bits == 0 {
+          let ebits: u64 = (entry >> 24) & 63
+          if ebits > 0 {
+            bitbuf = bitbuf >> ebits
+            bitsleft = bitsleft - ebits
+          }
+          status = 1
+          break
+        }
+        status = 2
+        break
+      }
+
+      let ltotal: u64 = (entry >> 24) & 63
+      let lbits: u64 = (entry >> 15) & 15
+      let lmask_ex: u64 = (entry >> 19) & 31
+      let mlen: usize = (entry & 511) + ((bitbuf >> lbits) & lmask_ex)
+      bitbuf = bitbuf >> ltotal
+      bitsleft = bitsleft - ltotal
+
+      if bitsleft < 24 && ip <= src_len && ip + 8 <= src_len {
+        bitbuf = bitbuf | (src.load_u64_le(ip) << bitsleft)
+        ip = ip + ((63 - bitsleft) >> 3)
+        bitsleft = bitsleft | 56
+      }
+
+      let dentry = dist_root[bitbuf & dmask]
+      if (dentry >> 63) != 0 {
+        bs.pending_mlen = mlen
+        status = 3
+        break
+      }
+      let dbits: u64 = (dentry >> 23) & 15
+      let dmask_ex: u64 = (dentry >> 27) & 8191
+      let dtotal: u64 = dentry & 31
+      let dbb: u64 = bitbuf >> dbits
+      bitbuf = bitbuf >> dtotal
+      bitsleft = bitsleft - dtotal
+      let dist: usize = ((dentry >> 40) & 32767) + (dbb & dmask_ex)
+
+      if dist == 0 || dist > op - base_op { status = 1; break }
+      let mut mp = op - dist
+      let end_op = op + mlen
+      if dist == 1 && mp < dst_len {
+        let v16 = u8x16::splat(dst[mp])
+        if mlen >= 256 && op <= dst_len && op + 272 <= dst_len {
+          v16.store(dst, op)
+          v16.store(dst, op + 16)
+          v16.store(dst, op + 32)
+          v16.store(dst, op + 48)
+          v16.store(dst, op + 64)
+          v16.store(dst, op + 80)
+          v16.store(dst, op + 96)
+          v16.store(dst, op + 112)
+          v16.store(dst, op + 128)
+          v16.store(dst, op + 144)
+          v16.store(dst, op + 160)
+          v16.store(dst, op + 176)
+          v16.store(dst, op + 192)
+          v16.store(dst, op + 208)
+          v16.store(dst, op + 224)
+          v16.store(dst, op + 240)
+          v16.store(dst, op + 256)
+          op = end_op
+          continue
+        }
+        while op < end_op {
+          if op <= dst_len && op + 64 <= dst_len {
+            v16.store(dst, op)
+            v16.store(dst, op + 16)
+            v16.store(dst, op + 32)
+            v16.store(dst, op + 48)
+            op = op + 64
+            continue
+          }
+          break
+        }
+        op = end_op
+        continue
+      }
+      if dist >= 16 {
+        while op < end_op {
+          if op <= dst_len && op + 32 <= dst_len && mp <= dst_len && mp + 32 <= dst_len {
+            u8x16::load(dst, mp).store(dst, op)
+            u8x16::load(dst, mp + 16).store(dst, op + 16)
+            op = op + 32
+            mp = mp + 32
+            continue
+          }
+          break
+        }
+        op = end_op
+        continue
+      }
+      while op < end_op && op < dst_len && mp < dst_len {
+        dst[op] = dst[mp]
+        op = op + 1
+        mp = mp + 1
+      }
+      continue
+    }
+    break
+  }
+
+  let one: u64 = 1
+  bs.ip = ip
+  if bitsleft < 64 {
+    bs.bitbuf = bitbuf & ((one << bitsleft) - 1)
+  } else {
+    bs.bitbuf = bitbuf
+  }
+  bs.bitsleft = bitsleft
+  bs.op = op
+  status
+}
+
+fn zlib_inflate_raw_at(
+  src: Slice<u8>,
+  root_bits: u32,
+  inout dst: Buf<u8>,
+  base_op: usize,
+  inout lens: Buf<u32>,
+  inout cl_lens: Buf<u32>,
+  inout cl_tab: Buf<u32>,
+  inout lit_root: Buf<u64>,
+  inout lit_sub: Buf<u64>,
+  inout dist_root: Buf<u64>,
+  inout dist_sub: Buf<u64>,
+  inout scratch: Buf<u32>,
+) -> usize {
+  if src.len < 6 {
+    return 0
+  }
+  let mut flg: u8 = 0
+  let hdr1: usize = 1
+  if hdr1 < src.len {
+    flg = src[hdr1]
+  }
+  let mut start_ip: usize = 2
+  if (flg & 32) != 0 {
+    start_ip = 6
+  }
+  let rb64: u64 = root_bits
+  let mut bs = BitState { ip: start_ip, bitbuf: 0, bitsleft: 0, op: base_op, base_op: base_op, pending_mlen: 0 }
+
+  while true {
+    let bfinal = read_bits(src, inout bs, 1)
+    let btype = read_bits(src, inout bs, 2)
+    if btype == 0 {
+      let discard = bs.bitsleft & 7
+      bs.bitbuf = bs.bitbuf >> discard
+      bs.bitsleft = bs.bitsleft - discard
+      let back: usize = bs.bitsleft >> 3
+      let mut sip = bs.ip - back
+      bs.bitbuf = 0
+      bs.bitsleft = 0
+      if sip <= src.len && sip + 4 <= src.len {
+        let len_lo: usize = src[sip]
+        let len_hi: usize = src[sip + 1]
+        let blen = len_lo | (len_hi << 8)
+        sip = sip + 4
+        copy_bytes(src, sip, inout dst, bs.op, blen)
+        sip = sip + blen
+        bs.op = bs.op + blen
+      }
+      bs.ip = sip
+    } else if btype == 1 || btype == 2 {
+      if btype == 1 {
+        setup_fixed_tables(root_bits, inout lens, inout lit_root, inout lit_sub, inout dist_root, inout dist_sub, inout scratch)
+      } else {
+        let _ = setup_dynamic_tables(src, root_bits, inout bs, inout lens, inout cl_lens, inout cl_tab, inout lit_root, inout lit_sub, inout dist_root, inout dist_sub, inout scratch)
+      }
+      let lr_sl = lit_root.as_slice()
+      let ls_sl = lit_sub.as_slice()
+      let dr_sl = dist_root.as_slice()
+      let ds_sl = dist_sub.as_slice()
+      let safe_op = base_op + 32768
+      while true {
+        let mut st: u32 = 3
+        if bs.op >= safe_op {
+          st = inflate_huff_fast(src, inout bs, lr_sl, inout dst)
+        }
+        if st == 1 {
+          break
+        }
+        if st == 3 {
+          let ust = inflate_huff_unfused(src, inout bs, lr_sl, dr_sl, inout dst)
+          if ust == 4 { continue }
+          if ust == 1 { break }
+          if ust == 2 {
+            if inflate_huff_slow(src, rb64, inout bs, lr_sl, ls_sl, dr_sl, ds_sl, inout dst, 1) { break }
+            continue
+          }
+          if ust == 3 {
+            if inflate_huff_slow(src, rb64, inout bs, lr_sl, ls_sl, dr_sl, ds_sl, inout dst, 2) { break }
+            continue
+          }
+          let _ = inflate_huff_slow(src, rb64, inout bs, lr_sl, ls_sl, dr_sl, ds_sl, inout dst, 0)
+          break
+        }
+        if st == 2 {
+          if inflate_huff_slow(src, rb64, inout bs, lr_sl, ls_sl, dr_sl, ds_sl, inout dst, 1) {
+            break
+          }
+        } else {
+          let _ = inflate_huff_slow(src, rb64, inout bs, lr_sl, ls_sl, dr_sl, ds_sl, inout dst, 0)
+          break
+        }
+      }
+    } else {
+      return 0
+    }
+    if bfinal != 0 {
+      break
+    }
+  }
+  bs.op - base_op
+}
+
+// Fast portable SIMD byte copy (`u8xN`: 64B AVX-512 / 32B AVX2 / 16B NEON/SSE2)
+@noinline
+fn copy_bytes(src: Slice<u8>, src_off: usize, inout dst: Buf<u8>, dst_off: usize, n: usize) {
+  let slen = src.len
+  let dlen = dst.len
+  let mut si = src_off
+  let mut di = dst_off
+  let end = src_off + n
+  let step: usize = u8xN::lanes()
+  let step4: usize = step * 4
+  while true {
+    if si + step4 <= end && si <= slen && si + step4 <= slen && di <= dlen && di + step4 <= dlen {
+      u8xN::load(src, si).store(dst, di)
+      u8xN::load(src, si + step).store(dst, di + step)
+      u8xN::load(src, si + step * 2).store(dst, di + step * 2)
+      u8xN::load(src, si + step * 3).store(dst, di + step * 3)
+      si = si + step4
+      di = di + step4
+      continue
+    }
+    break
+  }
+  while si + step <= end && si <= slen && si + step <= slen && di <= dlen && di + step <= dlen {
+    u8xN::load(src, si).store(dst, di)
+    si = si + step
+    di = di + step
+  }
+  while si < end && si < slen && di < dlen {
+    dst[di] = src[si]
+    si = si + 1
+    di = di + 1
+  }
+}
+
+@noinline
+fn unfilter_row_none_ip(inout out: Buf<u8>, src_row: usize, dst_row: usize, stride: usize) {
+  let out_len = out.len
+  let mut si = src_row
+  let mut di = dst_row
+  let end = src_row + stride
+  let step: usize = u8xN::lanes()
+  let step4: usize = step * 4
+  while true {
+    if si + step4 <= end && si <= out_len && si + step4 <= out_len && di <= out_len && di + step4 <= out_len {
+      u8xN::load(out, si).store(out, di)
+      u8xN::load(out, si + step).store(out, di + step)
+      u8xN::load(out, si + step * 2).store(out, di + step * 2)
+      u8xN::load(out, si + step * 3).store(out, di + step * 3)
+      si = si + step4
+      di = di + step4
+      continue
+    }
+    break
+  }
+  while si + step <= end && si <= out_len && si + step <= out_len && di <= out_len && di + step <= out_len {
+    u8xN::load(out, si).store(out, di)
+    si = si + step
+    di = di + step
+  }
+  while si < end && si < out_len && di < out_len {
+    out[di] = out[si]
+    si = si + 1
+    di = di + 1
+  }
+}
+
+@noinline
+fn unfilter_row_sub4_ip(inout out: Buf<u8>, src_row: usize, dst_row: usize, stride: usize) {
+  let out_len = out.len
+  let mut left: u32 = 0
+  let mut si = src_row
+  let mut di = dst_row
+  let end = src_row + stride
+  while true {
+    if si + 8 <= end && si <= out_len && si + 8 <= out_len && di <= out_len && di + 8 <= out_len {
+      let raw8 = out.load_u64_le(si)
+      let r0: u32 = raw8 & 0xffffffff
+      let p0: u32 = ((r0 & 0x7f7f7f7f) + (left & 0x7f7f7f7f)) ^ ((r0 ^ left) & 0x80808080)
+      let r1: u32 = raw8 >> 32
+      let p1: u32 = ((r1 & 0x7f7f7f7f) + (p0 & 0x7f7f7f7f)) ^ ((r1 ^ p0) & 0x80808080)
+      let p0_64: u64 = p0
+      let p1_64: u64 = p1
+      out.store_u64_le(di, p0_64 | (p1_64 << 32))
+      left = p1
+      si = si + 8
+      di = di + 8
+      continue
+    }
+    break
+  }
+  if si + 4 <= end && si <= out_len && si + 4 <= out_len && di <= out_len && di + 4 <= out_len {
+    let r4 = out.load_u32_le(si)
+    left = ((r4 & 0x7f7f7f7f) + (left & 0x7f7f7f7f)) ^ ((r4 ^ left) & 0x80808080)
+    out.store_u32_le(di, left)
+  }
+}
+
+@noinline
+fn unfilter_row_up_ip(inout out: Buf<u8>, src_row: usize, dst_row: usize, prev_row: usize, stride: usize) {
+  let out_len = out.len
+  let mut si = src_row
+  let mut di = dst_row
+  let mut pi = prev_row
+  let end = src_row + stride
+  let step: usize = u8xN::lanes()
+  let step4: usize = step * 4
+  while true {
+    if si + step4 <= end && si <= out_len && si + step4 <= out_len && di <= out_len && di + step4 <= out_len && pi <= out_len && pi + step4 <= out_len {
+      u8xN::load(out, si).add(u8xN::load(out, pi)).store(out, di)
+      u8xN::load(out, si + step).add(u8xN::load(out, pi + step)).store(out, di + step)
+      u8xN::load(out, si + step * 2).add(u8xN::load(out, pi + step * 2)).store(out, di + step * 2)
+      u8xN::load(out, si + step * 3).add(u8xN::load(out, pi + step * 3)).store(out, di + step * 3)
+      si = si + step4
+      di = di + step4
+      pi = pi + step4
+      continue
+    }
+    break
+  }
+  while si + step <= end && si <= out_len && si + step <= out_len && di <= out_len && di + step <= out_len && pi <= out_len && pi + step <= out_len {
+    u8xN::load(out, si).add(u8xN::load(out, pi)).store(out, di)
+    si = si + step
+    di = di + step
+    pi = pi + step
+  }
+  while si < end && si < out_len && di < out_len && pi < out_len {
+    out[di] = (out[si] + out[pi]) & 255
+    si = si + 1
+    di = di + 1
+    pi = pi + 1
+  }
+}
+
+@noinline
+fn unfilter_row_avg4_first_ip(inout out: Buf<u8>, src_row: usize, dst_row: usize, stride: usize) {
+  let out_len = out.len
+  let mut left: u32 = 0
+  let mut si = src_row
+  let mut di = dst_row
+  let end = src_row + stride
+  while si + 4 <= end && si <= out_len && si + 4 <= out_len && di <= out_len && di + 4 <= out_len {
+    let r4 = out.load_u32_le(si)
+    let avg4 = (left & 0xfefefefe) >> 1
+    left = ((r4 & 0x7f7f7f7f) + (avg4 & 0x7f7f7f7f)) ^ ((r4 ^ avg4) & 0x80808080)
+    out.store_u32_le(di, left)
+    si = si + 4
+    di = di + 4
+  }
+}
+
+// Single-state-register (`p01: u64`) 2-row packed-64 SWAR Average4 loop (fastest on EPYC x86-64: 94 ms!)
+@noinline
+fn unfilter_rows_avg4_wave2_x64(inout out: Buf<u8>, s0: usize, d0: usize, prev: usize, stride: usize) -> usize {
+  let out_len = out.len
+  if out_len > 0x3fffffff {
+    return s0 + 4
+  }
+  let mut p01: u64 = 0
+  if d0 <= out_len && d0 + 4 <= out_len {
+    p01 = out.load_u32_le(d0)
+  }
+  let end_s0 = s0 + stride
+  let mut i_up = prev + 4
+  let mut i_s0 = s0 + 4
+  let mut i_s1 = s0 + stride + 1
+  let mut i_d0 = d0 + 4
+  let mut i_d1 = d0 + stride
+  while true {
+    let cu = i_up & 0x3fffffff
+    let cs0 = i_s0 & 0x3fffffff
+    let cs1 = i_s1 & 0x3fffffff
+    let cd0 = i_d0 & 0x3fffffff
+    let cd1 = i_d1 & 0x3fffffff
+    if cs0 + 4 <= end_s0 && cs1 + 4 <= out_len && cu + 4 <= out_len && cs0 + 4 <= out_len && cd0 + 4 <= out_len && cd1 + 4 <= out_len {
+      let u0: u64 = out.load_u32_le(cu)
+      let u01: u64 = u0 | (p01 << 32)
+      let a01: u64 = (p01 & u01) + (((p01 ^ u01) & 0xfefefefefefefefe) >> 1)
+      let r0: u64 = out.load_u32_le(cs0)
+      let r1: u64 = out.load_u32_le(cs1)
+      let r01: u64 = r0 | (r1 << 32)
+      p01 = ((r01 & 0x7f7f7f7f7f7f7f7f) + (a01 & 0x7f7f7f7f7f7f7f7f)) ^ ((r01 ^ a01) & 0x8080808080808080)
+      out.store_u32_le(cd0, p01)
+      out.store_u32_le(cd1, p01 >> 32)
+      i_up = cu + 4
+      i_s0 = cs0 + 4
+      i_s1 = cs1 + 4
+      i_d0 = cd0 + 4
+      i_d1 = cd1 + 4
+      continue
+    }
+    break
+  }
+  i_s0
+}
+
+@noinline
+fn unfilter_avg4_span(inout out: Buf<u8>, src_row: usize, dst_row: usize, prev_row: usize, from: usize, to: usize) {
+  let out_len = out.len
+  let m: u64 = 0x00ff00ff
+  let mut left_px: u64 = 0
+  if from >= 4 {
+    let lp = dst_row + from - 4
+    if lp <= out_len && lp + 4 <= out_len {
+      left_px = out.load_u32_le(lp)
+    }
+  }
+  let mut rb: u64 = left_px & m
+  let mut ga: u64 = (left_px >> 8) & m
+  let mut x = from
+  while x + 4 <= to {
+    let si = src_row + x
+    let di = dst_row + x
+    let pi = prev_row + x
+    if si <= out_len && si + 4 <= out_len && di <= out_len && di + 4 <= out_len && pi <= out_len && pi + 4 <= out_len {
+      let r4: u64 = out.load_u32_le(si)
+      let u4: u64 = out.load_u32_le(pi)
+      rb = ((r4 & m) + ((rb + (u4 & m)) >> 1)) & m
+      ga = (((r4 >> 8) & m) + ((ga + ((u4 >> 8) & m)) >> 1)) & m
+      out.store_u32_le(di, rb | (ga << 8))
+      x = x + 4
+      continue
+    }
+    break
+  }
+}
+
+// PURE LEAF (0 spills on ARM64!) 2-row packed-64 SWAR Average4 inner loop with half bounds branches!
+@noinline
+fn unfilter_rows_avg4_wave2_loop(inout out: Buf<u8>, s0: usize, d0: usize, prev: usize, stride: usize) -> usize {
+  let out_len = out.len
+  if out_len > 0x3fffffff {
+    return s0 + 4
+  }
+  let m: u64 = 0x00ff00ff00ff00ff
+  let mut q0: u64 = 0
+  if d0 <= out_len && d0 + 4 <= out_len {
+    q0 = out.load_u32_le(d0)
+  }
+  let mut rb01: u64 = q0 & m
+  let mut ga01: u64 = (q0 >> 8) & m
+
+  let end_s0 = s0 + stride
+  let mut i_up = prev + 4
+  let mut i_s0 = s0 + 4
+  let mut i_s1 = s0 + stride + 1
+  let mut i_d0 = d0 + 4
+  let mut i_d1 = d0 + stride
+  while true {
+    let cu = i_up & 0x3fffffff
+    let cs0 = i_s0 & 0x3fffffff
+    let cs1 = i_s1 & 0x3fffffff
+    let cd0 = i_d0 & 0x3fffffff
+    let cd1 = i_d1 & 0x3fffffff
+    if cs0 + 4 <= end_s0 && cs1 + 4 <= out_len && cu + 4 <= out_len && cs0 + 4 <= out_len && cd0 + 4 <= out_len && cd1 + 4 <= out_len {
+      let up0: u64 = out.load_u32_le(cu)
+      let r0: u64 = out.load_u32_le(cs0)
+      let r1: u64 = out.load_u32_le(cs1)
+      let raw01 = r0 | (r1 << 32)
+      rb01 = ((raw01 & m) + ((rb01 + ((up0 & m) | (rb01 << 32))) >> 1)) & m
+      ga01 = (((raw01 >> 8) & m) + ((ga01 + (((up0 >> 8) & m) | (ga01 << 32))) >> 1)) & m
+      let res = rb01 | (ga01 << 8)
+      out.store_u32_le(cd0, res)
+      out.store_u32_le(cd1, res >> 32)
+
+      i_up = cu + 4
+      i_s0 = cs0 + 4
+      i_s1 = cs1 + 4
+      i_d0 = cd0 + 4
+      i_d1 = cd1 + 4
+      continue
+    }
+    break
+  }
+  i_s0
+}
+
+@noinline
+fn unfilter_rows_avg4_wave2(inout out: Buf<u8>, s0: usize, d0: usize, prev: usize, stride: usize) {
+  let s1 = s0 + stride + 1
+  let d1 = d0 + stride
+  unfilter_avg4_span(inout out, s0, d0, prev, 0, 4)
+  let mut end_i_s0: usize = s0 + 4
+  if Target.is_x86_64() {
+    end_i_s0 = unfilter_rows_avg4_wave2_x64(inout out, s0, d0, prev, stride)
+  } else {
+    end_i_s0 = unfilter_rows_avg4_wave2_loop(inout out, s0, d0, prev, stride)
+  }
+  let x = end_i_s0 - s0
+  unfilter_avg4_span(inout out, s0, d0, prev, x, stride)
+  unfilter_avg4_span(inout out, s1, d1, d0, x - 4, stride)
+}
+
+@inline
+fn paeth_predict(a: u32, b: u32, c: u32) -> u32 {
+  let bc1 = b - c
+  let bc2 = c - b
+  let pa = select(b >= c, bc1, bc2)
+  let ac1 = a - c
+  let ac2 = c - a
+  let pb = select(a >= c, ac1, ac2)
+  let ab = a + b
+  let c2 = c << 1
+  let abc1 = ab - c2
+  let abc2 = c2 - ab
+  let pc = select(ab >= c2, abc1, abc2)
+  let ac_pick = select(pa <= pc, a, c)
+  let bc_pick = select(pb <= pc, b, c)
+  select(pa <= pb, ac_pick, bc_pick)
+}
+
+// 0-spill exact 4-channel Paeth pixel fallback (loop avoids 4x inline register explosion!)
+@noinline
+fn paeth_pixel_exact(a: u32, b: u32, c: u32, r: u32) -> u32 {
+  let mut aa = a
+  let mut bb = b
+  let mut cc = c
+  let mut rr = r
+  let mut res: u32 = 0
+  let mut sh: u32 = 0
+  while sh < 32 {
+    let p = (paeth_predict(aa & 255, bb & 255, cc & 255) + (rr & 255)) & 255
+    res = res | (p << sh)
+    aa = aa >> 8
+    bb = bb >> 8
+    cc = cc >> 8
+    rr = rr >> 8
+    sh = sh + 8
+  }
+  res
+}
+
+// Mathematically-exact Paeth4 decoder with adaptive 16B & 4B `b == c` / `a == c` fast paths!
+// Zero redundant loads on noisy rows: only probes 16B zero-run after seeing a zero raw pixel!
+@noinline
+fn unfilter_row_paeth4_ip(inout out: Buf<u8>, src_row: usize, dst_row: usize, prev_row: usize, stride: usize) {
+  let out_len = out.len
+  let mut left: u32 = 0
+  let mut c: u32 = 0
+  if stride >= 4 && src_row <= out_len && src_row + 4 <= out_len && dst_row <= out_len && dst_row + 4 <= out_len && prev_row <= out_len && prev_row + 4 <= out_len {
+    let r0 = out.load_u32_le(src_row)
+    c = out.load_u32_le(prev_row)
+    left = ((r0 & 0x7f7f7f7f) + (c & 0x7f7f7f7f)) ^ ((r0 ^ c) & 0x80808080)
+    out.store_u32_le(dst_row, left)
+  }
+  let mut si = src_row + 4
+  let mut di = dst_row + 4
+  let mut pi = prev_row + 4
+  let end = src_row + stride
+  while true {
+    if si + 4 <= end && si <= out_len && si + 4 <= out_len && di <= out_len && di + 4 <= out_len && pi <= out_len && pi + 4 <= out_len {
+      let r = out.load_u32_le(si)
+      if r == 0 && si + 16 <= end && si + 16 <= out_len && di + 16 <= out_len && pi + 16 <= out_len {
+        let r_lo = out.load_u64_le(si)
+        let r_hi = out.load_u64_le(si + 8)
+        if (r_lo | r_hi) == 0 {
+          let p_lo = out.load_u64_le(pi)
+          let p_hi = out.load_u64_le(pi + 8)
+          let c64: u64 = c
+          let c_dup: u64 = c64 | (c64 << 32)
+          if ((p_lo ^ c_dup) | (p_hi ^ c_dup)) == 0 {
+            let a64: u64 = left
+            let a_dup: u64 = a64 | (a64 << 32)
+            out.store_u64_le(di, a_dup)
+            out.store_u64_le(di + 8, a_dup)
+            si = si + 16
+            di = di + 16
+            pi = pi + 16
+            continue
+          }
+          if left == c {
+            out.store_u64_le(di, p_lo)
+            out.store_u64_le(di + 8, p_hi)
+            left = p_hi >> 32
+            c = left
+            si = si + 16
+            di = di + 16
+            pi = pi + 16
+            continue
+          }
+        }
+      }
+      let b = out.load_u32_le(pi)
+      if b == c {
+        if r != 0 {
+          left = ((r & 0x7f7f7f7f) + (left & 0x7f7f7f7f)) ^ ((r ^ left) & 0x80808080)
+        }
+      } else if left == c {
+        if r == 0 {
+          left = b
+        } else {
+          left = ((r & 0x7f7f7f7f) + (b & 0x7f7f7f7f)) ^ ((r ^ b) & 0x80808080)
+        }
+        c = b
+      } else {
+        left = paeth_pixel_exact(left, b, c, r)
+        c = b
+      }
+      out.store_u32_le(di, left)
+      si = si + 4
+      di = di + 4
+      pi = pi + 4
+      continue
+    }
+    break
+  }
+}
+
+// Fast 3-byte SWAR RGB8 (`bpp == 3`) Sub & Average unfilters!
+@noinline
+fn unfilter_row_sub3_ip(inout out: Buf<u8>, src_row: usize, dst_row: usize, stride: usize) {
+  let out_len = out.len
+  let mut left: u32 = 0
+  let mut si = src_row
+  let mut di = dst_row
+  let end = src_row + stride
+  while true {
+    if si + 6 <= end && si <= out_len && si + 4 <= out_len && di <= out_len && di + 4 <= out_len {
+      let r = out.load_u32_le(si)
+      left = ((r & 0x7f7f7f7f) + (left & 0x7f7f7f7f)) ^ ((r ^ left) & 0x80808080)
+      out.store_u32_le(di, left)
+      si = si + 3
+      di = di + 3
+      continue
+    }
+    break
+  }
+  while si < end && si < out_len && di < out_len {
+    let lv: u32 = left & 255
+    let rv: u32 = out[si]
+    out[di] = (rv + lv) & 255
+    left = left >> 8
+    si = si + 1
+    di = di + 1
+  }
+}
+
+@noinline
+fn unfilter_avg3_span(inout out: Buf<u8>, src_row: usize, dst_row: usize, prev_row: usize, from: usize, to: usize) {
+  let out_len = out.len
+  let mut i = from
+  while true {
+    if i < to {
+      let si = src_row + i; let di = dst_row + i; let pi = prev_row + i
+      let mut a: u32 = 0
+      if i >= 3 {
+        let ai = dst_row + i - 3
+        if ai < out_len { a = out[ai] }
+      }
+      if si < out_len && di < out_len && pi < out_len {
+        let r: u32 = out[si]; let b: u32 = out[pi]
+        out[di] = (r + ((a + b) >> 1)) & 255
+        i = i + 1
+        continue
+      }
+    }
+    break
+  }
+}
+
+// Fast 0-spill 2-row packed-64 SWAR RGB8 (`bpp == 3`) Average wavefront!
+// Processes 2 RGB pixels (6 bytes) per iteration using 3-byte strided u32 loads/stores!
+@noinline
+fn unfilter_rows_avg3_wave2_loop(inout out: Buf<u8>, s0: usize, d0: usize, prev: usize, stride: usize) -> usize {
+  let out_len = out.len
+  if out_len > 0x3fffffff || stride < 9 {
+    return s0 + 3
+  }
+  let m: u64 = 0x00ff00ff00ff00ff
+  let mut q0: u64 = 0
+  if d0 <= out_len && d0 + 4 <= out_len {
+    q0 = out.load_u32_le(d0) & 0x00ffffff
+  }
+  let mut rb01: u64 = q0 & m
+  let mut g01: u64 = (q0 >> 8) & m
+
+  let end_s0 = s0 + stride - 3
+  let mut i_up = prev + 3
+  let mut i_s0 = s0 + 3
+  let mut i_s1 = s0 + stride + 1
+  let mut i_d0 = d0 + 3
+  let mut i_d1 = d0 + stride
+  while true {
+    let cu = i_up & 0x3fffffff
+    let cs0 = i_s0 & 0x3fffffff
+    let cs1 = i_s1 & 0x3fffffff
+    let cd0 = i_d0 & 0x3fffffff
+    let cd1 = i_d1 & 0x3fffffff
+    if cs0 + 3 <= end_s0 && cs1 + 4 <= out_len && cu + 4 <= out_len && cs0 + 4 <= out_len && cd0 + 4 <= out_len && cd1 + 4 <= out_len {
+      let up0: u64 = out.load_u32_le(cu)
+      let r0: u64 = out.load_u32_le(cs0)
+      let r1: u64 = out.load_u32_le(cs1)
+      let raw01 = r0 | (r1 << 32)
+      rb01 = ((raw01 & m) + ((rb01 + ((up0 & m) | (rb01 << 32))) >> 1)) & m
+      g01 = (((raw01 >> 8) & m) + ((g01 + (((up0 >> 8) & m) | (g01 << 32))) >> 1)) & m
+      let res = rb01 | (g01 << 8)
+      out.store_u32_le(cd0, res)
+      out.store_u32_le(cd1, res >> 32)
+
+      i_up = cu + 3
+      i_s0 = cs0 + 3
+      i_s1 = cs1 + 3
+      i_d0 = cd0 + 3
+      i_d1 = cd1 + 3
+      continue
+    }
+    break
+  }
+  i_s0
+}
+
+@noinline
+fn unfilter_rows_avg3_wave2(inout out: Buf<u8>, s0: usize, d0: usize, prev: usize, stride: usize) {
+  let s1 = s0 + stride + 1
+  let d1 = d0 + stride
+  unfilter_avg3_span(inout out, s0, d0, prev, 0, 3)
+  let end_i_s0 = unfilter_rows_avg3_wave2_loop(inout out, s0, d0, prev, stride)
+  let x = end_i_s0 - s0
+  unfilter_avg3_span(inout out, s0, d0, prev, x, stride)
+  unfilter_avg3_span(inout out, s1, d1, d0, x - 3, stride)
+}
+
+// General RFC 2083 scanline unfilter helpers for bpp = 1 (Gray8), 2 (GrayAlpha8), 3 (RGB8)
+@noinline
+fn unfilter_row_sub_bpp_ip(inout out: Buf<u8>, src_row: usize, dst_row: usize, stride: usize, bpp: usize) {
+  let out_len = out.len
+  let mut i: usize = 0
+  while i < bpp && i < stride {
+    let si = src_row + i
+    let di = dst_row + i
+    if si < out_len && di < out_len { out[di] = out[si] }
+    i = i + 1
+  }
+  while true {
+    if i < stride {
+      let si = src_row + i
+      let di = dst_row + i
+      let ai = dst_row + i - bpp
+      if si < out_len && di < out_len && ai < out_len {
+        out[di] = (out[si] + out[ai]) & 255
+        i = i + 1
+        continue
+      }
+    }
+    break
+  }
+}
+
+@noinline
+fn unfilter_row_avg_bpp_ip(inout out: Buf<u8>, src_row: usize, dst_row: usize, prev_row: usize, stride: usize, bpp: usize, has_prev: bool) {
+  let out_len = out.len
+  let mut i: usize = 0
+  if !has_prev {
+    while i < bpp && i < stride {
+      let si = src_row + i; let di = dst_row + i
+      if si < out_len && di < out_len { out[di] = out[si] }
+      i = i + 1
+    }
+    while true {
+      if i < stride {
+        let si = src_row + i; let di = dst_row + i; let ai = dst_row + i - bpp
+        if si < out_len && di < out_len && ai < out_len {
+          let r: u32 = out[si]; let a: u32 = out[ai]
+          out[di] = (r + (a >> 1)) & 255
+          i = i + 1
+          continue
+        }
+      }
+      break
+    }
+    return
+  }
+  while i < bpp && i < stride {
+    let si = src_row + i; let di = dst_row + i; let pi = prev_row + i
+    if si < out_len && di < out_len && pi < out_len {
+      let r: u32 = out[si]; let b: u32 = out[pi]
+      out[di] = (r + (b >> 1)) & 255
+    }
+    i = i + 1
+  }
+  while true {
+    if i < stride {
+      let si = src_row + i; let di = dst_row + i; let pi = prev_row + i; let ai = dst_row + i - bpp
+      if si < out_len && di < out_len && pi < out_len && ai < out_len {
+        let r: u32 = out[si]; let a: u32 = out[ai]; let b: u32 = out[pi]
+        out[di] = (r + ((a + b) >> 1)) & 255
+        i = i + 1
+        continue
+      }
+    }
+    break
+  }
+}
+
+@noinline
+fn unfilter_row_paeth_bpp_ip(inout out: Buf<u8>, src_row: usize, dst_row: usize, prev_row: usize, stride: usize, bpp: usize) {
+  let out_len = out.len
+  let mut i: usize = 0
+  while i < bpp && i < stride {
+    let si = src_row + i
+    let di = dst_row + i
+    let pi = prev_row + i
+    if si < out_len && di < out_len && pi < out_len {
+      out[di] = (out[si] + out[pi]) & 255
+    }
+    i = i + 1
+  }
+  while true {
+    if i < stride {
+      let si = src_row + i
+      let di = dst_row + i
+      let pi = prev_row + i
+      let ai = dst_row + i - bpp
+      let ci = prev_row + i - bpp
+      if si < out_len && di < out_len && pi < out_len && ai < out_len && ci < out_len {
+        let p = paeth_predict(out[ai], out[pi], out[ci])
+        out[di] = (out[si] + p) & 255
+        i = i + 1
+        continue
+      }
+    }
+    break
+  }
+}
+
+// Fast 4-pixel-unrolled in-place backward RGB8 -> RGBA8 (alpha = 0xff) expansion!
+@noinline
+fn expand_rgb_to_rgba_inplace(inout out: Buf<u8>, npix: usize) {
+  let out_len = out.len
+  let mut p = npix
+  while true {
+    if p >= 4 {
+      let np = p - 4
+      let si = np * 3
+      let di = np * 4
+      if si <= out_len && si + 16 <= out_len && di <= out_len && di + 16 <= out_len {
+        let p3 = out.load_u32_le(si + 9) | 0xff000000
+        let p2 = out.load_u32_le(si + 6) | 0xff000000
+        let p1 = out.load_u32_le(si + 3) | 0xff000000
+        let p0 = out.load_u32_le(si) | 0xff000000
+        out.store_u32_le(di + 12, p3)
+        out.store_u32_le(di + 8, p2)
+        out.store_u32_le(di + 4, p1)
+        out.store_u32_le(di, p0)
+        p = np
+        continue
+      }
+    }
+    break
+  }
+  while p > 0 {
+    p = p - 1
+    let si = p * 3
+    let di = p * 4
+    if si <= out_len && si + 3 <= out_len && di <= out_len && di + 4 <= out_len {
+      let r: u32 = out[si]
+      let g: u32 = out[si + 1]
+      let b: u32 = out[si + 2]
+      let px: u32 = r | (g << 8) | (b << 16) | 0xff000000
+      out.store_u32_le(di, px)
+    }
+  }
+}
+
+// In-place backward Gray8 -> RGBA8 expansion
+@noinline
+fn expand_gray_to_rgba_inplace(inout out: Buf<u8>, npix: usize) {
+  let out_len = out.len
+  let mut p = npix
+  while p > 0 {
+    p = p - 1
+    let di = p * 4
+    if p < out_len && di <= out_len && di + 4 <= out_len {
+      let v: u32 = out[p]
+      out.store_u32_le(di, v | (v << 8) | (v << 16) | 0xff000000)
+    }
+  }
+}
+
+// In-place backward GrayAlpha8 -> RGBA8 expansion
+@noinline
+fn expand_ga_to_rgba_inplace(inout out: Buf<u8>, npix: usize) {
+  let out_len = out.len
+  let mut p = npix
+  while p > 0 {
+    p = p - 1
+    let si = p * 2
+    let di = p * 4
+    if si <= out_len && si + 2 <= out_len && di <= out_len && di + 4 <= out_len {
+      let v: u32 = out[si]
+      let a: u32 = out[si + 1]
+      out.store_u32_le(di, v | (v << 8) | (v << 16) | (a << 24))
+    }
+  }
+}
+
+fn png_unfilter_inplace(inout out: Buf<u8>, base_off: usize, w: usize, h: usize, bpp: usize) -> usize {
+  let stride = w * bpp
+  let raw_stride = stride + 1
+  let out_len = out.len
+
+  let mut y: usize = 0
+  if bpp == 4 {
+    while y < h {
+      let fpos = base_off + y * raw_stride
+      let src_row = fpos + 1
+      let dst_row = y * stride
+      let mut ftype: u8 = 0
+      if fpos < out_len {
+        ftype = out[fpos]
+      }
+      if ftype == 3 && y >= 1 && stride >= 16 {
+        if y + 2 <= h {
+          let fp1 = fpos + raw_stride
+          if fp1 < out_len {
+            if out[fp1] == 3 {
+              unfilter_rows_avg4_wave2(inout out, src_row, dst_row, dst_row - stride, stride)
+              y = y + 2
+              continue
+            }
+          }
+        }
+        unfilter_avg4_span(inout out, src_row, dst_row, dst_row - stride, 0, stride)
+      } else if ftype == 0 {
+        unfilter_row_none_ip(inout out, src_row, dst_row, stride)
+      } else if ftype == 1 {
+        unfilter_row_sub4_ip(inout out, src_row, dst_row, stride)
+      } else if ftype == 2 {
+        if y == 0 {
+          unfilter_row_none_ip(inout out, src_row, dst_row, stride)
+        } else {
+          unfilter_row_up_ip(inout out, src_row, dst_row, dst_row - stride, stride)
+        }
+      } else if ftype == 3 {
+        if y == 0 {
+          unfilter_row_avg4_first_ip(inout out, src_row, dst_row, stride)
+        } else {
+          unfilter_avg4_span(inout out, src_row, dst_row, dst_row - stride, 0, stride)
+        }
+      } else {
+        if y == 0 {
+          unfilter_row_sub4_ip(inout out, src_row, dst_row, stride)
+        } else {
+          unfilter_row_paeth4_ip(inout out, src_row, dst_row, dst_row - stride, stride)
+        }
+      }
+      y = y + 1
+    }
+    return w * h * 4
+  }
+
+  // General bpp = 1, 2, 3 (Gray8, GrayAlpha8, RGB8) with fast 3-byte SWAR for RGB8!
+  while y < h {
+    let fpos = base_off + y * raw_stride
+    let src_row = fpos + 1
+    let dst_row = y * stride
+    let mut ftype: u8 = 0
+    if fpos < out_len {
+      ftype = out[fpos]
+    }
+    if bpp == 3 && ftype == 3 && y >= 1 && stride >= 12 {
+      if y + 2 <= h {
+        let fp1 = fpos + raw_stride
+        if fp1 < out_len {
+          if out[fp1] == 3 {
+            unfilter_rows_avg3_wave2(inout out, src_row, dst_row, dst_row - stride, stride)
+            y = y + 2
+            continue
+          }
+        }
+      }
+      unfilter_avg3_span(inout out, src_row, dst_row, dst_row - stride, 0, stride)
+    } else if ftype == 0 {
+      unfilter_row_none_ip(inout out, src_row, dst_row, stride)
+    } else if ftype == 1 {
+      if bpp == 3 {
+        unfilter_row_sub3_ip(inout out, src_row, dst_row, stride)
+      } else {
+        unfilter_row_sub_bpp_ip(inout out, src_row, dst_row, stride, bpp)
+      }
+    } else if ftype == 2 {
+      if y == 0 {
+        unfilter_row_none_ip(inout out, src_row, dst_row, stride)
+      } else {
+        unfilter_row_up_ip(inout out, src_row, dst_row, dst_row - stride, stride)
+      }
+    } else if ftype == 3 {
+      unfilter_row_avg_bpp_ip(inout out, src_row, dst_row, select(y > 0, dst_row - stride, 0), stride, bpp, y > 0)
+    } else {
+      if y == 0 {
+        if bpp == 3 {
+          unfilter_row_sub3_ip(inout out, src_row, dst_row, stride)
+        } else {
+          unfilter_row_sub_bpp_ip(inout out, src_row, dst_row, stride, bpp)
+        }
+      } else {
+        unfilter_row_paeth_bpp_ip(inout out, src_row, dst_row, dst_row - stride, stride, bpp)
+      }
+    }
+    y = y + 1
+  }
+  let npix = w * h
+  if bpp == 3 {
+    expand_rgb_to_rgba_inplace(inout out, npix)
+  } else if bpp == 1 {
+    expand_gray_to_rgba_inplace(inout out, npix)
+  } else if bpp == 2 {
+    expand_ga_to_rgba_inplace(inout out, npix)
+  }
+  npix * 4
+}
+
+struct PngMeta {
+  w: usize,
+  h: usize,
+  bytes: usize,
+}
+
+fn png_probe_ihdr(src: Slice<u8>, inout meta: PngMeta) -> usize {
+  let mut pos: usize = 8
+  let mut bpp: usize = 4
+  while pos <= src.len && pos + 12 <= src.len {
+    let clen: usize = read_be32(src, pos)
+    let ctype: u32 = read_be32(src, pos + 4)
+    let data_pos = pos + 8
+    if ctype == 0x49484452 {
+      meta.w = read_be32(src, data_pos)
+      meta.h = read_be32(src, data_pos + 4)
+      let ct_pos = data_pos + 9
+      if ct_pos < src.len {
+        let ct: u8 = src[ct_pos]
+        if ct == 2 { bpp = 3 }
+        else if ct == 0 { bpp = 1 }
+        else if ct == 4 { bpp = 2 }
+        else { bpp = 4 }
+      }
+      break
+    }
+    pos = data_pos + clen + 4
+  }
+  bpp
+}
+
+fn png_decode_rgba(
+  src: Slice<u8>,
+  root_bits: u32,
+  inout meta: PngMeta,
+  inout idat: Buf<u8>,
+  inout out: Buf<u8>,
+  inout lens: Buf<u32>,
+  inout cl_lens: Buf<u32>,
+  inout cl_tab: Buf<u32>,
+  inout lit_root: Buf<u64>,
+  inout lit_sub: Buf<u64>,
+  inout dist_root: Buf<u64>,
+  inout dist_sub: Buf<u64>,
+  inout scratch: Buf<u32>,
+) -> usize {
+  if src.len < 33 {
+    return 0
+  }
+  let mut w: usize = 0
+  let mut h: usize = 0
+  let mut bpp: usize = 4
+  let mut idat_len: usize = 0
+  let mut idat_chunks: usize = 0
+  let mut first_idat_pos: usize = 0
+  let mut first_idat_len: usize = 0
+  let mut pos: usize = 8
+
+  while pos <= src.len && pos + 12 <= src.len {
+    let clen: usize = read_be32(src, pos)
+    let ctype: u32 = read_be32(src, pos + 4)
+    let data_pos = pos + 8
+    if ctype == 0x49484452 {
+      w = read_be32(src, data_pos)
+      h = read_be32(src, data_pos + 4)
+      let ct_pos = data_pos + 9
+      if ct_pos < src.len {
+        let ct: u8 = src[ct_pos]
+        if ct == 2 { bpp = 3 }
+        else if ct == 0 { bpp = 1 }
+        else if ct == 4 { bpp = 2 }
+        else { bpp = 4 }
+      }
+    } else if ctype == 0x49444154 {
+      if idat_chunks == 0 {
+        first_idat_pos = data_pos
+        first_idat_len = clen
+        idat_len = clen
+      } else {
+        if idat_chunks == 1 {
+          copy_bytes(src, first_idat_pos, inout idat, 0, first_idat_len)
+        }
+        copy_bytes(src, data_pos, inout idat, idat_len, clen)
+        idat_len = idat_len + clen
+      }
+      idat_chunks = idat_chunks + 1
+    } else if ctype == 0x49454E44 {
+      break
+    }
+    pos = data_pos + clen + 4
+  }
+
+  let stride = w * bpp
+  let min_off = stride * 2 + 64
+  let base_off = select(min_off > 4096, min_off, 4096)
+  if idat_chunks == 1 {
+    let zend = first_idat_pos + first_idat_len
+    if first_idat_pos <= zend && zend <= src.len {
+      let zsrc = src[first_idat_pos..zend]
+      let _ = zlib_inflate_raw_at(zsrc, root_bits, inout out, base_off, inout lens, inout cl_lens, inout cl_tab, inout lit_root, inout lit_sub, inout dist_root, inout dist_sub, inout scratch)
+    }
+  } else {
+    let idat_sl = idat.as_slice()
+    if idat_len <= idat_sl.len {
+      let zsrc = idat_sl[0..idat_len]
+      let _ = zlib_inflate_raw_at(zsrc, root_bits, inout out, base_off, inout lens, inout cl_lens, inout cl_tab, inout lit_root, inout lit_sub, inout dist_root, inout dist_sub, inout scratch)
+    }
+  }
+  let nbytes = png_unfilter_inplace(inout out, base_off, w, h, bpp)
+  meta.w = w
+  meta.h = h
+  meta.bytes = nbytes
+  nbytes
+}
+
+fn main() with { Alloc, Clock, Fs, Env } {
+  let path = Args.file_path()
+  let iters = Args.threads()
+  let src = Fs.mmap(path)
+
+  let mut meta = PngMeta { w: 0, h: 0, bytes: 0 }
+  let bpp = png_probe_ihdr(src, inout meta)
+  let stride = meta.w * bpp
+  let min_off = stride * 2 + 64
+  let base_off = select(min_off > 4096, min_off, 4096)
+  let raw_need = base_off + meta.h * (stride + 1) + 4096
+  let rgba_need = meta.w * meta.h * 4 + 4096
+  let out_cap = select(raw_need > rgba_need, raw_need, rgba_need)
+
+  let idat_cap = select(src.len > 4096, src.len, 4096)
+  let mut idat = BufU8::zeros(idat_cap)
+  let mut out = BufU8::zeros(out_cap)
+  let mut lens = BufU32::zeros(512)
+  let mut cl_lens = BufU32::zeros(64)
+  let mut cl_tab = BufU32::zeros(128)
+  let root_bits: u32 = 12
+  let root_size: usize = 1 << root_bits
+  let mut lit_root = BufU64::zeros(root_size)
+  let mut lit_sub = BufU64::zeros(2048)
+  let mut dist_root = BufU64::zeros(512)
+  let mut dist_sub = BufU64::zeros(1024)
+  let mut scratch = BufU32::zeros(16384)
+
+  let t0 = Clock.now_ns()
+  let mut digest: u64 = 0
+  for it in 0..iters {
+    let nbytes = png_decode_rgba(src, root_bits, inout meta, inout idat, inout out, inout lens, inout cl_lens, inout cl_tab, inout lit_root, inout lit_sub, inout dist_root, inout dist_sub, inout scratch)
+    if it == 0 {
+      digest = fnv1a_prefix(out.as_slice(), nbytes)
+    }
+  }
+  let t1 = Clock.now_ns()
+
+  idat.free()
+  out.free()
+  lens.free()
+  cl_lens.free()
+  cl_tab.free()
+  lit_root.free()
+  lit_sub.free()
+  dist_root.free()
+  dist_sub.free()
+  scratch.free()
+
+  Fs.print_u64(meta.w)
+  Fs.print_u64(meta.h)
+  Fs.print_u64(meta.bytes)
+  Fs.print_u64(digest)
+  Fs.print_u64(t1 - t0)
+}

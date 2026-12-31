@@ -1,0 +1,101 @@
+// std/bytes.fl — 100% memory-safe owned growable `linear struct Bytes` and `Slice<u8>` utilities
+// backed by first-class `Buf<u8>`. Zero `provide { Unsafe }` blocks.
+
+linear struct Bytes {
+  buf: Buf<u8>,
+  len: usize,
+}
+
+fn bytes_with_cap(cap: usize) -> Bytes with { Alloc } {
+  let mut c = cap
+  if c < 16 { c = 16 }
+  let b = BufU8::with_cap(c)
+  Bytes { buf: b, len: 0 }
+}
+
+fn bytes_new() -> Bytes with { Alloc } {
+  bytes_with_cap(32)
+}
+
+fn bytes_push(inout b: Bytes, ch: u8) with { Alloc } {
+  b.buf.push(ch)
+  b.len = b.buf.len
+}
+
+fn bytes_extend(inout b: Bytes, xs: Slice<u8>) with { Alloc } {
+  b.buf.extend_slice(xs)
+  b.len = b.buf.len
+}
+
+fn bytes_get(b: Bytes, idx: usize) -> u8 {
+  if idx < b.buf.len {
+    return b.buf[idx]
+  }
+  0
+}
+
+fn bytes_clear(inout b: Bytes) {
+  b.buf.clear()
+  b.len = 0
+}
+
+fn bytes_as_slice(b: Bytes) -> Slice<u8> {
+  b.buf.as_slice()
+}
+
+fn bytes_slice(b: Bytes, lo: usize, hi: usize) -> Slice<u8> {
+  b.buf.slice(lo, hi)
+}
+
+fn bytes_free(move b: Bytes) with { Alloc } {
+  b.buf.free()
+  consume(move b)
+}
+
+// ---- Pure `Slice<u8>` utilities (Tier-1 bounds proven, 0 bounds checks) ----
+
+fn slice_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len {
+    return false
+  }
+  let mut i: usize = 0
+  while i < a.len {
+    if i >= b.len {
+      return false
+    }
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn slice_find_byte(xs: Slice<u8>, needle: u8, start: usize) -> usize {
+  let mut i: usize = start
+  while i < xs.len {
+    if xs[i] == needle {
+      return i
+    }
+    i = i + 1
+  }
+  xs.len
+}
+
+fn slice_count_byte_simd(xs: Slice<u8>, needle: u8) -> u64 {
+  let vn = u8x16::splat(needle)
+  let mut i: usize = 0
+  let mut total: u64 = 0
+  while i + 16 <= xs.len {
+    let chunk = u8x16::load(xs, i)
+    total = total + chunk.eq(vn).count()
+    i = i + 16
+  }
+  while i < xs.len {
+    if xs[i] == needle {
+      total = total + 1
+    }
+    i = i + 1
+  }
+  total
+}

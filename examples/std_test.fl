@@ -1,0 +1,141 @@
+// Comprehensive test suite for Flint `std/` + external `pkg:` imports.
+// Runs on BOTH `--target arm64` (native Mach-O) and `--target wasm32` (Node V8)
+// and cross-compiles to `--target x86_64-linux` (Linux ELF64)!
+
+use "std/bytes.fl"
+use "std/vec.fl"
+use "std/hash.fl"
+use "std/map.fl"
+use "std/utf8.fl"
+use "std/json.fl"
+use "std/base64.fl"
+use "pkg:demo/math.fl"
+
+test "std/bytes grow, extend, slice_eq, and SIMD count" {
+  provide { Alloc } {
+    let mut b = bytes_with_cap(16)
+    bytes_extend(inout b, "hello, ")
+    bytes_extend(inout b, "flint stdlib! 0123456789")
+    bytes_push(inout b, b'\n')
+    check b.len == 32
+    let sl = bytes_as_slice(b)
+    check slice_eq(sl, "hello, flint stdlib! 0123456789\n")
+    check slice_find_byte(sl, b'!', 0) == 19
+    check slice_count_byte_simd(sl, b'l') == 4
+    bytes_free(move b)
+  }
+}
+
+test "std/vec VecU64 and VecU32 growth + pop" {
+  provide { Alloc } {
+    let mut v = vec64_with_cap(8)
+    for i in 0..40 {
+      vec64_push(inout v, i * i)
+    }
+    check v.len == 40
+    check vec64_get(v, 0) == 0
+    check vec64_get(v, 10) == 100
+    check vec64_get(v, 39) == 1521
+    check vec64_pop(inout v) == 1521
+    check v.len == 39
+    vec64_free(move v)
+
+    let mut v32 = vec32_new()
+    for i in 0..50 {
+      vec32_push(inout v32, i + 1000)
+    }
+    check v32.len == 50
+    check vec32_get(v32, 25) == 1025
+    vec32_free(move v32)
+  }
+}
+
+test "std/hash FNV-1a and seeded SipHash-2-4" {
+  let h1 = fnv1a_64("flint")
+  let h2 = fnv1a_64("flint")
+  let h3 = fnv1a_64("blood")
+  check h1 == h2
+  check h1 != h3
+
+  let s1 = siphash24_u64(1, 2, 42)
+  let s2 = siphash24_u64(1, 2, 42)
+  let s3 = siphash24_u64(9, 2, 42)
+  check s1 == s2
+  check s1 != s3
+}
+
+test "std/map seeded MapU64 insert, overwrite, resize, lookup" {
+  provide { Alloc } {
+    let mut m = map64_with_seed(16, 0x1111, 0x2222)
+    for k in 1..100 {
+      map64_put(inout m, k, k * 7 + 3)
+    }
+    check m.len == 99
+    check m.cap >= 128
+    check map64_contains(m, 50)
+    check !map64_contains(m, 999)
+    check map64_get_or(m, 50, 0) == 353
+    // Overwrite existing key
+    map64_put(inout m, 50, 9999)
+    check m.len == 99
+    check map64_get_or(m, 50, 0) == 9999
+    map64_free(move m)
+  }
+}
+
+test "std/utf8 validation, char count, and streaming prefix boundary" {
+  check utf8_is_valid("hello world!")
+  check utf8_count_chars("hello") == 5
+  provide { Alloc } {
+    // 3-byte UTF-8 euro sign '€' = E2 82 AC, followed by split 3-byte prefix E2 82
+    let mut b = bytes_new()
+    bytes_push(inout b, b'A')
+    bytes_push(inout b, 0xE2)
+    bytes_push(inout b, 0x82)
+    bytes_push(inout b, 0xAC)
+    let valid_sl = bytes_as_slice(b)
+    check utf8_is_valid(valid_sl)
+    check utf8_count_chars(valid_sl) == 2
+    check utf8_complete_prefix_len(valid_sl) == 4
+
+    // Append incomplete trailing 2 of 3 bytes
+    bytes_push(inout b, 0xE2)
+    bytes_push(inout b, 0x82)
+    let split_sl = bytes_as_slice(b)
+    check !utf8_is_valid(split_sl)
+    check utf8_complete_prefix_len(split_sl) == 4
+    bytes_free(move b)
+  }
+}
+
+test "std/json SIMD structural scanner and zero-copy key/u64 lookup" {
+  let doc = "{\"kernel\":\"layer\",\"rows\":32,\"nact\":16,\"nested\":{\"ok\":1}}"
+  check json_count_structural_simd(doc) == 12
+  let pos_rows = json_find_key_value(doc, "rows")
+  let parsed_rows = json_parse_u64(doc, pos_rows)
+  check parsed_rows.ok
+  check parsed_rows.val == 32
+
+  let pos_nact = json_find_key_value(doc, "nact")
+  let parsed_nact = json_parse_u64(doc, pos_nact)
+  check parsed_nact.ok
+  check parsed_nact.val == 16
+}
+
+test "std/base64 RFC 4648 encode and decode roundtrip" {
+  provide { Alloc } {
+    let enc = base64_encode("Man is distinguished!")
+    let enc_sl = bytes_as_slice(enc)
+    check slice_eq(enc_sl, "TWFuIGlzIGRpc3Rpbmd1aXNoZWQh")
+    let dec = base64_decode(enc_sl)
+    check slice_eq(bytes_as_slice(dec), "Man is distinguished!")
+    bytes_free(move enc)
+    bytes_free(move dec)
+  }
+}
+
+test "external pkg:demo/math.fl resolution via flint.toml" {
+  check clamp_u64(5, 10, 20) == 10
+  check clamp_u64(15, 10, 20) == 15
+  check clamp_u64(99, 10, 20) == 20
+}

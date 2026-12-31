@@ -1,0 +1,11 @@
+[package]
+name = "flint-proof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+[dependencies]
+flint-core = { path = "../flint-core" }
+flint-syntax = { path = "../flint-syntax" }
+[lints]
+workspace = true

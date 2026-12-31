@@ -1,0 +1,295 @@
+// std/image/png_tests.fl — Comprehensive round-trip & compliance tests for `std/image/png.fl`.
+// Tests CRC-32, Adler-32, RGB8/RGBA8 (both transparent AND opaque auto-stripped),
+// odd dimensions (1x1, 13x17, 191x137), flat UI patterns (LZ77 path), noisy photo patterns
+// (literal Huffman path), multi-block streaming (>64 KiB), and invalid input rejection.
+
+use "std/image/png.fl"
+
+fn test_push_rgba(inout b: Buf<u8>, r: u8, g: u8, bl: u8, a: u8) with { Alloc } {
+  b.push(r)
+  b.push(g)
+  b.push(bl)
+  b.push(a)
+}
+
+fn test_push_rgb(inout b: Buf<u8>, r: u8, g: u8, bl: u8) with { Alloc } {
+  b.push(r)
+  b.push(g)
+  b.push(bl)
+}
+
+fn test_get_u8(b: Buf<u8>, idx: usize) -> u8 {
+  if idx < b.len {
+    return b[idx]
+  }
+  0
+}
+
+test "CRC-32 slicing-by-8 and Adler-32 known test vectors" {
+  provide { Alloc } {
+    let mut crc_tab = BufU32::zeros(2048)
+    png_crc32_init_table(inout crc_tab)
+
+    // RFC / IEEE CRC-32("123456789") == 0xcbf43926
+    let c1 = png_crc32_update(0, "123456789", 0, 9, crc_tab.as_slice())
+    check c1 == 0xcbf43926
+
+    // PNG IEND chunk CRC-32("IEND") == 0xae426082
+    let c2 = png_crc32_update(0, "IEND", 0, 4, crc_tab.as_slice())
+    check c2 == 0xae426082
+
+    // Incremental CRC-32 split across chunks matches one-shot
+    let c3a = png_crc32_update(0, "123456789", 0, 4, crc_tab.as_slice())
+    let c3b = png_crc32_update(c3a, "123456789", 4, 5, crc_tab.as_slice())
+    check c3b == 0xcbf43926
+
+    // RFC 1950 Adler-32("Wikipedia") == 0x11e60398
+    let a1 = png_adler32_update(1, "Wikipedia", 0, 9)
+    check a1 == 0x11e60398
+
+    // Incremental Adler-32 matches one-shot
+    let a2a = png_adler32_update(1, "Wikipedia", 0, 5)
+    let a2b = png_adler32_update(a2a, "Wikipedia", 5, 4)
+    check a2b == 0x11e60398
+
+    crc_tab.free()
+  }
+}
+
+test "PNG encode+decode roundtrip: 1x1 RGBA (opaque auto-strip & transparent) and RGB" {
+  provide { Alloc } {
+    let mut enc = BufU8::zeros(256)
+    let mut dec = BufU8::zeros(256)
+    let mut info = png_info_empty()
+
+    // 1x1 opaque RGBA -> should auto-strip to color_type 2 (RGB8) and decode back to exact RGBA!
+    let mut px_op = BufU8::with_cap(4)
+    test_push_rgba(inout px_op, 0x12, 0x34, 0x56, 0xff)
+    let n1 = png_encode_rgba(px_op.as_slice(), 1, 1, inout enc)
+    check n1 > 40
+    let ok1 = png_probe(enc.slice(0, n1), inout info)
+    check ok1
+    check info.w == 1
+    check info.h == 1
+    check info.color_type == 2
+    let d1 = png_decode(enc.slice(0, n1), inout info, inout dec)
+    check d1 == 4
+    check test_get_u8(dec, 0) == 0x12
+    check test_get_u8(dec, 1) == 0x34
+    check test_get_u8(dec, 2) == 0x56
+    check test_get_u8(dec, 3) == 0xff
+
+    // 1x1 transparent RGBA -> must preserve color_type 6 (RGBA8) and exact alpha!
+    let mut px_tr = BufU8::with_cap(4)
+    test_push_rgba(inout px_tr, 0xaa, 0xbb, 0xcc, 0x80)
+    let n2 = png_encode_rgba(px_tr.as_slice(), 1, 1, inout enc)
+    check n2 > 40
+    check png_probe(enc.slice(0, n2), inout info)
+    check info.color_type == 6
+    let d2 = png_decode(enc.slice(0, n2), inout info, inout dec)
+    check d2 == 4
+    check test_get_u8(dec, 0) == 0xaa
+    check test_get_u8(dec, 1) == 0xbb
+    check test_get_u8(dec, 2) == 0xcc
+    check test_get_u8(dec, 3) == 0x80
+
+    // 1x1 RGB8 direct encode -> decodes to RGBA8 with alpha 0xff
+    let mut px_rgb = BufU8::with_cap(3)
+    test_push_rgb(inout px_rgb, 0x77, 0x88, 0x99)
+    let n3 = png_encode_rgb(px_rgb.as_slice(), 1, 1, inout enc)
+    check n3 > 40
+    check png_probe(enc.slice(0, n3), inout info)
+    check info.color_type == 2
+    let d3 = png_decode(enc.slice(0, n3), inout info, inout dec)
+    check d3 == 4
+    check test_get_u8(dec, 0) == 0x77
+    check test_get_u8(dec, 1) == 0x88
+    check test_get_u8(dec, 2) == 0x99
+    check test_get_u8(dec, 3) == 0xff
+
+    px_op.free()
+    px_tr.free()
+    px_rgb.free()
+    enc.free()
+    dec.free()
+  }
+}
+
+test "PNG encode+decode roundtrip: odd sizes 13x17 and 191x137 (RGB, opaque RGBA, transparent RGBA)" {
+  provide { Alloc } {
+    let mut enc = BufU8::zeros(4096)
+    let mut dec = BufU8::zeros(4096)
+    let mut info = png_info_empty()
+
+    // Case A: 13x17 transparent RGBA with gradients + semi-transparent alpha
+    let w1: usize = 13
+    let h1: usize = 17
+    let mut img1 = BufU8::with_cap(w1 * h1 * 4)
+    for y in 0..h1 {
+      for x in 0..w1 {
+        let r: u8 = (x * 19 + y * 7) & 255
+        let g: u8 = (x * 5 + y * 13 + 40) & 255
+        let b: u8 = (255 + 256 - ((x * 11 + y * 3) & 255)) & 255
+        let a: u8 = select((x + y) % 5 == 0, 128, 255)
+        test_push_rgba(inout img1, r, g, b, a)
+      }
+    }
+    let n1 = png_encode_rgba(img1.as_slice(), w1, h1, inout enc)
+    check n1 > 40
+    check png_probe(enc.slice(0, n1), inout info)
+    check info.w == 13 && info.h == 17 && info.color_type == 6
+    let d1 = png_decode(enc.slice(0, n1), inout info, inout dec)
+    check d1 == w1 * h1 * 4
+    check png_fnv1a(dec.as_slice(), d1) == png_fnv1a(img1.as_slice(), d1)
+
+    // Case B: 191x137 opaque RGBA (auto-stripped to RGB8, exercises multi-filter + streaming)
+    let w2: usize = 191
+    let h2: usize = 137
+    let mut img2 = BufU8::with_cap(w2 * h2 * 4)
+    let mut img3 = BufU8::with_cap(w2 * h2 * 3)
+    let mut rng: u64 = 0x123456789abcdef0
+    for y in 0..h2 {
+      for x in 0..w2 {
+        rng = rng ^ (rng >> 12)
+        rng = rng ^ (rng << 25)
+        rng = rng ^ (rng >> 27)
+        let rv = (rng * 0x2545f4914f6cdd1d) >> 56
+        let r: u8 = (x + y + (rv & 31)) & 255
+        let g: u8 = (y * 2 + ((rv >> 3) & 31)) & 255
+        let b: u8 = (x * 3 + ((rv >> 5) & 15)) & 255
+        test_push_rgba(inout img2, r, g, b, 255)
+        test_push_rgb(inout img3, r, g, b)
+      }
+    }
+    let n2 = png_encode_rgba(img2.as_slice(), w2, h2, inout enc)
+    check n2 > 100
+    check png_probe(enc.slice(0, n2), inout info)
+    check info.w == 191 && info.h == 137 && info.color_type == 2
+    let d2 = png_decode(enc.slice(0, n2), inout info, inout dec)
+    check d2 == w2 * h2 * 4
+    check png_fnv1a(dec.as_slice(), d2) == png_fnv1a(img2.as_slice(), d2)
+
+    // Case C: 191x137 packed RGB8 (`png_encode_rgb`)
+    let n3 = png_encode_rgb(img3.as_slice(), w2, h2, inout enc)
+    check n3 > 100
+    let d3 = png_decode(enc.slice(0, n3), inout info, inout dec)
+    check d3 == w2 * h2 * 4
+    check png_fnv1a(dec.as_slice(), d3) == png_fnv1a(img2.as_slice(), d3)
+
+    img1.free()
+    img2.free()
+    img3.free()
+    enc.free()
+    dec.free()
+  }
+}
+
+test "PNG multi-block streaming (>64 KiB): both photo-residual Huffman AND flat UI LZ77 paths" {
+  provide { Alloc } {
+    let mut enc = BufU8::zeros(4096)
+    let mut dec = BufU8::zeros(4096)
+    let mut info = png_info_empty()
+
+    // 256x128 noisy photo-like RGBA (raw RGB = 98,432 bytes > 65,535 -> 2+ blocks, photo path!)
+    let w: usize = 256
+    let h: usize = 128
+    let mut photo = BufU8::with_cap(w * h * 4)
+    let mut s: u64 = 0x9e3779b97f4a7c15
+    for y in 0..h {
+      for x in 0..w {
+        s = s ^ (s >> 12)
+        s = s ^ (s << 25)
+        s = s ^ (s >> 27)
+        let v = (s * 0x2545f4914f6cdd1d) >> 40
+        let r: u8 = (x + (v & 63)) & 255
+        let g: u8 = (y * 2 + ((v >> 6) & 63)) & 255
+        let b: u8 = ((x ^ y) + ((v >> 12) & 63)) & 255
+        test_push_rgba(inout photo, r, g, b, 255)
+      }
+    }
+    let np = png_encode_rgba(photo.as_slice(), w, h, inout enc)
+    check np > 1000
+    let dp = png_decode(enc.slice(0, np), inout info, inout dec)
+    check dp == w * h * 4
+    check png_fnv1a(dec.as_slice(), dp) == png_fnv1a(photo.as_slice(), dp)
+
+    // 256x128 flat tiled UI RGBA (LZ77 + RLE path -> high compression ratio!)
+    let mut ui = BufU8::with_cap(w * h * 4)
+    for y in 0..h {
+      for x in 0..w {
+        let tx = x & 31
+        let ty = y & 31
+        if tx == 0 || ty == 0 {
+          test_push_rgba(inout ui, 80, 90, 110, 255)
+        } else if ty < 8 {
+          test_push_rgba(inout ui, 48, 52, 64, 255)
+        } else {
+          test_push_rgba(inout ui, 24, 26, 32, 255)
+        }
+      }
+    }
+    let nu = png_encode_rgba(ui.as_slice(), w, h, inout enc)
+    check nu > 50
+    // UI should compress > 30x smaller than raw 98 KB!
+    check nu < 3000
+    let du = png_decode(enc.slice(0, nu), inout info, inout dec)
+    check du == w * h * 4
+    check png_fnv1a(dec.as_slice(), du) == png_fnv1a(ui.as_slice(), du)
+
+    // Invalid PNG rejected cleanly
+    check !png_probe("not a png file at all!", inout info)
+
+    photo.free()
+    ui.free()
+    enc.free()
+    dec.free()
+  }
+}
+
+test "PNG Result API + defer + SIMD Sub4/Sub3 unfilter" {
+  provide { Alloc } {
+    // Transparent horizontal gradient (64x16 RGBA) triggers Sub4 SIMD alignr+swizzle path
+    let w: usize = 64
+    let h: usize = 16
+    let mut img = BufU8::with_cap(w * h * 4)
+    defer { img.free() }
+    for y in 0..h {
+      for x in 0..w {
+        let r: u8 = (x * 4) & 255
+        let g: u8 = (x * 3 + y * 2) & 255
+        let b: u8 = (255 - x * 2) & 255
+        let a: u8 = (128 + (x & 127)) & 255
+        test_push_rgba(inout img, r, g, b, a)
+      }
+    }
+    let enc_res = png_encode_rgba_result(img.as_slice(), w, h)
+    check enc_res.is_ok()
+    match enc_res {
+      Ok(enc_buf) => {
+        defer { enc_buf.free() }
+        let mut info = png_info_empty()
+        let dec_res = png_decode_result(enc_buf.as_slice(), inout info)
+        check dec_res.is_ok()
+        check info.w == 64 && info.h == 16 && info.color_type == 6
+        match dec_res {
+          Ok(dec_buf) => {
+            defer { dec_buf.free() }
+            check dec_buf.len == w * h * 4
+            check png_fnv1a(dec_buf.as_slice(), dec_buf.len) == png_fnv1a(img.as_slice(), img.len)
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+
+    // Invalid PNG returns Err cleanly via Result API
+    let mut bad_info = png_info_empty()
+    let bad_res = png_decode_result("bad png", inout bad_info)
+    check bad_res.is_err()
+    match bad_res {
+      Ok(b) => { b.free(); check false }
+      Err(code) => { check code == 1 }
+    }
+  }
+}

@@ -1,0 +1,1 @@
+theorem t(x: u64) requires x == 6 ensures (x & 5) == 0 { omega }

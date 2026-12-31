@@ -1,0 +1,15 @@
+fn f(x: u64) -> u64
+  requires x <= 1000
+  ensures result >= 256
+{
+  if x == 1 {
+    let y: u8 = 255
+    let mut z = y
+    z = z + 1
+    z as u64
+  } else { 256 }
+} proof { omega }
+
+fn main() with { Fs } {
+  Fs.print_u64(f(1))
+}

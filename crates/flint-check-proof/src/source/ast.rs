@@ -1,0 +1,716 @@
+//! Core AST, type, contract, and source-binding IR definitions.
+
+use crate::{BigInt, CmpOp, Formula, Term};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const U64_MAX: i128 = u64::MAX as i128;
+const U32_MAX: i128 = u32::MAX as i128;
+const U16_MAX: i128 = u16::MAX as i128;
+const U8_MAX: i128 = u8::MAX as i128;
+const I64_MIN: i128 = i64::MIN as i128;
+const I64_MAX: i128 = i64::MAX as i128;
+const I32_MIN: i128 = i32::MIN as i128;
+const I32_MAX: i128 = i32::MAX as i128;
+const I16_MIN: i128 = i16::MIN as i128;
+const I16_MAX: i128 = i16::MAX as i128;
+const I8_MIN: i128 = i8::MIN as i128;
+const I8_MAX: i128 = i8::MAX as i128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IntTy { Bool, U8, U16, U32, U64, U128, Usize, I8, I16, I32, I64, I128, Isize }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ConstVal {
+    pub(super) ty: IntTy,
+    pub(super) val: BigInt,
+}
+
+impl IntTy {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Bool => "bool", Self::U8 => "u8", Self::U16 => "u16",
+            Self::U32 => "u32", Self::U64 => "u64", Self::U128 => "u128", Self::Usize => "usize",
+            Self::I8 => "i8", Self::I16 => "i16", Self::I32 => "i32",
+            Self::I64 => "i64", Self::I128 => "i128", Self::Isize => "isize",
+        }
+    }
+    pub(super) fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "bool" => Some(Self::Bool), "u8" => Some(Self::U8), "u16" => Some(Self::U16),
+            "u32" => Some(Self::U32), "u64" => Some(Self::U64), "u128" => Some(Self::U128),
+            "usize" => Some(Self::Usize),
+            "i8" => Some(Self::I8), "i16" => Some(Self::I16), "i32" => Some(Self::I32),
+            "i64" => Some(Self::I64), "i128" => Some(Self::I128), "isize" => Some(Self::Isize),
+            _ => None,
+        }
+    }
+    pub(super) fn bounds(self) -> (BigInt, BigInt) {
+        match self {
+            Self::Bool => (BigInt::zero(), BigInt::one()),
+            Self::U8 => (BigInt::zero(), BigInt::from_i128(U8_MAX)),
+            Self::U16 => (BigInt::zero(), BigInt::from_i128(U16_MAX)),
+            Self::U32 => (BigInt::zero(), BigInt::from_i128(U32_MAX)),
+            Self::U64 | Self::Usize => (BigInt::zero(), BigInt::from_i128(U64_MAX)),
+            Self::U128 => (BigInt::zero(), BigInt::u128_max()),
+            Self::I8 => (BigInt::from_i128(I8_MIN), BigInt::from_i128(I8_MAX)),
+            Self::I16 => (BigInt::from_i128(I16_MIN), BigInt::from_i128(I16_MAX)),
+            Self::I32 => (BigInt::from_i128(I32_MIN), BigInt::from_i128(I32_MAX)),
+            Self::I64 | Self::Isize => (BigInt::from_i128(I64_MIN), BigInt::from_i128(I64_MAX)),
+            Self::I128 => (BigInt::i128_min(), BigInt::i128_max()),
+        }
+    }
+    /// Return `true` if every value of `other` is also a value of `self`.
+    pub(super) fn contains(self, other: Self) -> bool {
+        let ((lo, hi), (olo, ohi)) = (self.bounds(), other.bounds());
+        lo <= olo && hi >= ohi
+    }
+    pub(super) fn contains_range(self, lo: &BigInt, hi: &BigInt) -> bool {
+        let (tlo, thi) = self.bounds();
+        tlo <= *lo && thi >= *hi
+    }
+    /// The two obligations that `t` is a value of this type.
+    pub(super) fn range_obligations(self, t: &Term) -> [Formula; 2] {
+        let (lo, hi) = self.bounds();
+        [Formula::Cmp(CmpOp::Ge, t.clone(), Term::Int(lo)), Formula::Cmp(CmpOp::Le, t.clone(), Term::Int(hi))]
+    }
+    pub(super) fn bits(self) -> u32 {
+        match self {
+            Self::Bool => 1, Self::U8 | Self::I8 => 8, Self::U16 | Self::I16 => 16,
+            Self::U32 | Self::I32 => 32,
+            Self::U64 | Self::Usize | Self::I64 | Self::Isize => 64,
+            Self::U128 | Self::I128 => 128,
+        }
+    }
+    pub(super) fn is_signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128 | Self::Isize)
+    }
+}
+
+pub(super) fn parse_buf_ctor_name(callee: &str) -> Option<(IntTy, &'static str)> {
+    let (ty_part, method) = callee.split_once("::")?;
+    let m = match method {
+        "new" => "new",
+        "with_cap" => "with_cap",
+        _ => return None,
+    };
+    if let Some(inner) = ty_part.strip_prefix("Buf<").and_then(|s| s.strip_suffix('>')) {
+        return Some((IntTy::from_name(inner)?, m));
+    }
+    let et = match ty_part {
+        "BufU8" => IntTy::U8,
+        "BufU16" => IntTy::U16,
+        "BufU32" => IntTy::U32,
+        "BufU64" => IntTy::U64,
+        "BufU128" => IntTy::U128,
+        "BufUsize" => IntTy::Usize,
+        "BufI8" => IntTy::I8,
+        "BufI16" => IntTy::I16,
+        "BufI32" => IntTy::I32,
+        "BufI64" => IntTy::I64,
+        "BufI128" => IntTy::I128,
+        "BufIsize" => IntTy::Isize,
+        "BufBool" => IntTy::Bool,
+        _ => return None,
+    };
+    Some((et, m))
+}
+
+pub(super) fn parse_opaque_buf_ctor_name(callee: &str, type_params: &[String]) -> Option<&'static str> {
+    let (ty_part, method) = callee.split_once("::")?;
+    let m = match method {
+        "new" => "new",
+        "with_cap" => "with_cap",
+        _ => return None,
+    };
+    let inner = ty_part.strip_prefix("Buf<").and_then(|s| s.strip_suffix('>'))?;
+    if type_params.iter().any(|tp| tp == inner) {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+pub(super) fn is_pow2_u64(v: u64) -> bool { v != 0 && (v & (v - 1)) == 0 }
+pub(super) fn struct_field_var(v: &str, f: &str) -> String { format!("{v}__f_{f}") }
+pub(super) fn struct_path_var(root: &str, path: &[String]) -> String {
+    let mut s = root.to_string();
+    for f in path {
+        s.push_str("__f_");
+        s.push_str(f);
+    }
+    s
+}
+pub(super) fn old_struct_path_var(root: &str, path: &[String]) -> String {
+    format!("__old_{}", struct_path_var(root, path))
+}
+pub(super) fn enum_tag_var(v: &str) -> String { format!("{v}__tag") }
+pub(super) fn enum_payload_var(v: &str, vi: usize, pi: usize) -> String { format!("{v}__v{vi}_p{pi}") }
+pub(super) fn old_enum_tag_var(v: &str) -> String { format!("__old_{v}__tag") }
+pub(super) fn old_enum_payload_var(v: &str, vi: usize, pi: usize) -> String { format!("__old_{v}__v{vi}_p{pi}") }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EnumSchema {
+    pub(super) name: String,
+    pub(super) base_name: String,
+    pub(super) variants: Vec<(String, Vec<IntTy>)>,
+}
+
+impl EnumSchema {
+    pub(super) fn option(t: IntTy) -> Self {
+        Self {
+            name: format!("Option<{}>", t.as_str()),
+            base_name: "Option".to_string(),
+            variants: vec![("None".to_string(), Vec::new()), ("Some".to_string(), vec![t])],
+        }
+    }
+    pub(super) fn result(t: IntTy, e: IntTy) -> Self {
+        Self {
+            name: format!("Result<{}, {}>", t.as_str(), e.as_str()),
+            base_name: "Result".to_string(),
+            variants: vec![("Ok".to_string(), vec![t]), ("Err".to_string(), vec![e])],
+        }
+    }
+    pub(super) fn variant_info(&self, variant: &str) -> Option<(usize, &[IntTy])> {
+        self.variants.iter().enumerate().find(|(_, (vn, _))| vn == variant).map(|(i, (_, ps))| (i, ps.as_slice()))
+    }
+}
+
+pub(super) fn enum_domain_axioms_for(
+    tag_var: &str,
+    payload_var: impl Fn(usize, usize) -> String,
+    schema: &EnumSchema,
+) -> Vec<Formula> {
+    let mut out = Vec::new();
+    let max_tag = schema.variants.len().saturating_sub(1) as i128;
+    out.push(Formula::Cmp(CmpOp::Ge, Term::Var(tag_var.to_string()), Term::Int(BigInt::zero())));
+    out.push(Formula::Cmp(CmpOp::Le, Term::Var(tag_var.to_string()), Term::Int(BigInt::from_i128(max_tag))));
+    for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
+        if ptys.is_empty() { continue; }
+        let mut bs = Vec::with_capacity(ptys.len() * 2);
+        for (pi, &pit) in ptys.iter().enumerate() {
+            let (lo, hi) = pit.bounds();
+            let pv = payload_var(vi, pi);
+            bs.push(Formula::Cmp(CmpOp::Ge, Term::Var(pv.clone()), Term::Int(lo)));
+            bs.push(Formula::Cmp(CmpOp::Le, Term::Var(pv), Term::Int(hi)));
+        }
+        out.push(Formula::Implies(
+            Box::new(Formula::Cmp(CmpOp::Eq, Term::Var(tag_var.to_string()), Term::Int(BigInt::from_i128(vi as i128)))),
+            Box::new(Formula::and_f(bs)),
+        ));
+    }
+    out
+}
+
+pub(super) fn enum_domain_axioms(v: &str, schema: &EnumSchema) -> Vec<Formula> {
+    enum_domain_axioms_for(&enum_tag_var(v), |vi, pi| enum_payload_var(v, vi, pi), schema)
+}
+
+pub(super) fn old_enum_domain_axioms(v: &str, schema: &EnumSchema) -> Vec<Formula> {
+    enum_domain_axioms_for(&old_enum_tag_var(v), |vi, pi| old_enum_payload_var(v, vi, pi), schema)
+}
+
+pub(super) fn subst_enum_var_to_var(mut f: Formula, dst: &str, src: &str, schema: &EnumSchema) -> Formula {
+    f = f.subst(&enum_tag_var(dst), &Term::Var(enum_tag_var(src)));
+    for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
+        for pi in 0..ptys.len() {
+            f = f.subst(&enum_payload_var(dst, vi, pi), &Term::Var(enum_payload_var(src, vi, pi)));
+        }
+    }
+    f
+}
+
+pub(super) fn subst_old_enum_to_var(mut f: Formula, var: &str, schema: &EnumSchema) -> Formula {
+    f = f.subst(&old_enum_tag_var(var), &Term::Var(enum_tag_var(var)));
+    for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
+        for pi in 0..ptys.len() {
+            f = f.subst(&old_enum_payload_var(var, vi, pi), &Term::Var(enum_payload_var(var, vi, pi)));
+        }
+    }
+    f
+}
+
+pub(super) fn subst_enum_var_to_ctor(mut f: Formula, dst: &str, vi: usize, payload_terms: &[Term]) -> Formula {
+    f = f.subst(&enum_tag_var(dst), &Term::Int(BigInt::from_i128(vi as i128)));
+    for (pi, pt) in payload_terms.iter().enumerate() {
+        f = f.subst(&enum_payload_var(dst, vi, pi), pt);
+    }
+    f
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RawTy {
+    Named(String),
+    Refined { base: String, lo: BigInt, hi: BigInt },
+    Slice(Box<RawTy>),
+    Buf(Box<RawTy>),
+    Array(usize, Box<RawTy>),
+    Generic { name: String, args: Vec<RawTy> },
+    Void,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RetTy {
+    Void,
+    Scalar(IntTy),
+    Enum(EnumSchema),
+    Buf(IntTy),
+    OpaqueBuf(String),
+    TypeParam(String),
+}
+
+impl RetTy {
+    pub(super) fn as_int(&self) -> Option<IntTy> {
+        match self { Self::Scalar(it) => Some(*it), _ => None }
+    }
+    pub(super) fn as_enum(&self) -> Option<&EnumSchema> {
+        match self { Self::Enum(es) => Some(es), _ => None }
+    }
+    pub(super) fn as_buf(&self) -> Option<IntTy> {
+        match self { Self::Buf(et) => Some(*et), _ => None }
+    }
+    pub(super) fn is_buf(&self) -> bool {
+        matches!(self, Self::Buf(_) | Self::OpaqueBuf(_))
+    }
+    pub(super) fn is_void(&self) -> bool {
+        matches!(self, Self::Void)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ParamKind {
+    Scalar { ty: IntTy, lo: BigInt, hi: BigInt },
+    Slice(IntTy),
+    Array(usize, IntTy),
+    Struct(String),
+    Enum(EnumSchema),
+    TypeParam(String),
+    OpaqueSlice(String),
+    OpaqueBuf(String),
+    OpaqueArray(usize, String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum StructFieldTy {
+    Scalar { ty: IntTy, lo: BigInt, hi: BigInt },
+    Slice(IntTy),
+    Array(usize, IntTy),
+    Struct(String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ParsedStruct {
+    pub(super) fields: Vec<(String, StructFieldTy)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum LeafFieldKind {
+    Scalar { ty: IntTy, lo: BigInt, hi: BigInt },
+    Slice(IntTy),
+    Array(usize, IntTy),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ResolvedFieldKind {
+    Scalar(IntTy),
+    Slice,
+    Array,
+    Struct(String),
+}
+
+fn flatten_struct_fields_inner(
+    st_name: &str,
+    structs: &BTreeMap<String, ParsedStruct>,
+    prefix: &mut Vec<String>,
+    visiting: &mut BTreeSet<String>,
+    out: &mut Vec<(Vec<String>, LeafFieldKind)>,
+) -> Option<()> {
+    let ps = structs.get(st_name)?;
+    if ps.fields.is_empty() || !visiting.insert(st_name.to_string()) {
+        return None;
+    }
+    for (fname, fty) in &ps.fields {
+        prefix.push(fname.clone());
+        match fty {
+            StructFieldTy::Scalar { ty, lo, hi } => {
+                out.push((prefix.clone(), LeafFieldKind::Scalar { ty: *ty, lo: lo.clone(), hi: hi.clone() }));
+            }
+            StructFieldTy::Slice(et) => {
+                out.push((prefix.clone(), LeafFieldKind::Slice(*et)));
+            }
+            StructFieldTy::Array(len, et) => {
+                out.push((prefix.clone(), LeafFieldKind::Array(*len, *et)));
+            }
+            StructFieldTy::Struct(sub) => {
+                if flatten_struct_fields_inner(sub, structs, prefix, visiting, out).is_none() {
+                    prefix.pop();
+                    visiting.remove(st_name);
+                    return None;
+                }
+            }
+        }
+        prefix.pop();
+    }
+    visiting.remove(st_name);
+    Some(())
+}
+
+pub(super) fn flatten_struct_fields(
+    st_name: &str,
+    structs: &BTreeMap<String, ParsedStruct>,
+) -> Option<Vec<(Vec<String>, LeafFieldKind)>> {
+    let mut out = Vec::new();
+    let mut prefix = Vec::new();
+    let mut visiting = BTreeSet::new();
+    flatten_struct_fields_inner(st_name, structs, &mut prefix, &mut visiting, &mut out)?;
+    if out.is_empty() { None } else { Some(out) }
+}
+
+pub(super) fn resolve_field_path_type(
+    st_name: &str,
+    path: &[String],
+    structs: &BTreeMap<String, ParsedStruct>,
+) -> Option<ResolvedFieldKind> {
+    if path.is_empty() {
+        return Some(ResolvedFieldKind::Struct(st_name.to_string()));
+    }
+    let mut cur_st = st_name.to_string();
+    for (idx, seg) in path.iter().enumerate() {
+        let ps = structs.get(&cur_st)?;
+        let (_, fty) = ps.fields.iter().find(|(n, _)| n == seg)?;
+        let is_last = idx + 1 == path.len();
+        match fty {
+            StructFieldTy::Struct(sub) => {
+                if is_last {
+                    return Some(ResolvedFieldKind::Struct(sub.clone()));
+                }
+                cur_st = sub.clone();
+            }
+            StructFieldTy::Scalar { ty, .. } => {
+                if !is_last { return None; }
+                return Some(ResolvedFieldKind::Scalar(*ty));
+            }
+            StructFieldTy::Slice(_) => {
+                if !is_last { return None; }
+                return Some(ResolvedFieldKind::Slice);
+            }
+            StructFieldTy::Array(_, _) => {
+                if !is_last { return None; }
+                return Some(ResolvedFieldKind::Array);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn extract_ast_field_chain(e: &AstExpr) -> Option<(String, Vec<String>)> {
+    match e {
+        AstExpr::Var(n) => Some((n.clone(), Vec::new())),
+        AstExpr::Field(b, f) => {
+            let (root, mut path) = extract_ast_field_chain(b)?;
+            path.push(f.clone());
+            Some((root, path))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum SpecParamKind {
+    Scalar { ty: IntTy, lo: BigInt, hi: BigInt },
+    Slice { lo: BigInt, hi: BigInt },
+    Array { len: usize, lo: BigInt, hi: BigInt },
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum SpecBody {
+    Term(Term),
+    Formula(Formula),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SpecDef {
+    pub(super) name: String,
+    pub(super) params: Vec<(String, SpecParamKind)>,
+    pub(super) ret_ty: IntTy,
+    pub(super) is_recursive: bool,
+    pub(super) requires: Vec<Formula>,
+    pub(super) ensures: Vec<Formula>,
+    pub(super) decreases: Option<Term>,
+    pub(super) body: SpecBody,
+}
+
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(super) enum SpecKind {
+    ByteCount,
+    RangeProd,
+    General(SpecDef),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SpecInfo {
+    pub(super) kind: SpecKind,
+    pub(super) ret_ty: Option<IntTy>,
+}
+
+pub(super) fn encode_specfn_symbol(name: &str, slice_args: &[String]) -> String {
+    if slice_args.is_empty() {
+        format!("__specfn:{name}")
+    } else {
+        format!("__specfn:{name}:{}", slice_args.join(":"))
+    }
+}
+
+pub(super) fn decode_specfn_symbol(sym: &str) -> Option<(&str, Vec<&str>)> {
+    let rest = sym.strip_prefix("__specfn:")?;
+    let mut parts = rest.split(':');
+    let name = parts.next()?;
+    if name.is_empty() {
+        return None;
+    }
+    let slice_args: Vec<&str> = parts.collect();
+    Some((name, slice_args))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ParsedSpecRaw {
+    pub(super) name: String,
+    pub(super) params: Vec<(String, ParamKind)>,
+    pub(super) ret_ty: Option<IntTy>,
+    pub(super) requires: Vec<AstExpr>,
+    pub(super) ensures: Vec<AstExpr>,
+    pub(super) decreases: Option<AstExpr>,
+    pub(super) body: AstBlock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AstBin { Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor, Shl, Shr }
+
+#[derive(Clone, Debug)]
+pub(super) struct AstArg { pub(super) is_inout: bool, pub(super) expr: AstExpr }
+
+#[derive(Clone, Debug)]
+pub(super) enum AstPat {
+    Wildcard,
+    Bind(String),
+    Int(BigInt),
+    Bool(bool),
+    Variant { enum_name: String, variant: String, binds: Vec<AstPat> },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AstMatchArm {
+    pub(super) pat: AstPat,
+    pub(super) guard: Option<AstExpr>,
+    pub(super) body: AstExpr,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum AstExpr {
+    Int(BigInt),
+    /// `b'x'`: a literal of type `u8`.
+    Byte(u8),
+    Bool(bool),
+    Var(String),
+    Field(Box<AstExpr>, String),
+    Index(Box<AstExpr>, Box<AstExpr>),
+    SliceRange(Box<AstExpr>, Box<AstExpr>, Box<AstExpr>),
+    Neg(Box<AstExpr>),
+    Not(Box<AstExpr>),
+    Cast(Box<AstExpr>, String),
+    Bin(AstBin, Box<AstExpr>, Box<AstExpr>),
+    Cmp(CmpOp, Box<AstExpr>, Box<AstExpr>),
+    Logic { is_and: bool, a: Box<AstExpr>, b: Box<AstExpr> },
+    Implies(Box<AstExpr>, Box<AstExpr>),
+    Forall { var: String, lo: Box<AstExpr>, hi: Box<AstExpr>, inc: bool, body: Box<AstExpr> },
+    Exists { var: String, lo: Box<AstExpr>, hi: Box<AstExpr>, inc: bool, body: Box<AstExpr> },
+    Min(Box<AstExpr>, Box<AstExpr>),
+    Max(Box<AstExpr>, Box<AstExpr>),
+    Old(String),
+    OldPath(String, Vec<String>),
+    Call { callee: String, type_args: Vec<RawTy>, args: Vec<AstArg> },
+    MethodCall { recv: Box<AstExpr>, method: String, args: Vec<AstArg> },
+    StructLit { name: String, fields: Vec<(String, AstExpr)> },
+    EnumLit { enum_name: String, variant: String, payloads: Vec<AstExpr> },
+    Match { scrutinee: Box<AstExpr>, arms: Vec<AstMatchArm> },
+    If { cond: Box<AstExpr>, then_b: AstBlock, else_b: Option<AstBlock> },
+    IfLet { pat: AstPat, scrutinee: Box<AstExpr>, then_b: AstBlock, else_b: Option<AstBlock> },
+    Block(AstBlock),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum AstStmt {
+    Let { name: String, ty: Option<ParamKind>, init: AstExpr },
+    AssignVar { name: String, val: AstExpr },
+    AssignField { base: String, path: Vec<String>, val: AstExpr },
+    AssignIdx { arr: String, idx: AstExpr, val: AstExpr },
+    AssignFieldIdx { base: String, path: Vec<String>, idx: AstExpr, val: AstExpr },
+    Return(Option<AstExpr>),
+    If { cond: AstExpr, then_b: AstBlock, else_b: Option<AstBlock> },
+    IfLet { pat: AstPat, scrutinee: AstExpr, then_b: AstBlock, else_b: Option<AstBlock> },
+    While { label: Option<String>, cond: AstExpr, invariants: Vec<AstExpr>, decreases: Option<AstExpr>, body: AstBlock },
+    ForRange { label: Option<String>, var: String, lo: AstExpr, hi: AstExpr, invariants: Vec<AstExpr>, body: AstBlock },
+    Break(Option<String>),
+    Continue(Option<String>),
+    Check(AstExpr),
+    Assert { pred: AstExpr, witnesses: Vec<AstExpr> },
+    Witness(Vec<AstExpr>),
+    UseLemma { name: String, args: Vec<AstExpr> },
+    Expr(AstExpr),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AstBlock { pub(super) stmts: Vec<AstStmt>, pub(super) tail: Option<Box<AstExpr>> }
+
+#[derive(Clone, Debug)]
+pub(super) enum Step {
+    Intro(String),
+    Witness(Term, Option<Formula>),
+    Assert(Formula, Vec<Term>, Option<Formula>),
+    UseLemma(String, Vec<Term>, Option<Formula>),
+    ByCases(Formula, Option<Formula>, Vec<Step>, Option<Vec<Step>>),
+    Induction(String, Vec<Step>, Vec<Step>),
+    Omega,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedTheorem {
+    pub(crate) is_lemma: bool,
+    pub(crate) name: String,
+    pub(crate) param_sig: String,
+    pub(super) params: Vec<(String, ParamKind)>,
+    pub(crate) requires: Vec<Formula>,
+    pub(super) requires_spec_wf: Option<Formula>,
+    pub(crate) ensures: Vec<Formula>,
+    pub(super) ensures_spec_wf: Option<Formula>,
+    pub(super) ensures_safety: Vec<Formula>,
+    pub(super) shift_safety_goal: Option<Formula>,
+    pub(super) steps: Vec<Step>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BoundFnInfo {
+    pub(crate) name: String,
+    pub(crate) param_sig: String,
+    pub(crate) ret_sig: String,
+    pub(crate) requires: Vec<Formula>,
+    pub(crate) ensures: Vec<Formula>,
+}
+
+pub(super) const ENTRY_DECREASES_VAR: &str = "__entry_decreases";
+
+pub(super) fn expr_contains_old(e: &AstExpr) -> bool {
+    match e {
+        AstExpr::Old(_) | AstExpr::OldPath(_, _) => true,
+        AstExpr::Int(_) | AstExpr::Byte(_) | AstExpr::Bool(_) | AstExpr::Var(_) => false,
+        AstExpr::Field(b, _) | AstExpr::Neg(b) | AstExpr::Not(b) | AstExpr::Cast(b, _) => expr_contains_old(b),
+        AstExpr::Index(a, b)
+        | AstExpr::Bin(_, a, b)
+        | AstExpr::Cmp(_, a, b)
+        | AstExpr::Logic { a, b, .. }
+        | AstExpr::Implies(a, b)
+        | AstExpr::Min(a, b)
+        | AstExpr::Max(a, b) => expr_contains_old(a) || expr_contains_old(b),
+        AstExpr::SliceRange(a, b, c) => expr_contains_old(a) || expr_contains_old(b) || expr_contains_old(c),
+        AstExpr::Forall { lo, hi, body, .. } | AstExpr::Exists { lo, hi, body, .. } => {
+            expr_contains_old(lo) || expr_contains_old(hi) || expr_contains_old(body)
+        }
+        AstExpr::Call { callee, args, .. } => callee == "old" || args.iter().any(|a| expr_contains_old(&a.expr)),
+        AstExpr::MethodCall { recv, args, .. } => expr_contains_old(recv) || args.iter().any(|a| expr_contains_old(&a.expr)),
+        AstExpr::StructLit { fields, .. } => fields.iter().any(|(_, fe)| expr_contains_old(fe)),
+        AstExpr::EnumLit { payloads, .. } => payloads.iter().any(expr_contains_old),
+        AstExpr::Match { scrutinee, arms } => {
+            expr_contains_old(scrutinee)
+                || arms.iter().any(|a| a.guard.as_ref().is_some_and(expr_contains_old) || expr_contains_old(&a.body))
+        }
+        AstExpr::If { cond, then_b, else_b } => {
+            expr_contains_old(cond)
+                || then_b.tail.as_deref().is_some_and(expr_contains_old)
+                || else_b.as_ref().and_then(|eb| eb.tail.as_deref()).is_some_and(expr_contains_old)
+        }
+        AstExpr::IfLet { scrutinee, then_b, else_b, .. } => {
+            expr_contains_old(scrutinee)
+                || then_b.tail.as_deref().is_some_and(expr_contains_old)
+                || else_b.as_ref().and_then(|eb| eb.tail.as_deref()).is_some_and(expr_contains_old)
+        }
+        AstExpr::Block(b) => b.tail.as_deref().is_some_and(expr_contains_old),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct FnContract {
+    pub(super) display_name: String,
+    pub(super) short_name: String,
+    pub(super) params: Vec<(String, ParamKind, bool /* is_inout */)>,
+    pub(super) ret_ty: RetTy,
+    pub(super) has_effects: bool,
+    pub(super) has_proof: bool,
+    pub(super) requires: Vec<AstExpr>,
+    pub(super) ensures: Vec<AstExpr>,
+    pub(super) decreases: Option<AstExpr>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ParsedPureFn {
+    pub(super) display_name: String,
+    pub(super) type_params: Vec<String>,
+    pub(super) param_sig: String,
+    pub(super) ret_sig: String,
+    pub(super) params: Vec<(String, ParamKind, bool /* is_inout */)>,
+    pub(super) ret_ty: RetTy,
+    pub(super) requires: Vec<AstExpr>,
+    pub(super) ensures: Vec<AstExpr>,
+    pub(super) decreases: Option<AstExpr>,
+    pub(super) body: AstBlock,
+    pub(super) steps: Vec<Step>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ParsedGenericFn {
+    pub(super) type_params: Vec<String>,
+    pub(super) params: Vec<(String, RawTy, bool /* is_inout */)>,
+    pub(super) ret_ty: RawTy,
+    pub(super) has_effects: bool,
+    pub(super) has_disallowed_effects: bool,
+    pub(super) has_proof: bool,
+    pub(super) requires: Vec<AstExpr>,
+    pub(super) ensures: Vec<AstExpr>,
+    pub(super) decreases: Option<AstExpr>,
+    pub(super) body: Result<AstBlock, String>,
+    pub(super) proof_toks: Vec<super::lex::Tok>,
+}
+
+pub(crate) struct SourceBindReport {
+    pub(crate) theorems: Vec<ParsedTheorem>,
+    pub(crate) bound_fns: Vec<BoundFnInfo>,
+    pub(crate) unbound_fns: Vec<(String, String)>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) unproven_termination_deps: BTreeMap<String, Vec<String>>,
+}
+
+pub(super) struct ParsedSource {
+    pub(super) structs: BTreeMap<String, ParsedStruct>,
+    pub(super) enums: BTreeMap<String, EnumSchema>,
+    pub(super) consts: BTreeMap<String, ConstVal>,
+    pub(super) specs: BTreeMap<String, SpecInfo>,
+    pub(super) spec_vcs: Vec<ExpectedVc>,
+    pub(super) spec_warnings: Vec<String>,
+    pub(super) theorems: Vec<ParsedTheorem>,
+    pub(super) fn_contracts: BTreeMap<String, FnContract>,
+    pub(super) methods: BTreeMap<(String, String), FnContract>,
+    pub(super) pure_fns: BTreeMap<String, ParsedPureFn>,
+    pub(super) fn_parse_reasons: BTreeMap<String, String>,
+    pub(super) fn_names: BTreeSet<String>,
+    pub(super) verified_fn_names: BTreeSet<String>,
+    pub(super) generic_fns: BTreeMap<String, ParsedGenericFn>,
+    pub(super) generic_instance_origins: BTreeMap<String, String>,
+}
+
+pub(super) struct ExpectedVc {
+    pub(super) kind: &'static str,
+    pub(super) item: String,
+    pub(super) obligation: String,
+    pub(super) arr_bounds: BTreeMap<String, (BigInt, BigInt)>,
+    pub(super) hyps: Vec<Formula>,
+    pub(super) goal: Formula,
+}

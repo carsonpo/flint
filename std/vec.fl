@@ -1,0 +1,110 @@
+// std/vec.fl — 100% memory-safe owned growable `linear struct VecU64` and `linear struct VecU32`
+// backed by first-class `Buf<u64>` / `Buf<u32>`. Zero `provide { Unsafe }` blocks.
+
+linear struct VecU64 {
+  buf: Buf<u64>,
+  len: usize,
+}
+
+fn vec64_with_cap(cap: usize) -> VecU64 with { Alloc } {
+  let mut c = cap
+  if c < 8 { c = 8 }
+  let b = BufU64::with_cap(c)
+  VecU64 { buf: b, len: 0 }
+}
+
+fn vec64_new() -> VecU64 with { Alloc } {
+  vec64_with_cap(16)
+}
+
+fn vec64_push(inout v: VecU64, val: u64) with { Alloc } {
+  v.buf.push(val)
+  v.len = v.buf.len
+}
+
+fn vec64_get(v: VecU64, idx: usize) -> u64 {
+  if idx < v.buf.len {
+    return v.buf[idx]
+  }
+  0
+}
+
+fn vec64_set(inout v: VecU64, idx: usize, val: u64) {
+  if idx < v.buf.len {
+    v.buf[idx] = val
+  }
+}
+
+fn vec64_pop(inout v: VecU64) -> u64 {
+  if v.buf.len == 0 {
+    return 0
+  }
+  let val = v.buf.pop()
+  v.len = v.buf.len
+  val
+}
+
+fn vec64_clear(inout v: VecU64) {
+  v.buf.clear()
+  v.len = 0
+}
+
+fn vec64_free(move v: VecU64) with { Alloc } {
+  v.buf.free()
+  consume(move v)
+}
+
+// ---- VecU32 (compact token IDs, trie edges, CSR indices) ----
+
+linear struct VecU32 {
+  buf: Buf<u32>,
+  len: usize,
+}
+
+fn vec32_with_cap(cap: usize) -> VecU32 with { Alloc } {
+  let mut c = cap
+  if c < 16 { c = 16 }
+  let b = BufU32::with_cap(c)
+  VecU32 { buf: b, len: 0 }
+}
+
+fn vec32_new() -> VecU32 with { Alloc } {
+  vec32_with_cap(32)
+}
+
+fn vec32_push(inout v: VecU32, val: u32) with { Alloc } {
+  v.buf.push(val)
+  v.len = v.buf.len
+}
+
+fn vec32_get(v: VecU32, idx: usize) -> u32 {
+  if idx < v.buf.len {
+    return v.buf[idx]
+  }
+  0
+}
+
+fn vec32_set(inout v: VecU32, idx: usize, val: u32) {
+  if idx < v.buf.len {
+    v.buf[idx] = val
+  }
+}
+
+fn vec32_pop(inout v: VecU32) -> u32 {
+  if v.buf.len == 0 {
+    return 0
+  }
+  let val = v.buf.pop()
+  v.len = v.buf.len
+  val
+}
+
+fn vec32_clear(inout v: VecU32) {
+  v.buf.clear()
+  v.len = 0
+}
+
+fn vec32_free(move v: VecU32) with { Alloc } {
+  v.buf.free()
+  consume(move v)
+}

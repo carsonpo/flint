@@ -1,0 +1,296 @@
+// std/compress/deflate_tests.fl — Comprehensive unit tests for
+// `std/compress/deflate.fl` (CRC-32, Adler-32, raw DEFLATE, Zlib, Gzip, corrupt input)
+// and `std/compress/zip.fl` (ZIP reader/writer round-trip, stored + DEFLATE, corrupt handling).
+
+use "std/bytes.fl"
+use "std/compress/deflate.fl"
+use "std/compress/zip.fl"
+
+test "CRC-32 and Adler-32 standard RFC test vectors" {
+  // IEEE CRC-32 ("123456789" -> 0xCBF43926, "" -> 0x00000000)
+  check crc32("") == 0x00000000
+  check crc32("123456789") == 0xcbf43926
+  check crc32("The quick brown fox jumps over the lazy dog") == 0x414fa339
+
+  // Adler-32 ("Wikipedia" -> 0x11E60398, "" -> 0x00000001)
+  check adler32("") == 1
+  check adler32("Wikipedia") == 0x11e60398
+  check adler32("123456789") == 0x091e01de
+
+  // Slicing-by-8 path (>= 512 bytes) matches table path bit-for-bit
+  provide { Alloc } {
+    let mut big = BufU8::with_cap(2048)
+    for i in 0..2048 {
+      big.push(((i * 73 + 19) ^ (i >> 3)) & 255)
+    }
+    let mut tab = BufU32::zeros(2048)
+    crc32_fill_table(inout tab)
+    let c_direct = crc32(big.as_slice())
+    let c_table = crc32_update_table(0, big.as_slice(), tab.as_slice())
+    check c_direct == c_table
+
+    // Incremental update parity
+    let sl = big.as_slice()
+    check sl.len == 2048
+    let m1: usize = 777
+    let m2: usize = 2048
+    if m1 <= sl.len && m2 <= sl.len {
+      let c_part1 = crc32_update_table(0, sl[0..m1], tab.as_slice())
+      let c_part2 = crc32_update_table(c_part1, sl[m1..m2], tab.as_slice())
+      check c_part2 == c_table
+    }
+
+    // Adler-32 incremental update parity
+    let a_full = adler32(sl)
+    let a_p1 = adler32_update(1, sl, 0, 1000)
+    let a_p2 = adler32_update(a_p1, sl, 1000, 2048)
+    check a_p2 == a_full
+
+    tab.free()
+    big.free()
+  }
+}
+
+test "raw DEFLATE, Zlib, and Gzip round-trips across levels 0, 1, 6, 9" {
+  provide { Alloc } {
+    // 1. Empty input
+    let z0 = zlib_compress("", 6)
+    check z0.ok
+    let d0 = zlib_decompress(z0.buf.as_slice())
+    check d0.ok
+    check d0.buf.len == 0
+    deflate_buf_free(move z0)
+    deflate_buf_free(move d0)
+
+    let g0 = gzip_compress("", 6)
+    check g0.ok
+    let gd0 = gzip_decompress(g0.buf.as_slice())
+    check gd0.ok
+    check gd0.buf.len == 0
+    deflate_buf_free(move g0)
+    deflate_buf_free(move gd0)
+
+    // 2. Build a 40 KB mixed-entropy buffer (repetitive text + runs + pseudo-random)
+    let mut msg = BufU8::with_cap(40960)
+    for rep in 0..400 {
+      msg.extend_slice("Flint verified zero-Unsafe DEFLATE compression & decompression! ")
+      msg.push(b'0' + (rep % 10))
+      msg.push(b'\n')
+    }
+    // Add an RLE run of 600 identical bytes
+    for _r in 0..600 {
+      msg.push(b'A')
+    }
+    // Add a pseudo-random tail (incompressible)
+    let mut rng: u64 = 0x123456789abcdef0
+    for _k in 0..2048 {
+      rng = rng * 6364136223846793005 + 1442695040888963407
+      msg.push((rng >> 33) & 255)
+    }
+
+    let raw = msg.as_slice()
+
+    // Test levels 0 (stored), 1 (fast), 6 (default lazy), 9 (max)
+    let mut lvls: [4]u32 = [0; 4]
+    lvls[0] = 0
+    lvls[1] = 1
+    lvls[2] = 6
+    lvls[3] = 9
+
+    for li in 0..4 {
+      let lvl = lvls[li]
+      // Raw DEFLATE
+      let rc = deflate_compress(raw, lvl)
+      check rc.ok
+      if lvl > 0 {
+        check rc.buf.len < raw.len
+      }
+      let rd = deflate_decompress(rc.buf.as_slice())
+      check rd.ok
+      check slice_eq(rd.buf.as_slice(), raw)
+      deflate_buf_free(move rc)
+      deflate_buf_free(move rd)
+
+      // Zlib
+      let zc = zlib_compress(raw, lvl)
+      check zc.ok
+      let zd = zlib_decompress(zc.buf.as_slice())
+      check zd.ok
+      check slice_eq(zd.buf.as_slice(), raw)
+      deflate_buf_free(move zc)
+      deflate_buf_free(move zd)
+
+      // Gzip
+      let gc = gzip_compress(raw, lvl)
+      check gc.ok
+      let gd = gzip_decompress(gc.buf.as_slice())
+      check gd.ok
+      check slice_eq(gd.buf.as_slice(), raw)
+      deflate_buf_free(move gc)
+      deflate_buf_free(move gd)
+    }
+
+    msg.free()
+  }
+}
+
+test "incompressible data triggers stored block without bloat" {
+  provide { Alloc } {
+    let mut rnd = BufU8::with_cap(8192)
+    let mut s: u64 = 0xdeadbeefcafebabe
+    for _i in 0..8192 {
+      s = s * 6364136223846793005 + 1
+      rnd.push((s >> 40) & 255)
+    }
+    let sl = rnd.as_slice()
+    let zc = zlib_compress(sl, 6)
+    check zc.ok
+    // Stored block overhead is only 5 bytes + 6 bytes zlib framing
+    check zc.buf.len <= sl.len + 32
+    let zd = zlib_decompress(zc.buf.as_slice())
+    check zd.ok
+    check slice_eq(zd.buf.as_slice(), sl)
+    deflate_buf_free(move zc)
+    deflate_buf_free(move zd)
+    rnd.free()
+  }
+}
+
+test "corrupt and truncated inputs are safely rejected" {
+  provide { Alloc } {
+    // Truncated zlib
+    let d1 = zlib_decompress("x")
+    check !d1.ok
+    check d1.err == DEFLATE_ERR_SHORT()
+    deflate_buf_free(move d1)
+
+    // Bad zlib header checksum
+    let mut bad_z = BufU8::new()
+    bad_z.push(0x78)
+    bad_z.push(0x00)
+    bad_z.push(0x03)
+    bad_z.push(0x00)
+    bad_z.push(0x00)
+    bad_z.push(0x00)
+    bad_z.push(0x00)
+    bad_z.push(0x01)
+    let d2 = zlib_decompress(bad_z.as_slice())
+    check !d2.ok
+    check d2.err == DEFLATE_ERR_BAD_HEADER()
+    deflate_buf_free(move d2)
+    bad_z.free()
+
+    // Corrupted Adler-32 trailer
+    let mut valid_z = zlib_compress("hello corrupted checksum test!", 6)
+    check valid_z.ok
+    let last_idx = valid_z.buf.len - 1
+    if last_idx < valid_z.buf.len {
+      valid_z.buf[last_idx] = valid_z.buf[last_idx] ^ 0xff
+    }
+    let d3 = zlib_decompress(valid_z.buf.as_slice())
+    check !d3.ok
+    check d3.err == DEFLATE_ERR_CHECKSUM()
+    deflate_buf_free(move d3)
+    deflate_buf_free(move valid_z)
+
+    // Corrupted Gzip CRC-32 trailer
+    let mut valid_g = gzip_compress("hello corrupted gzip crc!", 6)
+    check valid_g.ok
+    let crc_idx = valid_g.buf.len - 6
+    if crc_idx < valid_g.buf.len {
+      valid_g.buf[crc_idx] = valid_g.buf[crc_idx] ^ 0x55
+    }
+    let d4 = gzip_decompress(valid_g.buf.as_slice())
+    check !d4.ok
+    check d4.err == DEFLATE_ERR_CHECKSUM()
+    deflate_buf_free(move d4)
+    deflate_buf_free(move valid_g)
+
+    // Invalid gzip magic
+    let d5 = gzip_decompress("not a valid gzip archive at all!")
+    check !d5.ok
+    check d5.err == DEFLATE_ERR_BAD_HEADER()
+    deflate_buf_free(move d5)
+
+    // Invalid stored block NLEN mismatch in raw deflate
+    let mut bad_raw = BufU8::new()
+    bad_raw.push(0x01)  // bfinal=1, btype=0
+    bad_raw.push(0x04)
+    bad_raw.push(0x00)  // len=4
+    bad_raw.push(0x00)
+    bad_raw.push(0x00)  // nlen=0 (corrupt!)
+    bad_raw.extend_slice("abcd")
+    let d6 = deflate_decompress(bad_raw.as_slice())
+    check !d6.ok
+    check d6.err == DEFLATE_ERR_DAMAGED()
+    deflate_buf_free(move d6)
+    bad_raw.free()
+  }
+}
+
+test "ZIP archive create, list, find, extract round-trip + CRC check" {
+  provide { Alloc } {
+    let mut text = BufU8::with_cap(4096)
+    for _i in 0..80 {
+      text.extend_slice("The quick brown fox jumps over the lazy dog.\n")
+    }
+
+    let mut zw = zip_writer_new(6)
+    check zip_writer_add(inout zw, "hello.txt", "Hello from Flint std/compress/zip!")
+    check zip_writer_add(inout zw, "notes/story.txt", text.as_slice())
+    check zip_writer_add_stored(inout zw, "raw.bin", "\x00\x01\x02\x03\x04\x05")
+    check zip_writer_add(inout zw, "empty.txt", "")
+    check zip_writer_finish(inout zw)
+    let zsl = zip_writer_as_slice(zw)
+    check zsl.len > 100
+
+    let za = zip_open(zsl)
+    check za.ok
+    check zip_count(za) == 4
+
+    // Find & verify each entry
+    let i0 = zip_find(za, zsl, "hello.txt")
+    check i0 == 0
+    let e0 = zip_entry_at(za, 0)
+    check slice_eq(zip_entry_name(zsl, e0), "hello.txt")
+    let x0 = zip_extract(zsl, e0)
+    check x0.ok
+    check slice_eq(x0.buf.as_slice(), "Hello from Flint std/compress/zip!")
+    deflate_buf_free(move x0)
+
+    let i1 = zip_find(za, zsl, "notes/story.txt")
+    check i1 == 1
+    let e1 = zip_entry_at(za, 1)
+    check e1.method == 8  // DEFLATE chosen because it compresses!
+    check e1.comp_size < e1.uncomp_size
+    let x1 = zip_extract(zsl, e1)
+    check x1.ok
+    check slice_eq(x1.buf.as_slice(), text.as_slice())
+    deflate_buf_free(move x1)
+
+    let e2 = zip_entry_at(za, 2)
+    check e2.method == 0  // explicitly stored
+    let x2 = zip_extract(zsl, e2)
+    check x2.ok
+    check slice_eq(x2.buf.as_slice(), "\x00\x01\x02\x03\x04\x05")
+    deflate_buf_free(move x2)
+
+    let e3 = zip_entry_at(za, 3)
+    let x3 = zip_extract(zsl, e3)
+    check x3.ok
+    check x3.buf.len == 0
+    deflate_buf_free(move x3)
+
+    check zip_find(za, zsl, "missing.txt") == -1
+
+    // Reject non-ZIP data
+    let bad_za = zip_open("this is definitely not a zip file!!")
+    check !bad_za.ok
+    check bad_za.err == ZIP_ERR_NOT_ZIP()
+    zip_archive_free(move bad_za)
+
+    zip_archive_free(move za)
+    zip_writer_free(move zw)
+    text.free()
+  }
+}

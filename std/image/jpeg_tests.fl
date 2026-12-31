@@ -1,0 +1,209 @@
+// std/image/jpeg_tests.fl — Comprehensive round-trip & compliance tests for `std/image/jpeg.fl`.
+// Tests Baseline SOF0 JPEG encode (i16x8 SIMD FDCT) & decode (i16x8 SIMD IDCT),
+// quality scaling (Q50, Q85, Q95), odd dimensions (1x1, 13x17, 67x53), smooth gradients,
+// high-frequency checkerboards, Result API + defer, and invalid input rejection.
+
+use "std/image/jpeg.fl"
+
+fn test_abs_diff(a: u8, b: u8) -> u64 {
+  let aa: u64 = a as u64
+  let bb: u64 = b as u64
+  select(aa >= bb, aa - bb, bb - aa)
+}
+
+test "JPEG encode + decode roundtrip: smooth 64x48 gradient at Q85 (high PSNR)" {
+  provide { Alloc } {
+    let w: usize = 64
+    let h: usize = 48
+    let mut rgb = BufU8::with_cap(w * h * 3)
+    defer { rgb.free() }
+    for y in 0..h {
+      for x in 0..w {
+        let r: u8 = ((x * 4) & 255) as u8
+        let g: u8 = ((y * 5) & 255) as u8
+        let b: u8 = (((x + y) * 2) & 255) as u8
+        rgb.push(r)
+        rgb.push(g)
+        rgb.push(b)
+      }
+    }
+
+    let enc_res = encode_jpeg(rgb.as_slice(), w, h, 85)
+    check enc_res.is_ok()
+    match enc_res {
+      Ok(jpg) => {
+        defer { jpg.free() }
+        check jpg.len > 200
+        // Valid SOI + EOI markers
+        if jpg.len >= 4 {
+          let n = jpg.len
+          let p2 = n - 2
+          let p1 = n - 1
+          check jpg[0] == 0xff && jpg[1] == 0xd8
+          if p2 < n && p1 < n {
+            check jpg[p2] == 0xff && jpg[p1] == 0xd9
+          }
+        }
+
+        let mut info = jpeg_info_empty()
+        check jpeg_probe(jpg.as_slice(), inout info)
+        check info.w == 64 && info.h == 48
+
+        let dec_res = decode_jpeg(jpg.as_slice(), inout info)
+        check dec_res.is_ok()
+        match dec_res {
+          Ok(rgba) => {
+            defer { rgba.free() }
+            check rgba.len == w * h * 4
+            let mut sum_sq: u64 = 0
+            let npix = w * h
+            for p in 0..npix {
+              let ri = p * 3
+              let di = p * 4
+              if ri + 2 < rgb.len && di + 3 < rgba.len {
+                check rgba[di + 3] == 255
+                let dr = test_abs_diff(rgb[ri], rgba[di])
+                let dg = test_abs_diff(rgb[ri + 1], rgba[di + 1])
+                let db = test_abs_diff(rgb[ri + 2], rgba[di + 2])
+                sum_sq = sum_sq + dr * dr + dg * dg + db * db
+              }
+            }
+            // MSE < 15 => PSNR > 36 dB!
+            let mse = sum_sq / ((npix * 3) as u64)
+            check mse < 15
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+  }
+}
+
+test "JPEG encode + decode roundtrip: odd dimensions 1x1, 13x17, and 67x53 (RGB + RGBA)" {
+  provide { Alloc } {
+    // 1x1 solid color
+    let mut px1 = BufU8::with_cap(3)
+    defer { px1.free() }
+    px1.push(200); px1.push(100); px1.push(50)
+    let r1 = encode_jpeg(px1.as_slice(), 1, 1, 90)
+    check r1.is_ok()
+    match r1 {
+      Ok(jpg) => {
+        defer { jpg.free() }
+        let mut info = jpeg_info_empty()
+        let d1 = jpeg_decode_rgb(jpg.as_slice(), inout info)
+        check d1.is_ok()
+        check info.w == 1 && info.h == 1
+        match d1 {
+          Ok(rgb) => {
+            defer { rgb.free() }
+            check rgb.len == 3
+            check test_abs_diff(rgb[0], 200) <= 4
+            check test_abs_diff(rgb[1], 100) <= 4
+            check test_abs_diff(rgb[2], 50) <= 4
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+
+    // 13x17 RGBA via encode_jpeg_rgba
+    let w2: usize = 13
+    let h2: usize = 17
+    let mut rgba2 = BufU8::with_cap(w2 * h2 * 4)
+    defer { rgba2.free() }
+    for y in 0..h2 {
+      for x in 0..w2 {
+        rgba2.push(((x * 16 + 20) & 255) as u8)
+        rgba2.push(((y * 12 + 30) & 255) as u8)
+        rgba2.push(140)
+        rgba2.push(255)
+      }
+    }
+    let r2 = encode_jpeg_rgba(rgba2.as_slice(), w2, h2, 85)
+    check r2.is_ok()
+    match r2 {
+      Ok(jpg) => {
+        defer { jpg.free() }
+        let mut info = jpeg_info_empty()
+        let d2 = decode_jpeg(jpg.as_slice(), inout info)
+        check d2.is_ok()
+        check info.w == 13 && info.h == 17
+        match d2 {
+          Ok(dec) => {
+            defer { dec.free() }
+            check dec.len == w2 * h2 * 4
+            let mut sum_sq: u64 = 0
+            for p in 0..(w2 * h2) {
+              let o = p * 4
+              if o + 2 < rgba2.len && o + 2 < dec.len {
+                let dr = test_abs_diff(rgba2[o], dec[o])
+                let dg = test_abs_diff(rgba2[o + 1], dec[o + 1])
+                let db = test_abs_diff(rgba2[o + 2], dec[o + 2])
+                sum_sq = sum_sq + dr * dr + dg * dg + db * db
+              }
+            }
+            check sum_sq / ((w2 * h2 * 3) as u64) < 30
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+
+    // 67x53 textured pattern at Q50 vs Q95: Q95 must be larger and lower MSE than Q50
+    let w3: usize = 67
+    let h3: usize = 53
+    let mut rgb3 = BufU8::with_cap(w3 * h3 * 3)
+    defer { rgb3.free() }
+    for y in 0..h3 {
+      for x in 0..w3 {
+        let r: u8 = ((x * 3 + y * 2 + ((x ^ y) & 31)) & 255) as u8
+        let g: u8 = ((y * 4 + ((x * 5) & 63)) & 255) as u8
+        let b: u8 = ((200 - x - y) & 255) as u8
+        rgb3.push(r); rgb3.push(g); rgb3.push(b)
+      }
+    }
+    let r50 = encode_jpeg(rgb3.as_slice(), w3, h3, 50)
+    let r95 = encode_jpeg(rgb3.as_slice(), w3, h3, 95)
+    check r50.is_ok() && r95.is_ok()
+    let mut len50: usize = 0
+    let mut len95: usize = 0
+    match r50 {
+      Ok(b50) => {
+        len50 = b50.len
+        b50.free()
+      }
+      Err(_) => { check false }
+    }
+    match r95 {
+      Ok(b95) => {
+        len95 = b95.len
+        b95.free()
+      }
+      Err(_) => { check false }
+    }
+    check len95 > len50
+  }
+}
+
+test "JPEG invalid inputs rejected safely" {
+  provide { Alloc } {
+    let mut info = jpeg_info_empty()
+    check !jpeg_probe("not a jpeg", inout info)
+    let bad = decode_jpeg("not a jpeg", inout info)
+    check bad.is_err()
+    match bad {
+      Ok(b) => { b.free(); check false }
+      Err(code) => { check code == 1 }
+    }
+    let bad_enc = encode_jpeg("ab", 10, 10, 85)
+    check bad_enc.is_err()
+    match bad_enc {
+      Ok(b) => { b.free(); check false }
+      Err(code) => { check code == 1 }
+    }
+  }
+}

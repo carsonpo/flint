@@ -1,0 +1,915 @@
+// std/http.fl — Production HTTP/1.1 Server + Client + Chunked Transfer-Encoding + Streaming SSE
+// with non-blocking client-disconnect detection (`0` Unsafe, `0` @trusted).
+
+use "std/net.fl"
+use "std/string.fl"
+
+// ---- Case-insensitive ASCII & HTTP framing helpers ----
+
+pub fn http_ascii_lower(b: u8) -> u8 {
+  if b >= b'A' && b <= b'Z' {
+    return b + 32
+  }
+  b
+}
+
+pub fn http_eq_ignore_ascii_case(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len {
+    return false
+  }
+  for i in 0..a.len {
+    if i >= b.len {
+      return false
+    }
+    if http_ascii_lower(a[i]) != http_ascii_lower(b[i]) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn http_contains_ignore_ascii_case(hay: Slice<u8>, needle: Slice<u8>) -> bool {
+  if needle.len == 0 {
+    return true
+  }
+  if needle.len > hay.len {
+    return false
+  }
+  let limit: usize = hay.len - needle.len + 1
+  let mut i: usize = 0
+  while i < limit {
+    let mut matched = true
+    let mut j: usize = 0
+    while j < needle.len {
+      let hi = i + j
+      if hi >= hay.len {
+        matched = false
+        break
+      }
+      if http_ascii_lower(hay[hi]) != http_ascii_lower(needle[j]) {
+        matched = false
+        break
+      }
+      j = j + 1
+    }
+    if matched {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn http_find_byte_from(s: Slice<u8>, ch: u8, start: usize) -> usize {
+  let mut i = start
+  while i < s.len {
+    if s[i] == ch {
+      return i
+    }
+    i = i + 1
+  }
+  s.len
+}
+
+pub fn http_find_crlf(s: Slice<u8>, start: usize) -> usize {
+  let mut i = start
+  while i + 1 < s.len {
+    let i1 = i + 1
+    if i < s.len && i1 < s.len {
+      if s[i] == b'\r' && s[i1] == b'\n' {
+        return i
+      }
+    }
+    i = i + 1
+  }
+  s.len
+}
+
+pub fn http_find_crlfcrlf(s: Slice<u8>) -> usize {
+  if s.len < 4 {
+    return s.len
+  }
+  let mut i: usize = 0
+  while i + 3 < s.len {
+    let i1 = i + 1
+    let i2 = i + 2
+    let i3 = i + 3
+    if i < s.len && i1 < s.len && i2 < s.len && i3 < s.len {
+      if s[i] == b'\r' && s[i1] == b'\n' && s[i2] == b'\r' && s[i3] == b'\n' {
+        return i
+      }
+    }
+    i = i + 1
+  }
+  s.len
+}
+
+pub fn http_parse_hex_usize(raw_line: Slice<u8>) -> Option<usize> {
+  // Strip optional `;chunk-ext`
+  let semi = http_find_byte_from(raw_line, b';', 0)
+  let part = if semi <= raw_line.len { raw_line[0..semi] } else { raw_line }
+  let s = str_trim(part)
+  if s.len == 0 {
+    return None
+  }
+  let mut acc: usize = 0
+  for i in 0..s.len {
+    let b = s[i]
+    let mut d: usize = 0
+    if b >= b'0' && b <= b'9' {
+      d = (b - b'0') as usize
+    } else if b >= b'a' && b <= b'f' {
+      d = ((b - b'a') as usize) + 10
+    } else if b >= b'A' && b <= b'F' {
+      d = ((b - b'A') as usize) + 10
+    } else {
+      return None
+    }
+    if acc > (0x0FFF_FFFF_FFFF_FFFF as usize) {
+      return None
+    }
+    acc = (acc << 4) | d
+  }
+  Some(acc)
+}
+
+// ---- Core HTTP Types ----
+
+pub linear struct HttpHeader {
+  name: StrBuf,
+  value: StrBuf,
+}
+
+impl HttpHeader {
+  pub fn new(name: Slice<u8>, value: Slice<u8>) -> HttpHeader with { Alloc } {
+    HttpHeader {
+      name: StrBuf::from_slice(name),
+      value: StrBuf::from_slice(value),
+    }
+  }
+
+  pub fn name_slice(self) -> Slice<u8> {
+    self.name.as_slice()
+  }
+
+  pub fn value_slice(self) -> Slice<u8> {
+    self.value.as_slice()
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.name.free()
+    self.value.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.name.free()
+    self.value.free()
+    consume(move self)
+  }
+}
+
+pub linear struct HttpRequest {
+  method: StrBuf,
+  target: StrBuf,
+  path: StrBuf,
+  query: StrBuf,
+  headers: Buf<HttpHeader>,
+  body: Buf<u8>,
+  keep_alive: bool,
+}
+
+impl HttpRequest {
+  pub fn drop(move self) with { Alloc } {
+    self.method.free()
+    self.target.free()
+    self.path.free()
+    self.query.free()
+    self.headers.free()
+    self.body.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.method.free()
+    self.target.free()
+    self.path.free()
+    self.query.free()
+    self.headers.free()
+    self.body.free()
+    consume(move self)
+  }
+
+  pub fn method_slice(self) -> Slice<u8> {
+    self.method.as_slice()
+  }
+
+  pub fn target_slice(self) -> Slice<u8> {
+    self.target.as_slice()
+  }
+
+  pub fn path_slice(self) -> Slice<u8> {
+    self.path.as_slice()
+  }
+
+  pub fn query_slice(self) -> Slice<u8> {
+    self.query.as_slice()
+  }
+
+  pub fn body_slice(self) -> Slice<u8> {
+    self.body.as_slice()
+  }
+
+  pub fn header_get(self, name: Slice<u8>) -> Option<Slice<u8>> {
+    for i in 0..self.headers.len {
+      if http_eq_ignore_ascii_case(self.headers[i].name_slice(), name) {
+        return Some(self.headers[i].value_slice())
+      }
+    }
+    None
+  }
+}
+
+pub linear struct HttpResponse {
+  status: u16,
+  headers: Buf<HttpHeader>,
+  body: Buf<u8>,
+}
+
+impl HttpResponse {
+  pub fn drop(move self) with { Alloc } {
+    self.headers.free()
+    self.body.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.headers.free()
+    self.body.free()
+    consume(move self)
+  }
+
+  pub fn body_slice(self) -> Slice<u8> {
+    self.body.as_slice()
+  }
+
+  pub fn header_get(self, name: Slice<u8>) -> Option<Slice<u8>> {
+    for i in 0..self.headers.len {
+      if http_eq_ignore_ascii_case(self.headers[i].name_slice(), name) {
+        return Some(self.headers[i].value_slice())
+      }
+    }
+    None
+  }
+}
+
+fn headers_get_ci(headers: Buf<HttpHeader>, name: Slice<u8>) -> Option<Slice<u8>> {
+  for i in 0..headers.len {
+    if http_eq_ignore_ascii_case(headers[i].name_slice(), name) {
+      return Some(headers[i].value_slice())
+    }
+  }
+  None
+}
+
+fn http_read_until_headers(fd: i32, inout raw: Buf<u8>, max_hdr_bytes: usize) -> Result<usize, i32> with { Net, Alloc } {
+  while true {
+    let hdr_end = http_find_crlfcrlf(raw.as_slice())
+    if hdr_end < raw.len {
+      return Ok(hdr_end)
+    }
+    if raw.len >= max_hdr_bytes {
+      return Err(-431)
+    }
+    let n = tcp_read_some(fd, inout raw, 4096)?
+    if n == 0 {
+      return Err(-1)
+    }
+  }
+  Err(-1)
+}
+
+fn http_parse_header_lines(hdr_block: Slice<u8>, start: usize, inout headers: Buf<HttpHeader>) with { Alloc } {
+  let mut pos = start
+  while pos < hdr_block.len {
+    let line_end = http_find_crlf(hdr_block, pos)
+    let line = if line_end <= hdr_block.len { hdr_block[pos..line_end] } else { hdr_block[pos..hdr_block.len] }
+    if line.len > 0 {
+      let colon = http_find_byte_from(line, b':', 0)
+      if colon < line.len {
+        let name_s = str_trim(line[0..colon])
+        let val_start = colon + 1
+        let val_s = if val_start <= line.len { str_trim(line[val_start..line.len]) } else { "" }
+        if name_s.len > 0 {
+          let h = HttpHeader::new(name_s, val_s)
+          headers.push(move h)
+        }
+      }
+    }
+    if line_end + 2 <= hdr_block.len {
+      pos = line_end + 2
+    } else {
+      break
+    }
+  }
+}
+
+fn http_read_chunked_body(
+  fd: i32,
+  inout raw: Buf<u8>,
+  start_pos: usize,
+  max_body_bytes: usize,
+  inout body: Buf<u8>,
+) -> Result<usize, i32> with { Net, Alloc } {
+  let mut pos = start_pos
+  while true {
+    // Locate the end of the chunk-size line (`\r\n`)
+    let mut line_end = http_find_crlf(raw.as_slice(), pos)
+    while line_end >= raw.len {
+      if raw.len - pos > 4096 {
+        return Err(-400)
+      }
+      let n = tcp_read_some(fd, inout raw, 4096)?
+      if n == 0 {
+        return Err(-1)
+      }
+      line_end = http_find_crlf(raw.as_slice(), pos)
+    }
+
+    let size_line = if pos <= line_end && line_end <= raw.len {
+      raw.slice(pos, line_end)
+    } else {
+      return Err(-400)
+    }
+    let chunk_size: usize = match http_parse_hex_usize(size_line) {
+      Some(sz) => sz,
+      None => {
+        return Err(-400)
+      }
+    }
+    pos = line_end + 2
+
+    if chunk_size == 0 {
+      // Consume optional trailer headers + final CRLF if available/needed
+      while true {
+        if pos + 2 <= raw.len {
+          let s = raw.as_slice()
+          let p1 = pos + 1
+          if pos < s.len && p1 < s.len && s[pos] == b'\r' && s[p1] == b'\n' {
+            return Ok(body.len)
+          }
+        }
+        let tr_end = http_find_crlf(raw.as_slice(), pos)
+        if tr_end < raw.len {
+          if tr_end == pos {
+            return Ok(body.len)
+          }
+          pos = tr_end + 2
+        } else {
+          let n = tcp_read_some(fd, inout raw, 1024)?
+          if n == 0 {
+            return Ok(body.len)
+          }
+        }
+      }
+    }
+
+    if body.len + chunk_size > max_body_bytes {
+      return Err(-413)
+    }
+
+    // Ensure full chunk data + trailing `\r\n` is present in `raw`
+    let need_end = pos + chunk_size + 2
+    while raw.len < need_end {
+      let mut want = need_end - raw.len
+      if want > 16384 {
+        want = 16384
+      }
+      let n = tcp_read_some(fd, inout raw, want)?
+      if n == 0 {
+        return Err(-1)
+      }
+    }
+
+    let data_end = pos + chunk_size
+    if pos <= data_end && data_end <= raw.len {
+      body.extend_slice(raw.slice(pos, data_end))
+    }
+    pos = data_end + 2
+
+    // Compact `raw` when fully consumed so large multi-MiB chunked bodies stay bounded in memory
+    if pos >= raw.len && raw.len >= 32768 {
+      raw.clear()
+      pos = 0
+    }
+  }
+  Ok(body.len)
+}
+
+fn http_read_fixed_body(
+  fd: i32,
+  raw: Buf<u8>,
+  body_start: usize,
+  content_len: usize,
+  max_body_bytes: usize,
+  inout body: Buf<u8>,
+) -> Result<usize, i32> with { Net, Alloc } {
+  if content_len > max_body_bytes {
+    return Err(-413)
+  }
+  if content_len == 0 {
+    return Ok(0)
+  }
+  let avail = if raw.len > body_start { raw.len - body_start } else { 0 }
+  let take = if avail < content_len { avail } else { content_len }
+  if take > 0 && body_start + take <= raw.len {
+    body.extend_slice(raw.slice(body_start, body_start + take))
+  }
+  if take < content_len {
+    let rem = content_len - take
+    let _ = tcp_read_exact(fd, inout body, rem)?
+  }
+  Ok(body.len)
+}
+
+// ---- HTTP/1.1 Server: Request Reader & Response Writers ----
+
+pub fn read_http_request(fd: i32, max_body_bytes: usize) -> Result<HttpRequest, i32> with { Net, Alloc } {
+  let mut raw = BufU8::with_cap(4096)
+  defer { raw.free() }
+
+  let hdr_end = http_read_until_headers(fd, inout raw, 65536)?
+  let hdr_block = if hdr_end <= raw.len { raw.slice(0, hdr_end) } else { return Err(-400) }
+
+  // Parse request line: `METHOD SP TARGET SP HTTP/1.x`
+  let first_crlf = http_find_crlf(hdr_block, 0)
+  let req_line = if first_crlf <= hdr_block.len { hdr_block[0..first_crlf] } else { hdr_block }
+  let sp1 = http_find_byte_from(req_line, b' ', 0)
+  if sp1 >= req_line.len {
+    return Err(-400)
+  }
+  let sp2 = http_find_byte_from(req_line, b' ', sp1 + 1)
+  if sp2 >= req_line.len {
+    return Err(-400)
+  }
+  let method_s = req_line[0..sp1]
+  let target_s = req_line[(sp1 + 1)..sp2]
+  let version_s = if sp2 + 1 <= req_line.len { req_line[(sp2 + 1)..req_line.len] } else { "" }
+
+  let qmark = http_find_byte_from(target_s, b'?', 0)
+  let path_s = if qmark <= target_s.len { target_s[0..qmark] } else { target_s }
+  let query_s = if qmark + 1 <= target_s.len { target_s[(qmark + 1)..target_s.len] } else { "" }
+
+  let mut method = StrBuf::from_slice(method_s)
+  let mut target = StrBuf::from_slice(target_s)
+  let mut path = StrBuf::from_slice(path_s)
+  let mut query = StrBuf::from_slice(query_s)
+  let mut headers = Buf<HttpHeader>::new()
+  let mut body = BufU8::new()
+
+  if first_crlf + 2 <= hdr_block.len {
+    http_parse_header_lines(hdr_block, first_crlf + 2, inout headers)
+  }
+
+  let mut keep_alive = str_eq(version_s, "HTTP/1.1")
+  if let Some(conn_v) = headers_get_ci(headers, "Connection") {
+    if http_contains_ignore_ascii_case(conn_v, "close") {
+      keep_alive = false
+    } else if http_contains_ignore_ascii_case(conn_v, "keep-alive") {
+      keep_alive = true
+    }
+  }
+
+  let mut is_chunked = false
+  if let Some(te_v) = headers_get_ci(headers, "Transfer-Encoding") {
+    if http_contains_ignore_ascii_case(te_v, "chunked") {
+      is_chunked = true
+    }
+  }
+
+  let mut has_cl = false
+  let mut content_len: usize = 0
+  if !is_chunked {
+    if let Some(cl_v) = headers_get_ci(headers, "Content-Length") {
+      let parsed = str_parse_u64(str_trim(cl_v))
+      if !parsed.ok {
+        method.free()
+        target.free()
+        path.free()
+        query.free()
+        headers.free()
+        body.free()
+        return Err(-400)
+      }
+      has_cl = true
+      content_len = parsed.val as usize
+    }
+  }
+
+  let body_start = hdr_end + 4
+  if is_chunked {
+    match http_read_chunked_body(fd, inout raw, body_start, max_body_bytes, inout body) {
+      Ok(_) => {}
+      Err(e) => {
+        method.free()
+        target.free()
+        path.free()
+        query.free()
+        headers.free()
+        body.free()
+        return Err(e)
+      }
+    }
+  } else if has_cl {
+    match http_read_fixed_body(fd, raw, body_start, content_len, max_body_bytes, inout body) {
+      Ok(_) => {}
+      Err(e) => {
+        method.free()
+        target.free()
+        path.free()
+        query.free()
+        headers.free()
+        body.free()
+        return Err(e)
+      }
+    }
+  }
+
+  Ok(HttpRequest {
+    method: method,
+    target: target,
+    path: path,
+    query: query,
+    headers: headers,
+    body: body,
+    keep_alive: keep_alive,
+  })
+}
+
+pub fn write_http_response(
+  fd: i32,
+  status: u16,
+  reason: Slice<u8>,
+  content_type: Slice<u8>,
+  body: Slice<u8>,
+) -> Result<usize, i32> with { Net, Alloc } {
+  let mut head = StrBuf::with_cap(256)
+  head.push_str("HTTP/1.1 ")
+  head.push_u64(status as u64)
+  head.push_byte(b' ')
+  head.push_str(reason)
+  head.push_str("\r\nContent-Type: ")
+  head.push_str(content_type)
+  head.push_str("\r\nContent-Length: ")
+  head.push_u64(body.len as u64)
+  head.push_str("\r\nConnection: close\r\n\r\n")
+
+  let n1 = tcp_write_all(fd, head.as_slice())?
+  let mut n2: usize = 0
+  if body.len > 0 {
+    n2 = tcp_write_all(fd, body)?
+  }
+  Ok(n1 + n2)
+}
+
+pub fn write_http_response_with_headers(
+  fd: i32,
+  status: u16,
+  reason: Slice<u8>,
+  headers: Buf<HttpHeader>,
+  body: Slice<u8>,
+) -> Result<usize, i32> with { Net, Alloc } {
+  let mut head = StrBuf::with_cap(256)
+  head.push_str("HTTP/1.1 ")
+  head.push_u64(status as u64)
+  head.push_byte(b' ')
+  head.push_str(reason)
+  head.push_str("\r\n")
+
+  let mut has_cl = false
+  let mut has_conn = false
+  for i in 0..headers.len {
+    let k = headers[i].name_slice()
+    let v = headers[i].value_slice()
+    if http_eq_ignore_ascii_case(k, "Content-Length") {
+      has_cl = true
+    }
+    if http_eq_ignore_ascii_case(k, "Connection") {
+      has_conn = true
+    }
+    head.push_str(k)
+    head.push_str(": ")
+    head.push_str(v)
+    head.push_str("\r\n")
+  }
+  if !has_cl {
+    head.push_str("Content-Length: ")
+    head.push_u64(body.len as u64)
+    head.push_str("\r\n")
+  }
+  if !has_conn {
+    head.push_str("Connection: close\r\n")
+  }
+  head.push_str("\r\n")
+
+  let n1 = tcp_write_all(fd, head.as_slice())?
+  let mut n2: usize = 0
+  if body.len > 0 {
+    n2 = tcp_write_all(fd, body)?
+  }
+  Ok(n1 + n2)
+}
+
+// ---- Streaming Chunked SSE Writer (`SseStream`) ----
+
+pub linear struct SseStream {
+  fd: i32,
+  closed: bool,
+}
+
+impl SseStream {
+  pub fn begin(fd: i32) -> Result<SseStream, i32> with { Net, Alloc } {
+    net_ignore_sigpipe()
+    net_set_nosigpipe(fd)
+    let _ = set_tcp_nodelay(fd, true)
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let _ = tcp_write_all(fd, hdr)?
+    Ok(SseStream { fd: fd, closed: false })
+  }
+
+  pub fn is_client_disconnected(self) -> bool with { Net, Alloc } {
+    if self.closed {
+      return true
+    }
+    tcp_is_peer_closed(self.fd)
+  }
+
+  // Sends one chunked SSE event; returns `Ok(true)` if delivered or `Ok(false)` cleanly on peer disconnect.
+  pub fn send_event(inout self, event: Slice<u8>, data: Slice<u8>) -> Result<bool, i32> with { Net, Alloc } {
+    if self.closed || tcp_is_peer_closed(self.fd) {
+      self.closed = true
+      return Ok(false)
+    }
+
+    let mut payload = StrBuf::with_cap(event.len + data.len + 32)
+    if event.len > 0 {
+      payload.push_str("event: ")
+      payload.push_str(event)
+      payload.push_byte(b'\n')
+    }
+    if data.len == 0 {
+      payload.push_str("data: \n")
+    } else {
+      let mut pos: usize = 0
+      while pos < data.len {
+        let nl = http_find_byte_from(data, b'\n', pos)
+        payload.push_str("data: ")
+        if nl <= data.len {
+          payload.push_str(data[pos..nl])
+        }
+        payload.push_byte(b'\n')
+        if nl < data.len {
+          pos = nl + 1
+        } else {
+          break
+        }
+      }
+    }
+    payload.push_byte(b'\n')
+
+    let p_sl = payload.as_slice()
+    let mut chunk = StrBuf::with_cap(p_sl.len + 16)
+    chunk.push_hex(p_sl.len as u64)
+    chunk.push_str("\r\n")
+    chunk.push_str(p_sl)
+    chunk.push_str("\r\n")
+
+    match tcp_write_all(self.fd, chunk.as_slice()) {
+      Ok(_) => Ok(true),
+      Err(_) => {
+        self.closed = true
+        Ok(false)
+      }
+    }
+  }
+
+  pub fn send_comment(inout self, comment: Slice<u8>) -> Result<bool, i32> with { Net, Alloc } {
+    if self.closed || tcp_is_peer_closed(self.fd) {
+      self.closed = true
+      return Ok(false)
+    }
+    let mut payload = StrBuf::with_cap(comment.len + 8)
+    payload.push_str(": ")
+    payload.push_str(comment)
+    payload.push_str("\n\n")
+    let p_sl = payload.as_slice()
+    let mut chunk = StrBuf::with_cap(p_sl.len + 16)
+    chunk.push_hex(p_sl.len as u64)
+    chunk.push_str("\r\n")
+    chunk.push_str(p_sl)
+    chunk.push_str("\r\n")
+    match tcp_write_all(self.fd, chunk.as_slice()) {
+      Ok(_) => Ok(true),
+      Err(_) => {
+        self.closed = true
+        Ok(false)
+      }
+    }
+  }
+
+  pub fn finish(move self) -> Result<i32, i32> with { Net } {
+    if !self.closed {
+      let _ = tcp_write_all(self.fd, "0\r\n\r\n")
+    }
+    consume(move self)
+    Ok(0)
+  }
+
+  pub fn drop(move self) with { Net } {
+    if !self.closed {
+      let _ = tcp_write_all(self.fd, "0\r\n\r\n")
+    }
+  }
+}
+
+// ---- HTTP/1.1 Client ----
+
+pub fn read_http_response(fd: i32, max_body_bytes: usize) -> Result<HttpResponse, i32> with { Net, Alloc } {
+  let mut raw = BufU8::with_cap(4096)
+  defer { raw.free() }
+
+  let hdr_end = http_read_until_headers(fd, inout raw, 65536)?
+  let hdr_block = if hdr_end <= raw.len { raw.slice(0, hdr_end) } else { return Err(-400) }
+
+  // Parse status line: `HTTP/1.x STATUS REASON`
+  let first_crlf = http_find_crlf(hdr_block, 0)
+  let status_line = if first_crlf <= hdr_block.len { hdr_block[0..first_crlf] } else { hdr_block }
+  let sp1 = http_find_byte_from(status_line, b' ', 0)
+  if sp1 + 1 >= status_line.len {
+    return Err(-400)
+  }
+  let sp2 = http_find_byte_from(status_line, b' ', sp1 + 1)
+  let code_s = if sp2 <= status_line.len {
+    status_line[(sp1 + 1)..sp2]
+  } else {
+    status_line[(sp1 + 1)..status_line.len]
+  }
+  let parsed_status = str_parse_u64(code_s)
+  if !parsed_status.ok || parsed_status.val > 999 {
+    return Err(-400)
+  }
+  let status = parsed_status.val as u16
+
+  let mut headers = Buf<HttpHeader>::new()
+  let mut body = BufU8::new()
+  if first_crlf + 2 <= hdr_block.len {
+    http_parse_header_lines(hdr_block, first_crlf + 2, inout headers)
+  }
+
+  let mut is_chunked = false
+  if let Some(te_v) = headers_get_ci(headers, "Transfer-Encoding") {
+    if http_contains_ignore_ascii_case(te_v, "chunked") {
+      is_chunked = true
+    }
+  }
+
+  let mut has_cl = false
+  let mut content_len: usize = 0
+  if !is_chunked {
+    if let Some(cl_v) = headers_get_ci(headers, "Content-Length") {
+      let parsed = str_parse_u64(str_trim(cl_v))
+      if parsed.ok {
+        has_cl = true
+        content_len = parsed.val as usize
+      }
+    }
+  }
+
+  let body_start = hdr_end + 4
+  if is_chunked {
+    match http_read_chunked_body(fd, inout raw, body_start, max_body_bytes, inout body) {
+      Ok(_) => {}
+      Err(e) => {
+        headers.free()
+        body.free()
+        return Err(e)
+      }
+    }
+  } else if has_cl {
+    match http_read_fixed_body(fd, raw, body_start, content_len, max_body_bytes, inout body) {
+      Ok(_) => {}
+      Err(e) => {
+        headers.free()
+        body.free()
+        return Err(e)
+      }
+    }
+  } else {
+    // Read until EOF for responses without Content-Length / Transfer-Encoding
+    if body_start < raw.len {
+      let avail = raw.len - body_start
+      if avail > max_body_bytes {
+        headers.free()
+        body.free()
+        return Err(-413)
+      }
+      body.extend_slice(raw.slice(body_start, raw.len))
+    }
+    while true {
+      let n = match tcp_read_some(fd, inout body, 8192) {
+        Ok(k) => k,
+        Err(e) => {
+          headers.free()
+          body.free()
+          return Err(e)
+        }
+      }
+      if n == 0 {
+        break
+      }
+      if body.len > max_body_bytes {
+        headers.free()
+        body.free()
+        return Err(-413)
+      }
+    }
+  }
+
+  Ok(HttpResponse {
+    status: status,
+    headers: headers,
+    body: body,
+  })
+}
+
+pub fn http_request(
+  host: Slice<u8>,
+  port: u16,
+  method: Slice<u8>,
+  path: Slice<u8>,
+  headers: Buf<HttpHeader>,
+  body: Slice<u8>,
+) -> Result<HttpResponse, i32> with { Net, Ffi, Alloc } {
+  let fd = tcp_connect_host(host, port)?
+  defer { let _ = tcp_close(fd) }
+
+  let mut req = StrBuf::with_cap(256)
+  req.push_str(method)
+  req.push_byte(b' ')
+  if path.len == 0 {
+    req.push_byte(b'/')
+  } else {
+    req.push_str(path)
+  }
+  req.push_str(" HTTP/1.1\r\n")
+
+  let mut has_host = false
+  let mut has_conn = false
+  let mut has_cl = false
+  let mut has_te = false
+  for i in 0..headers.len {
+    let k = headers[i].name_slice()
+    let v = headers[i].value_slice()
+    if http_eq_ignore_ascii_case(k, "Host") { has_host = true }
+    if http_eq_ignore_ascii_case(k, "Connection") { has_conn = true }
+    if http_eq_ignore_ascii_case(k, "Content-Length") { has_cl = true }
+    if http_eq_ignore_ascii_case(k, "Transfer-Encoding") { has_te = true }
+    req.push_str(k)
+    req.push_str(": ")
+    req.push_str(v)
+    req.push_str("\r\n")
+  }
+  if !has_host {
+    req.push_str("Host: ")
+    req.push_str(host)
+    if port != 80 {
+      req.push_byte(b':')
+      req.push_u64(port as u64)
+    }
+    req.push_str("\r\n")
+  }
+  if !has_conn {
+    req.push_str("Connection: close\r\n")
+  }
+  if !has_cl && !has_te && body.len > 0 {
+    req.push_str("Content-Length: ")
+    req.push_u64(body.len as u64)
+    req.push_str("\r\n")
+  }
+  req.push_str("\r\n")
+
+  let _ = tcp_write_all(fd, req.as_slice())?
+  if body.len > 0 {
+    let _ = tcp_write_all(fd, body)?
+  }
+  read_http_response(fd, 67108864)
+}
+
+pub fn http_request_simple(
+  host: Slice<u8>,
+  port: u16,
+  method: Slice<u8>,
+  path: Slice<u8>,
+  body: Slice<u8>,
+) -> Result<HttpResponse, i32> with { Net, Ffi, Alloc } {
+  let empty_hdrs = Buf<HttpHeader>::new()
+  defer { empty_hdrs.free() }
+  http_request(host, port, method, path, empty_hdrs, body)
+}

@@ -1,0 +1,176 @@
+// verified_algorithms.fl — General-purpose pure Flint algorithms statically verified by
+// Flint's Weakest-Precondition VCG + `omega` Linear Integer Arithmetic solver.
+// Zero runtime contract traps, zero `unsafe`, compiles & executes on ARM64 and WASM32.
+
+fn clamp(x: usize, lo: usize, hi: usize) -> usize
+  requires lo <= hi
+  ensures result >= lo && result <= hi
+{
+  if x < lo {
+    return lo
+  }
+  if x > hi {
+    return hi
+  }
+  x
+} proof {
+  omega
+}
+
+fn abs_diff(a: usize, b: usize) -> usize
+  ensures (a >= b && result == a - b) || (a < b && result == b - a)
+{
+  if a >= b {
+    return a - b
+  }
+  b - a
+} proof {
+  omega
+}
+
+fn min3(a: usize, b: usize, c: usize) -> usize
+  ensures result <= a && result <= b && result <= c
+{
+  let mut m = a
+  if b < m {
+    m = b
+  }
+  if c < m {
+    m = c
+  }
+  m
+} proof {
+  omega
+}
+
+fn ring_next(idx: usize, cap: usize) -> usize
+  requires cap > 0 && idx < cap
+  ensures result < cap
+{
+  let next = idx + 1
+  if next < cap {
+    return next
+  }
+  0
+} proof {
+  omega
+}
+
+fn sat_sub(a: usize, b: usize) -> usize
+  ensures (a >= b && result == a - b) || (a < b && result == 0)
+{
+  if a >= b {
+    return a - b
+  }
+  0
+} proof {
+  omega
+}
+
+fn count_up_to(n: usize) -> usize
+  ensures result == n
+{
+  let mut i: usize = 0
+  let mut acc: usize = 0
+  while i < n
+    invariant i <= n
+    invariant acc == i
+    decreases n - i
+  {
+    acc = acc + 1
+    i = i + 1
+  }
+  acc
+} proof {
+  omega
+}
+
+// Modular contract verification: proves `clamp`'s precondition `lo <= hi` and uses `clamp`'s
+// postcondition `lo <= result <= hi` without re-analyzing `clamp`'s body.
+fn clamped_step(x: usize, lo: usize, hi: usize) -> usize
+  requires lo <= hi && x < 18446744073709551615
+  ensures result >= lo && result <= hi
+{
+  let y = clamp(x + 1, lo, hi)
+  y
+} proof {
+  omega
+}
+
+// Euclidean division & modulo contracts (verified via `num == denom*q + r && 0 <= r < denom`)
+fn binary_search_mid(lo: usize, hi: usize) -> usize
+  requires lo < hi
+  ensures result >= lo && result < hi
+{
+  lo + (hi - lo) / 2
+} proof {
+  omega
+}
+
+fn align_up_16(n: usize) -> usize
+  requires n <= 18446744073709551600
+  ensures result >= n && result < n + 16
+{
+  ((n + 15) / 16) * 16
+} proof {
+  omega
+}
+
+fn prime_mod_slot(h: usize) -> usize
+  ensures result < 131071
+{
+  h % 131071
+} proof {
+  omega
+}
+
+// Grammar FSM token bitmask word index: proves `tok_id / 64 < (vocab_size + 63) / 64`
+// whenever `tok_id < vocab_size` (zero bounds check needed on mask buffer!).
+fn bitmask_word_idx(tok_id: usize, vocab_size: usize) -> usize
+  requires tok_id < vocab_size
+  ensures result < (vocab_size + 63) / 64
+{
+  tok_id / 64
+} proof {
+  omega
+}
+
+// Safetensors slice span safety: proves `8 + header_len + end <= file_len`
+// whenever `header_len + 8 <= file_len && end <= file_len - header_len - 8`.
+fn safetensors_data_end(header_len: usize, end: usize, file_len: usize) -> usize
+  requires header_len + 8 <= file_len && end <= file_len - header_len - 8
+  ensures result <= file_len && result >= 8 + header_len
+{
+  8 + header_len + end
+} proof {
+  omega
+}
+
+test "verified clamp, abs_diff, min3, ring_next, sat_sub, count_up_to, clamped_step, div/mod" {
+  check (clamp(5, 10, 20) == 10)
+  check (clamp(15, 10, 20) == 15)
+  check (clamp(99, 10, 20) == 20)
+  check (abs_diff(10, 3) == 7)
+  check (abs_diff(3, 10) == 7)
+  check (min3(9, 4, 7) == 4)
+  check (min3(2, 8, 5) == 2)
+  check (min3(9, 8, 1) == 1)
+  check (ring_next(0, 5) == 1)
+  check (ring_next(4, 5) == 0)
+  check (sat_sub(10, 4) == 6)
+  check (sat_sub(4, 10) == 0)
+  check (count_up_to(42) == 42)
+  check (clamped_step(19, 10, 20) == 20)
+  check (clamped_step(25, 10, 20) == 20)
+  check (binary_search_mid(10, 11) == 10)
+  check (binary_search_mid(10, 20) == 15)
+  check (align_up_16(0) == 0)
+  check (align_up_16(1) == 16)
+  check (align_up_16(16) == 16)
+  check (align_up_16(17) == 32)
+  check (prime_mod_slot(131071) == 0)
+  check (prime_mod_slot(131072) == 1)
+  check (bitmask_word_idx(0, 128000) == 0)
+  check (bitmask_word_idx(127999, 128000) == 1999)
+  check (safetensors_data_end(120, 1024, 2048) == 1152)
+}

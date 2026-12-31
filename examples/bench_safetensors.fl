@@ -1,0 +1,52 @@
+// bench_safetensors.fl — Real-world bulk `.safetensors` header parse, full validation
+// (overlap check + shape/offset check), and O(1) tensor lookup benchmark.
+// Usage: bench_safetensors <checkpoint.safetensors>
+// Prints: <checksum>\n<kernel_ns>
+
+use "std/mem.fl"
+use "pkg:safetensors/safetensors.fl"
+
+fn main() with { Alloc, Clock, Fs, Env } {
+  let path = Args.file_path()
+  let data = Fs.mmap(path)
+
+  // Warmup parse + auto-detect real HF BERT/BGE vs LLaMA checkpoint keys
+  let st_w = st_parse(data)
+  let probe = st_find(st_w, "embeddings.word_embeddings.weight")
+  let is_hf_bge = probe.dtype != 0
+  st_free(move st_w)
+
+  let t0 = Clock.now_ns()
+  let mut checksum: u64 = 0
+  // 200 full header parses + validation + 500 lookups per parse (100,000 lookups total)
+  for rep in 0..200 {
+    let st = st_parse(data)
+    if st.valid {
+      checksum = checksum + st.count
+      if is_hf_bge {
+        for k in 0..100 {
+          let i0 = st_find(st, "embeddings.word_embeddings.weight")
+          let i1 = st_find(st, "encoder.layer.0.attention.self.query.weight")
+          let i2 = st_find(st, "encoder.layer.5.intermediate.dense.weight")
+          let i3 = st_find(st, "encoder.layer.11.output.dense.weight")
+          let i4 = st_find(st, "pooler.dense.weight")
+          checksum = checksum + i0.data_end + i1.data_start + i2.dtype + i3.dim0 + i4.ndim
+        }
+      } else {
+        for k in 0..100 {
+          let i0 = st_find(st, "model.layers.0.self_attn.q_proj.weight")
+          let i1 = st_find(st, "model.layers.15.mlp.gate_proj.weight")
+          let i2 = st_find(st, "model.layers.31.self_attn.v_proj.weight")
+          let i3 = st_find(st, "model.layers.47.mlp.down_proj.weight")
+          let i4 = st_find(st, "model.layers.63.input_layernorm.weight")
+          checksum = checksum + i0.data_end + i1.data_start + i2.dtype + i3.dim0 + i4.ndim
+        }
+      }
+    }
+    st_free(move st)
+  }
+  let t1 = Clock.now_ns()
+
+  Fs.print_u64(checksum)
+  Fs.print_u64(t1 - t0)
+}

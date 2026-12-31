@@ -1,0 +1,26 @@
+// Negative control: caller violates callee `requires lo <= hi` precondition
+// MUST be rejected by modular WP VCG + omega (F401)!
+
+fn clamp(x: usize, lo: usize, hi: usize) -> usize
+  requires lo <= hi
+  ensures result >= lo && result <= hi
+{
+  if x < lo {
+    return lo
+  }
+  if x > hi {
+    return hi
+  }
+  x
+} proof {
+  omega
+}
+
+fn bad_caller(x: usize) -> usize
+  ensures result >= 0
+{
+  let y = clamp(x, 20, 10)
+  y
+} proof {
+  omega
+}

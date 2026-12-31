@@ -1,0 +1,8 @@
+error[F221]: concurrent write to `part[...]` inside `spawn` is not proven disjoint
+  --> race.fl:5:15
+   |
+ 4 |     for t in 0..threads {
+ 5 |       spawn { part[0] = t }
+   |               ^^^^^^^
+   |
+   = note: index must be the enclosing `for` loop variable to prove disjoint per-task writes

@@ -1,0 +1,7 @@
+error[F223]: borrowed view `view` was invalidated by mutation or free of `b`
+  --> view.fl:5:11
+   |
+ 4 |   b.push(1)
+ 5 |   let n = view.len
+   |           ^^^^ `view` cannot be used after `b` changed
+   |

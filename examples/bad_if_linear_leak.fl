@@ -1,0 +1,12 @@
+// Negative control: consuming a `linear struct` in only one branch of `if` MUST fail with F222!
+
+linear struct GpuBuf {
+  handle: u64,
+}
+
+fn bad_if_linear(cond: bool) {
+  let b = GpuBuf { handle: 7 }
+  if cond {
+    consume(move b)
+  }
+}

@@ -1,0 +1,3124 @@
+// zstd_decompress.fl — Pure, 100% memory-safe RFC 8878 Zstandard decompressor
+// Zero `Unsafe` blocks, zero `@trusted` functions.
+// Architecture:
+//  1. Unified 2048-entry L1D-hot `seq_tabs: Buf<u64>`:
+//     - [0..512): LL FSE table, [512..768): OF table, [1024..1536): ML table
+//     - Destructive bitfield layout + SWAR 3-way `tot_b` sum in bits [56..63] with
+//       2-bit carry guard at [54..55] and `tot_b == 65` sentinel for rare cold symbols.
+//  2. Split 0-select FSE table builders (`fse_spread_symbols`, `fse_fill_of_table`,
+//     `fse_fill_llml_table`) with precomputed `sym_meta` & `hb_lut` LUTs.
+//  3. Fused single-loop leaf FSE decoder + SIMD sequence executor (`exec_sequences_fused`):
+//     - Single-shift `wt = bs.load_u64_le(ptr) >> (r - tot)` overlaps FSE decode with
+//       unconditional 16B SIMD literal wild-copy and `u8xN` (AVX2 32B) / `u8x16`x2 match copy.
+//     - Packed `rep23: u64` repeat-offset history + `ml_ab == 0` fast skip.
+//     - Outlined cold helpers (`exec_one_packed_slow`, `exec_one_seq_slow`, `copy_lit_long`,
+//       `copy_match_overlap`, `exec_sequences_tail`) keep the hot loop lean and leaf-only.
+//  4. Always-11-bit scaled Huffman table (`sh == 53` immediate!) + 4-stream interleaved
+//     leaf decoder (`huf_decode_4x_fast` with packed `out12`/`out34`) + 2-stream/1-stream fallbacks.
+//  5. 0-spill 64B-unrolled 4-lane xxHash64 verifier + frameless 8x FNV-1a-64 + full multi-frame /
+//     skippable-frame / streaming no-FCS sizing (`zstd_peek_total_size`).
+
+struct ZstdState {
+  huf_log: u32,
+  ll_log: u32,
+  of_log: u32,
+  ml_log: u32,
+  rep1: usize,
+  rep2: usize,
+  rep3: usize,
+}
+
+struct SeqDecCursor {
+  rem_bits: usize,
+  ll_st: usize,
+  of_st: usize,
+  ml_st: usize,
+  rep1: usize,
+  rep2: usize,
+  rep3: usize,
+  decoded: usize,
+}
+
+@noinline
+fn fnv1a_prefix(xs: Slice<u8>) -> u64 {
+  let mut h: u64 = 0xcbf29ce484222325
+  let prime: u64 = 0x100000001b3
+  let xs_len = xs.len
+  let mut i: usize = 0
+  while i + 8 <= xs_len {
+    h = (h ^ xs[i]) * prime
+    h = (h ^ xs[i + 1]) * prime
+    h = (h ^ xs[i + 2]) * prime
+    h = (h ^ xs[i + 3]) * prime
+    h = (h ^ xs[i + 4]) * prime
+    h = (h ^ xs[i + 5]) * prime
+    h = (h ^ xs[i + 6]) * prime
+    h = (h ^ xs[i + 7]) * prime
+    i = i + 8
+  }
+  while i < xs_len {
+    h = (h ^ xs[i]) * prime
+    i = i + 1
+  }
+  h
+}
+
+@inline
+fn rotl64(x: u64, k: u64) -> u64 {
+  (x << k) | (x >> (64 - k))
+}
+
+@inline
+fn xxh64_round(acc_in: u64, lane: u64) -> u64 {
+  let p1: u64 = 0x9E3779B185EBCA87
+  let p2: u64 = 0xC2B2AE3D27D4EB4F
+  let acc = acc_in + lane * p2
+  rotl64(acc, 31) * p1
+}
+
+@inline
+fn xxh64_merge(h_in: u64, val: u64) -> u64 {
+  let p1: u64 = 0x9E3779B185EBCA87
+  let p4: u64 = 0x85EBCA77C2B2AE63
+  let h = h_in ^ xxh64_round(0, val)
+  h * p1 + p4
+}
+
+// 4-lane stripe loop returning merged `h` directly (NO `accs` param -> %r15 free -> 0 spills on BOTH ARM64 & x86-64!)
+@noinline
+fn xxh64_stripes(xs: Slice<u8>) -> u64 {
+  let p1: u64 = 0x9E3779B185EBCA87
+  let p2: u64 = 0xC2B2AE3D27D4EB4F
+  let n = xs.len
+  let mut i: usize = 0
+  let mut v1: u64 = 0x60ea27eeadc0b5d6
+  let mut v2: u64 = 0xC2B2AE3D27D4EB4F
+  let mut v3: u64 = 0
+  let mut v4: u64 = 0x61c8864e7a143579
+  while i + 64 <= n {
+    v1 = v1 + xs.load_u64_le(i) * p2
+    v1 = ((v1 << 31) | (v1 >> 33)) * p1
+    v2 = v2 + xs.load_u64_le(i + 8) * p2
+    v2 = ((v2 << 31) | (v2 >> 33)) * p1
+    v3 = v3 + xs.load_u64_le(i + 16) * p2
+    v3 = ((v3 << 31) | (v3 >> 33)) * p1
+    v4 = v4 + xs.load_u64_le(i + 24) * p2
+    v4 = ((v4 << 31) | (v4 >> 33)) * p1
+
+    v1 = v1 + xs.load_u64_le(i + 32) * p2
+    v1 = ((v1 << 31) | (v1 >> 33)) * p1
+    v2 = v2 + xs.load_u64_le(i + 40) * p2
+    v2 = ((v2 << 31) | (v2 >> 33)) * p1
+    v3 = v3 + xs.load_u64_le(i + 48) * p2
+    v3 = ((v3 << 31) | (v3 >> 33)) * p1
+    v4 = v4 + xs.load_u64_le(i + 56) * p2
+    v4 = ((v4 << 31) | (v4 >> 33)) * p1
+    i = i + 64
+  }
+  while i + 32 <= n {
+    v1 = v1 + xs.load_u64_le(i) * p2
+    v1 = ((v1 << 31) | (v1 >> 33)) * p1
+    v2 = v2 + xs.load_u64_le(i + 8) * p2
+    v2 = ((v2 << 31) | (v2 >> 33)) * p1
+    v3 = v3 + xs.load_u64_le(i + 16) * p2
+    v3 = ((v3 << 31) | (v3 >> 33)) * p1
+    v4 = v4 + xs.load_u64_le(i + 24) * p2
+    v4 = ((v4 << 31) | (v4 >> 33)) * p1
+    i = i + 32
+  }
+  let mut h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18)
+  h = xxh64_merge(h, v1)
+  h = xxh64_merge(h, v2)
+  h = xxh64_merge(h, v3)
+  xxh64_merge(h, v4)
+}
+
+@noinline
+fn xxh64(xs: Slice<u8>) -> u64 {
+  let n = xs.len
+  let mut h: u64 = 0x27D4EB2F165667C5
+  let mut i: usize = 0
+  if n >= 32 {
+    h = xxh64_stripes(xs)
+    i = n & 0xffffffffffffffe0
+  }
+
+  let p1: u64 = 0x9E3779B185EBCA87
+  let p2: u64 = 0xC2B2AE3D27D4EB4F
+  let p3: u64 = 0x165667B19E3779F9
+  let p4: u64 = 0x85EBCA77C2B2AE63
+  let p5: u64 = 0x27D4EB2F165667C5
+
+  h = h + (n as u64)
+
+  while i + 8 <= n {
+    let im = i & 0x7fffffff
+    if im + 8 <= n {
+      let k1 = xxh64_round(0, xs.load_u64_le(im))
+      h = rotl64(h ^ k1, 27) * p1 + p4
+      i = i + 8
+      continue
+    }
+    break
+  }
+  if i + 4 <= n {
+    let im = i & 0x7fffffff
+    if im + 4 <= n {
+      let k4: u64 = xs.load_u32_le(im)
+      h = rotl64(h ^ (k4 * p1), 23) * p2 + p3
+      i = i + 4
+    }
+  }
+  while i < n {
+    let kb: u64 = xs[i]
+    h = rotl64(h ^ (kb * p5), 11) * p1
+    i = i + 1
+  }
+
+  h = (h ^ (h >> 33)) * p2
+  h = (h ^ (h >> 29)) * p3
+  h ^ (h >> 32)
+}
+
+@inline
+fn highbit32(x_in: u32) -> u32 {
+  let mut x = x_in
+  let mut r: u32 = 0
+  if x >= 65536 {
+    x = x >> 16
+    r = r + 16
+  }
+  if x >= 256 {
+    x = x >> 8
+    r = r + 8
+  }
+  if x >= 16 {
+    x = x >> 4
+    r = r + 4
+  }
+  if x >= 4 {
+    x = x >> 2
+    r = r + 2
+  }
+  if x >= 2 {
+    r = r + 1
+  }
+  r
+}
+
+@inline
+fn ll_base_val(sym: u32) -> u64 {
+  if sym < 16 { return sym as u64 }
+  if sym == 16 { return 16 }
+  if sym == 17 { return 18 }
+  if sym == 18 { return 20 }
+  if sym == 19 { return 22 }
+  if sym == 20 { return 24 }
+  if sym == 21 { return 28 }
+  if sym == 22 { return 32 }
+  if sym == 23 { return 40 }
+  if sym == 24 { return 48 }
+  if sym == 25 { return 64 }
+  if sym == 26 { return 128 }
+  if sym == 27 { return 256 }
+  if sym == 28 { return 512 }
+  if sym == 29 { return 1024 }
+  if sym == 30 { return 2048 }
+  if sym == 31 { return 4096 }
+  if sym == 32 { return 8192 }
+  if sym == 33 { return 16384 }
+  if sym == 34 { return 32768 }
+  65536
+}
+
+@inline
+fn ll_extra_bits(sym: u32) -> u64 {
+  if sym < 16 { return 0 }
+  if sym < 20 { return 1 }
+  if sym < 22 { return 2 }
+  if sym < 24 { return 3 }
+  if sym == 24 { return 4 }
+  (sym - 19) as u64
+}
+
+@inline
+fn ml_base_val(sym: u32) -> u64 {
+  if sym < 32 { return (sym + 3) as u64 }
+  if sym == 32 { return 35 }
+  if sym == 33 { return 37 }
+  if sym == 34 { return 39 }
+  if sym == 35 { return 41 }
+  if sym == 36 { return 43 }
+  if sym == 37 { return 47 }
+  if sym == 38 { return 51 }
+  if sym == 39 { return 59 }
+  if sym == 40 { return 67 }
+  if sym == 41 { return 83 }
+  if sym == 42 { return 99 }
+  if sym == 43 { return 131 }
+  if sym == 44 { return 259 }
+  if sym == 45 { return 515 }
+  if sym == 46 { return 1027 }
+  if sym == 47 { return 2051 }
+  if sym == 48 { return 4099 }
+  if sym == 49 { return 8195 }
+  if sym == 50 { return 16387 }
+  if sym == 51 { return 32771 }
+  65539
+}
+
+@inline
+fn ml_extra_bits(sym: u32) -> u64 {
+  if sym < 32 { return 0 }
+  if sym < 36 { return 1 }
+  if sym < 38 { return 2 }
+  if sym < 40 { return 3 }
+  if sym < 42 { return 4 }
+  if sym == 42 { return 5 }
+  (sym - 36) as u64
+}
+
+// Precompute static lookup tables ONCE at startup:
+// - sym_meta (128 u64s):
+//   0..36  (LL): add_mask(12b@24) | ab(5b@36) | base(13b@41) | tot_base(8b@56: ab if ab<=12 else 65)
+//   36..68 (OF): of_add(5b@22) | of_base(27b@27) | tot_base(8b@56: of_add if of_add<=26 else 65)
+//   68..121(ML): add_mask(12b@24) | ab(5b@36) | base(13b@41) | tot_base(8b@56: ab if ab<=12 else 65)
+// - hb_lut (1024 u8s): hb_lut[x] = floor(log2(x)) for 1 <= x < 1024
+@noinline
+fn init_static_luts(inout sym_meta: Buf<u64>, inout hb_lut: Buf<u8>) {
+  if sym_meta.len == 0 || hb_lut.len == 0 {
+    return
+  }
+  let mmask = sym_meta.len - 1
+  let hmask = hb_lut.len - 1
+  let mut s: u32 = 0
+  while s < 36 {
+    let ab = ll_extra_bits(s)
+    let am: u64 = select(ab <= 12, (1 << ab) - 1, 0)
+    let bv: u64 = select(ab <= 12, ll_base_val(s), 0)
+    // Sentinel tot_b == 65 whenever ab > 0 (lit_len >= 16) so fused hot loop has ZERO ll_ab shift & ZERO lit_len > 16 branch!
+    let tb: u64 = select(ab == 0, 0, 65)
+    sym_meta[(s as usize) & mmask] = (am << 24) | (ab << 36) | (bv << 41) | (tb << 56)
+    s = s + 1
+  }
+  s = 0
+  while s < 32 {
+    let sh: u64 = s as u64
+    let bval: u64 = select(s <= 26, 1 << sh, 0)
+    let tb: u64 = select(s <= 26, sh, 65)
+    sym_meta[(36 + (s as usize)) & mmask] = (sh << 22) | (bval << 27) | (tb << 56)
+    s = s + 1
+  }
+  s = 0
+  while s < 53 {
+    let ab = ml_extra_bits(s)
+    let am: u64 = select(ab <= 12, (1 << ab) - 1, 0)
+    let bv: u64 = select(ab <= 12, ml_base_val(s), 0)
+    let tb: u64 = select(ab <= 12, ab, 65)
+    sym_meta[(68 + (s as usize)) & mmask] = (am << 24) | (ab << 36) | (bv << 41) | (tb << 56)
+    s = s + 1
+  }
+  let mut x: u32 = 1
+  while x < 1024 {
+    hb_lut[(x as usize) & hmask] = highbit32(x) as u8
+    x = x + 1
+  }
+}
+
+@inline
+fn src_u8(src: Slice<u8>, idx: usize) -> u32 {
+  if idx < src.len {
+    return src[idx] as u32
+  }
+  0
+}
+
+@inline
+fn src_u32(src: Slice<u8>, idx: usize) -> u32 {
+  let idx_m = idx & 0x7fffffff
+  if idx_m + 4 <= src.len {
+    return src.load_u32_le(idx_m)
+  }
+  0
+}
+
+@inline
+fn src_u64(src: Slice<u8>, idx: usize) -> u64 {
+  let idx_m = idx & 0x7fffffff
+  if idx_m + 8 <= src.len {
+    return src.load_u64_le(idx_m)
+  }
+  0
+}
+
+@noinline
+fn read_fse_ncount(
+  src: Slice<u8>,
+  pos_in: usize,
+  end_in: usize,
+  max_sym: usize,
+  max_log: u32,
+  inout norm: Buf<u32>,
+) -> u64 {
+  if norm.len == 0 || norm.len < 64 || pos_in >= end_in || end_in > src.len {
+    return 0
+  }
+  let nmask = norm.len - 1
+  let src_len = src.len
+  let mut zi: usize = 0
+  while zi <= max_sym {
+    norm[zi & nmask] = 1
+    zi = zi + 1
+  }
+
+  let mut ip = pos_in
+  let mut bitbuf: u64 = 0
+  let mut bitsleft: u32 = 0
+  let ipm0 = ip & 0x7fffffff
+  if ipm0 + 4 <= end_in {
+    if ipm0 + 4 <= src_len {
+      bitbuf = src.load_u32_le(ipm0) as u64
+      bitsleft = 32
+      ip = ip + 4
+    }
+  }
+  while bitsleft < 32 && ip < end_in && ip < src_len {
+    let b: u64 = src[ip]
+    bitbuf = bitbuf | (b << (bitsleft as u64))
+    bitsleft = bitsleft + 8
+    ip = ip + 1
+  }
+
+  let acc_log: u32 = ((bitbuf & 15) as u32) + 5
+  if acc_log > max_log {
+    return 0
+  }
+  bitbuf = bitbuf >> 4
+  bitsleft = bitsleft - 4
+  let mut total_bits_read: usize = 4
+
+  let mut remaining: u32 = (1 << acc_log) + 1
+  let mut threshold: u32 = 1 << acc_log
+  let mut nb_bits: u32 = acc_log + 1
+  let mut sym: usize = 0
+  let mut prev_zero = false
+
+  while remaining > 1 && sym <= max_sym {
+    if bitsleft < 24 {
+      let ipm = ip & 0x7fffffff
+      if ipm + 4 <= end_in {
+        if ipm + 4 <= src_len {
+          bitbuf = bitbuf | ((src.load_u32_le(ipm) as u64) << (bitsleft as u64))
+          bitsleft = bitsleft + 32
+          ip = ip + 4
+        }
+      } else {
+        while bitsleft < 48 && ip < end_in && ip < src_len {
+          let b: u64 = src[ip]
+          bitbuf = bitbuf | (b << (bitsleft as u64))
+          bitsleft = bitsleft + 8
+          ip = ip + 1
+        }
+      }
+    }
+    if prev_zero {
+      let mut r: u32 = (bitbuf & 3) as u32
+      bitbuf = bitbuf >> 2
+      bitsleft = bitsleft - 2
+      total_bits_read = total_bits_read + 2
+      while r == 3 {
+        sym = sym + 3
+        if bitsleft < 8 && ip < end_in && ip < src_len {
+          let b: u64 = src[ip]
+          bitbuf = bitbuf | (b << (bitsleft as u64))
+          bitsleft = bitsleft + 8
+          ip = ip + 1
+        }
+        r = (bitbuf & 3) as u32
+        bitbuf = bitbuf >> 2
+        bitsleft = bitsleft - 2
+        total_bits_read = total_bits_read + 2
+      }
+      sym = sym + (r as usize)
+      if sym > max_sym {
+        break
+      }
+    }
+    if bitsleft < nb_bits {
+      while bitsleft < 48 && ip < end_in && ip < src_len {
+        let b: u64 = src[ip]
+        bitbuf = bitbuf | (b << (bitsleft as u64))
+        bitsleft = bitsleft + 8
+        ip = ip + 1
+      }
+    }
+
+    let max_val: u32 = (2 * threshold - 1) - remaining
+    let small: u32 = (bitbuf as u32) & (threshold - 1)
+    let mut raw: u32 = 0
+    if small < max_val {
+      raw = small
+      let consume = nb_bits - 1
+      bitbuf = bitbuf >> (consume as u64)
+      bitsleft = bitsleft - consume
+      total_bits_read = total_bits_read + (consume as usize)
+    } else {
+      let full_mask: u32 = (1 << nb_bits) - 1
+      raw = (bitbuf as u32) & full_mask
+      if raw >= threshold {
+        raw = raw - max_val
+      }
+      bitbuf = bitbuf >> (nb_bits as u64)
+      bitsleft = bitsleft - nb_bits
+      total_bits_read = total_bits_read + (nb_bits as usize)
+    }
+
+    norm[sym & nmask] = raw
+    if raw == 0 {
+      remaining = remaining - 1
+      prev_zero = false
+    } else if raw == 1 {
+      prev_zero = true
+    } else {
+      remaining = remaining - (raw - 1)
+      prev_zero = false
+    }
+    sym = sym + 1
+
+    while remaining < threshold && nb_bits > 1 {
+      nb_bits = nb_bits - 1
+      threshold = threshold >> 1
+    }
+  }
+
+  let bytes_consumed = (total_bits_read + 7) >> 3
+  ((bytes_consumed as u64) << 16) | ((sym as u64) << 8) | (acc_log as u64)
+}
+
+// Phase 1 of FSE table build: 0-spill symbol spread into `scratch[0..table_size]` & `scratch[512..576]`.
+@noinline
+fn fse_spread_symbols(
+  norm: Slice<u32>,
+  num_syms: usize,
+  acc_log: u32,
+  inout scratch: Buf<u32>,
+) {
+  if norm.len == 0 || scratch.len == 0 {
+    return
+  }
+  let nmask = norm.len - 1
+  let smask = scratch.len - 1
+  let table_size: usize = 1 << (acc_log as usize)
+  let table_mask: usize = table_size - 1
+  let step: usize = (table_size >> 1) + (table_size >> 3) + 3
+  let mut high: usize = table_size - 1
+
+  let mut s: usize = 0
+  while s < num_syms {
+    let raw = norm[s & nmask]
+    if raw == 0 {
+      scratch[high & smask] = s as u32
+      high = high - 1
+      scratch[(512 + s) & smask] = 1
+    } else if raw > 1 {
+      scratch[(512 + s) & smask] = raw - 1
+    }
+    s = s + 1
+  }
+
+  let mut pos: usize = 0
+  s = 0
+  while s < num_syms {
+    let raw = norm[s & nmask]
+    if raw > 1 {
+      let mut cnt: u32 = raw - 1
+      while cnt > 0 {
+        scratch[pos & smask] = s as u32
+        pos = (pos + step) & table_mask
+        while pos > high {
+          pos = (pos + step) & table_mask
+        }
+        cnt = cnt - 1
+      }
+    }
+    s = s + 1
+  }
+}
+
+// Phase 2 of FSE table build: 0-spill fused entry fill into `seq_tabs[tab_off..tab_off+table_size]`.
+// Returns bitmask: bit 0 = all entries satisfy fast add_bits limit (<=12 for LL/ML, <28 for OF),
+//                  bit 1 = every entry has tot_bits >= 1 (guarantees tot >= 1 across sequence).
+@noinline
+fn fse_fill_of_table(
+  acc_log: u32,
+  sym_meta: Slice<u64>,
+  hb_lut: Slice<u8>,
+  inout scratch: Buf<u32>,
+  inout seq_tabs: Buf<u64>,
+) {
+  if scratch.len == 0 || seq_tabs.len == 0 || sym_meta.len == 0 || hb_lut.len == 0 {
+    return
+  }
+  let smask = scratch.len - 1
+  let tmask = seq_tabs.len - 1
+  let mmask = sym_meta.len - 1
+  let hmask = hb_lut.len - 1
+  let table_size: usize = 1 << (acc_log as usize)
+  let mut u: usize = 0
+  while u < table_size {
+    let sym = scratch[u & smask] as usize
+    let next = scratch[(512 + sym) & smask]
+    scratch[(512 + sym) & smask] = next + 1
+    let nb_bits: u64 = (acc_log - (hb_lut[(next as usize) & hmask] as u32)) as u64
+    let mut e = sym_meta[(36 + sym) & mmask] + (nb_bits << 56)
+    e = e | ((1 << nb_bits) - 1)
+    e = e | (((((next << (nb_bits as u32)) - (table_size as u32)) as u64) + 512) << 8)
+    seq_tabs[(512 + u) & tmask] = e | (nb_bits << 18)
+    u = u + 1
+  }
+}
+
+@noinline
+fn fse_fill_llml_table(
+  acc_log: u32,
+  meta_off: usize,
+  tab_off: usize,
+  sym_meta: Slice<u64>,
+  hb_lut: Slice<u8>,
+  inout scratch: Buf<u32>,
+  inout seq_tabs: Buf<u64>,
+) {
+  if scratch.len == 0 || seq_tabs.len == 0 || sym_meta.len == 0 || hb_lut.len == 0 {
+    return
+  }
+  let smask = scratch.len - 1
+  let tmask = seq_tabs.len - 1
+  let mmask = sym_meta.len - 1
+  let hmask = hb_lut.len - 1
+  let table_size: usize = 1 << (acc_log as usize)
+  let mut u: usize = 0
+  while u < table_size {
+    let sym = scratch[u & smask] as usize
+    let next = scratch[(512 + sym) & smask]
+    scratch[(512 + sym) & smask] = next + 1
+    let nb_bits: u64 = (acc_log - (hb_lut[(next as usize) & hmask] as u32)) as u64
+    let mut e = sym_meta[(meta_off + sym) & mmask] + (nb_bits << 56)
+    e = e | ((1 << nb_bits) - 1)
+    e = e | (((((next << (nb_bits as u32)) - (table_size as u32)) as u64) + (tab_off as u64)) << 9)
+    seq_tabs[(tab_off + u) & tmask] = e | (nb_bits << 20)
+    u = u + 1
+  }
+}
+
+@inline
+fn build_fse_seq_table(
+  norm: Slice<u32>,
+  num_syms: usize,
+  acc_log: u32,
+  meta_off: usize,
+  tab_off: usize,
+  sym_meta: Slice<u64>,
+  hb_lut: Slice<u8>,
+  inout scratch: Buf<u32>,
+  inout seq_tabs: Buf<u64>,
+) {
+  fse_spread_symbols(norm, num_syms, acc_log, inout scratch)
+  if tab_off == 512 {
+    fse_fill_of_table(acc_log, sym_meta, hb_lut, inout scratch, inout seq_tabs)
+  } else {
+    fse_fill_llml_table(acc_log, meta_off, tab_off, sym_meta, hb_lut, inout scratch, inout seq_tabs)
+  }
+}
+
+@noinline
+fn build_predefined_seq_table(
+  kind: u32,
+  tab_off: usize,
+  sym_meta: Slice<u64>,
+  hb_lut: Slice<u8>,
+  inout norm: Buf<u32>,
+  inout scratch: Buf<u32>,
+  inout seq_tabs: Buf<u64>,
+) -> u32 {
+  if norm.len == 0 || norm.len < 64 {
+    return 0
+  }
+  let nmask = norm.len - 1
+  if kind == 0 {
+    norm[0 & nmask] = 5
+    norm[1 & nmask] = 4
+    let mut i: usize = 2
+    while i <= 12 { norm[i & nmask] = 3; i = i + 1 }
+    norm[13 & nmask] = 2; norm[14 & nmask] = 2; norm[15 & nmask] = 2
+    i = 16
+    while i <= 24 { norm[i & nmask] = 3; i = i + 1 }
+    norm[25 & nmask] = 4
+    norm[26 & nmask] = 3
+    i = 27
+    while i <= 31 { norm[i & nmask] = 2; i = i + 1 }
+    norm[32 & nmask] = 0; norm[33 & nmask] = 0; norm[34 & nmask] = 0; norm[35 & nmask] = 0
+    build_fse_seq_table(norm.as_slice(), 36, 6, 0, tab_off, sym_meta, hb_lut, inout scratch, inout seq_tabs)
+    return 6
+  } else if kind == 1 {
+    let mut i: usize = 0
+    while i < 24 { norm[i & nmask] = 2; i = i + 1 }
+    norm[6 & nmask] = 3; norm[7 & nmask] = 3; norm[8 & nmask] = 3
+    i = 24
+    while i < 29 { norm[i & nmask] = 0; i = i + 1 }
+    build_fse_seq_table(norm.as_slice(), 29, 5, 36, tab_off, sym_meta, hb_lut, inout scratch, inout seq_tabs)
+    return 5
+  } else {
+    norm[0 & nmask] = 2
+    norm[1 & nmask] = 5
+    norm[2 & nmask] = 4
+    let mut i: usize = 3
+    while i <= 8 { norm[i & nmask] = 3; i = i + 1 }
+    i = 9
+    while i <= 45 { norm[i & nmask] = 2; i = i + 1 }
+    i = 46
+    while i <= 52 { norm[i & nmask] = 0; i = i + 1 }
+    build_fse_seq_table(norm.as_slice(), 53, 6, 68, tab_off, sym_meta, hb_lut, inout scratch, inout seq_tabs)
+    return 6
+  }
+}
+
+@noinline
+fn fill_huf_table(
+  scratch: Slice<u32>,
+  total_syms: usize,
+  table_log: u32,
+  inout starts: Buf<u32>,
+  inout huf_tab: Buf<u32>,
+) {
+  if scratch.len == 0 || starts.len == 0 || huf_tab.len == 0 {
+    return
+  }
+  let smask = scratch.len - 1
+  let stmask = starts.len - 1
+  let hmask = huf_tab.len - 1
+  let shift_up: u32 = 11 - table_log
+  let mut i: usize = 0
+  while i < total_syms {
+    let w = scratch[i & smask]
+    if w > 0 {
+      let nb = table_log + 1 - w
+      let entry = (i as u32) | (nb << 8)
+      let start = starts[(w as usize) & stmask] as usize
+      let span: usize = 1 << (((w - 1) + shift_up) as usize)
+      starts[(w as usize) & stmask] = (start + span) as u32
+      let mut k: usize = 0
+      while k + 4 <= span {
+        huf_tab[(start + k) & hmask] = entry
+        huf_tab[(start + k + 1) & hmask] = entry
+        huf_tab[(start + k + 2) & hmask] = entry
+        huf_tab[(start + k + 3) & hmask] = entry
+        k = k + 4
+      }
+      while k < span {
+        huf_tab[(start + k) & hmask] = entry
+        k = k + 1
+      }
+    }
+    i = i + 1
+  }
+}
+
+@noinline
+fn build_huffman_table(
+  src: Slice<u8>,
+  pos_in: usize,
+  end_in: usize,
+  inout norm: Buf<u32>,
+  inout scratch: Buf<u32>,
+  inout huf_tab: Buf<u32>,
+) -> u64 {
+  if norm.len == 0 || scratch.len == 0 || huf_tab.len == 0 {
+    return 0
+  }
+  if pos_in >= end_in || end_in > src.len || norm.len < 64 || scratch.len < 1024 || huf_tab.len < 2048 {
+    return 0
+  }
+  let smask = scratch.len - 1
+  let hmask = huf_tab.len - 1
+  let nmask = norm.len - 1
+  let hbyte: usize = src_u8(src, pos_in) as usize
+  let mut num_weights: usize = 0
+  let mut consumed: usize = 0
+
+  if hbyte >= 128 {
+    num_weights = hbyte - 127
+    let nbytes = (num_weights + 1) >> 1
+    if pos_in + 1 + nbytes > end_in {
+      return 0
+    }
+    let mut i: usize = 0
+    while i < num_weights {
+      let b: u32 = src_u8(src, pos_in + 1 + (i >> 1))
+      if (i & 1) == 0 {
+        scratch[i & smask] = b >> 4
+      } else {
+        scratch[i & smask] = b & 15
+      }
+      i = i + 1
+    }
+    consumed = 1 + nbytes
+  } else {
+    let comp_sz = hbyte
+    if comp_sz == 0 || pos_in + 1 + comp_sz > end_in {
+      return 0
+    }
+    let fse_start = pos_in + 1
+    let fse_end = fse_start + comp_sz
+    let hdr = read_fse_ncount(src, fse_start, fse_end, 12, 6, inout norm)
+    if hdr == 0 {
+      return 0
+    }
+    let fse_hdr_bytes = (hdr >> 16) as usize
+    let num_syms = ((hdr >> 8) & 255) as usize
+    let acc_log = (hdr & 255) as u32
+    let bs_start = fse_start + fse_hdr_bytes
+    if bs_start >= fse_end {
+      return 0
+    }
+
+    let table_size: usize = 1 << (acc_log as usize)
+    let table_mask: usize = table_size - 1
+    let step: usize = (table_size >> 1) + (table_size >> 3) + 3
+    let mut high: usize = table_size - 1
+    let mut s: usize = 0
+    while s < num_syms {
+      let raw = norm[s & nmask]
+      if raw == 0 {
+        scratch[(640 + high) & smask] = s as u32
+        high = high - 1
+        scratch[(704 + s) & smask] = 1
+      } else if raw > 1 {
+        scratch[(704 + s) & smask] = raw - 1
+      }
+      s = s + 1
+    }
+    let mut p: usize = 0
+    s = 0
+    while s < num_syms {
+      let raw = norm[s & nmask]
+      if raw > 1 {
+        let mut cnt: u32 = raw - 1
+        while cnt > 0 {
+          scratch[(640 + p) & smask] = s as u32
+          p = (p + step) & table_mask
+          while p > high {
+            p = (p + step) & table_mask
+          }
+          cnt = cnt - 1
+        }
+      }
+      s = s + 1
+    }
+    let mut u: usize = 0
+    while u < table_size {
+      let sym = scratch[(640 + u) & smask]
+      let next = scratch[(704 + (sym as usize)) & smask]
+      scratch[(704 + (sym as usize)) & smask] = next + 1
+      let nb = acc_log - highbit32(next)
+      let base = (next << nb) - (table_size as u32)
+      scratch[(512 + u) & smask] = sym | (nb << 8) | (base << 16)
+      u = u + 1
+    }
+
+    let last_byte: u32 = src_u8(src, fse_end - 1)
+    if last_byte == 0 {
+      return 0
+    }
+    let sentinel_bit = highbit32(last_byte)
+    let mut total_bits: usize = (fse_end - bs_start - 1) * 8 + (sentinel_bit as usize)
+    let mut byte_pos = fse_end - 1
+    let mut bb: u64 = (last_byte & ((1 << sentinel_bit) - 1)) as u64
+    let mut bl: u32 = sentinel_bit
+
+    while bl < 56 && byte_pos > bs_start {
+      byte_pos = byte_pos - 1
+      let b: u64 = src_u8(src, byte_pos) as u64
+      bb = (bb << 8) | b
+      bl = bl + 8
+    }
+
+    let mut st1: usize = 0
+    let mut st2: usize = 0
+    if acc_log > 0 {
+      if total_bits < (acc_log as usize) * 2 {
+        return 0
+      }
+      bl = bl - acc_log
+      st1 = ((bb >> (bl as u64)) & ((1 << (acc_log as u64)) - 1)) as usize
+      total_bits = total_bits - (acc_log as usize)
+      bl = bl - acc_log
+      st2 = ((bb >> (bl as u64)) & ((1 << (acc_log as u64)) - 1)) as usize
+      total_bits = total_bits - (acc_log as usize)
+    }
+
+    num_weights = 0
+    while num_weights < 255 {
+      let e1 = scratch[(512 + (st1 & table_mask)) & smask]
+      let sym1 = e1 & 255
+      let nb1 = (e1 >> 8) & 255
+      let base1 = e1 >> 16
+      scratch[num_weights & smask] = sym1
+      num_weights = num_weights + 1
+      if (nb1 as usize) > total_bits {
+        if num_weights < 255 {
+          let e2f = scratch[(512 + (st2 & table_mask)) & smask]
+          scratch[num_weights & smask] = e2f & 255
+          num_weights = num_weights + 1
+        }
+        break
+      }
+      if num_weights >= 255 {
+        break
+      }
+      while bl < nb1 && byte_pos > bs_start {
+        byte_pos = byte_pos - 1
+        let b: u64 = src_u8(src, byte_pos) as u64
+        bb = (bb << 8) | b
+        bl = bl + 8
+      }
+      let mut add1: u32 = 0
+      if nb1 > 0 {
+        bl = bl - nb1
+        add1 = ((bb >> (bl as u64)) & ((1 << (nb1 as u64)) - 1)) as u32
+      }
+      total_bits = total_bits - (nb1 as usize)
+      st1 = (base1 + add1) as usize
+
+      let e2 = scratch[(512 + (st2 & table_mask)) & smask]
+      let sym2 = e2 & 255
+      let nb2 = (e2 >> 8) & 255
+      let base2 = e2 >> 16
+      scratch[num_weights & smask] = sym2
+      num_weights = num_weights + 1
+      if (nb2 as usize) > total_bits {
+        if num_weights < 255 {
+          let e1f = scratch[(512 + (st1 & table_mask)) & smask]
+          scratch[num_weights & smask] = e1f & 255
+          num_weights = num_weights + 1
+        }
+        break
+      }
+      while bl < nb2 && byte_pos > bs_start {
+        byte_pos = byte_pos - 1
+        let b: u64 = src_u8(src, byte_pos) as u64
+        bb = (bb << 8) | b
+        bl = bl + 8
+      }
+      let mut add2: u32 = 0
+      if nb2 > 0 {
+        bl = bl - nb2
+        add2 = ((bb >> (bl as u64)) & ((1 << (nb2 as u64)) - 1)) as u32
+      }
+      total_bits = total_bits - (nb2 as usize)
+      st2 = (base2 + add2) as usize
+    }
+    consumed = 1 + comp_sz
+  }
+
+  let mut ri: usize = 0
+  while ri < 16 {
+    scratch[(300 + ri) & smask] = 0
+    ri = ri + 1
+  }
+  let mut wsum: u32 = 0
+  let mut i: usize = 0
+  while i < num_weights {
+    let w = scratch[i & smask]
+    if w > 0 {
+      if w > 11 {
+        return 0
+      }
+      wsum = wsum + (1 << (w - 1))
+      scratch[(300 + (w as usize)) & smask] = scratch[(300 + (w as usize)) & smask] + 1
+    }
+    i = i + 1
+  }
+  if wsum == 0 {
+    return 0
+  }
+  let table_log = highbit32(wsum) + 1
+  if table_log > 11 {
+    return 0
+  }
+  let total_slots: u32 = 1 << table_log
+  let leftover = total_slots - wsum
+  if leftover == 0 || (leftover & (leftover - 1)) != 0 {
+    return 0
+  }
+  let last_w = highbit32(leftover) + 1
+  scratch[num_weights & smask] = last_w
+  scratch[(300 + (last_w as usize)) & smask] = scratch[(300 + (last_w as usize)) & smask] + 1
+  let total_syms = num_weights + 1
+
+  let shift_up: u32 = 11 - table_log
+  let mut cur_idx: u32 = 0
+  let mut wl: u32 = 1
+  while wl <= table_log {
+    norm[(wl as usize) & nmask] = cur_idx
+    let cnt = scratch[(300 + (wl as usize)) & smask]
+    cur_idx = cur_idx + (cnt << ((wl - 1) + shift_up))
+    wl = wl + 1
+  }
+
+  fill_huf_table(scratch.as_slice(), total_syms, table_log, inout norm, inout huf_tab)
+
+  ((consumed as u64) << 8) | (table_log as u64)
+}
+
+@noinline
+fn huf_decode_tail(
+  src: Slice<u8>,
+  s_start: usize,
+  rem_bits_in: usize,
+  huf_tab: Slice<u32>,
+  inout dst: Buf<u8>,
+  op_in: usize,
+  out_end: usize,
+) -> bool {
+  if op_in >= out_end {
+    return true
+  }
+  if huf_tab.len == 0 || out_end > dst.len || s_start > src.len {
+    return false
+  }
+  let hmask = huf_tab.len - 1
+  let dst_len = dst.len
+  let mut op = op_in
+  let mut rb = rem_bits_in
+
+  while op < out_end && op < dst_len && rb >= 64 {
+    let raw_p = s_start + ((rb + 7) >> 3) - 8
+    let ptr = raw_p & 0x7fffffff
+    let pad = (0 - rb) & 7
+    if ptr + 8 <= src.len {
+      let w = src.load_u64_le(ptr) << (pad as u64)
+      let e = huf_tab[((w >> 53) as usize) & hmask]
+      dst[op] = (e & 255) as u8
+      op = op + 1
+      let nb = (e >> 8) as usize
+      if rb >= nb { rb = rb - nb } else { rb = 0 }
+    } else {
+      break
+    }
+  }
+
+  let mut low64: u64 = 0
+  let mut bi: usize = 0
+  while bi < 8 {
+    let b: u64 = src_u8(src, s_start + bi) as u64
+    low64 = low64 | (b << ((bi * 8) as u64))
+    bi = bi + 1
+  }
+  while op < out_end && op < dst_len {
+    let mut top: u64 = 0
+    if rb >= 11 {
+      top = (low64 >> ((rb - 11) as u64)) & 2047
+    } else {
+      top = (low64 << ((11 - rb) as u64)) & 2047
+    }
+    let e = huf_tab[(top as usize) & hmask]
+    dst[op] = (e & 255) as u8
+    op = op + 1
+    let nb = (e >> 8) as usize
+    if rb >= nb { rb = rb - nb } else { rb = 0 }
+  }
+  true
+}
+
+// 0-spill 1-stream leaf Huffman fast loop (always 11-bit scaled table -> immediate `w >> 53`!).
+@noinline
+fn huf_decode_1x_fast(
+  bs: Slice<u8>,
+  rb_in: usize,
+  huf_tab: Slice<u32>,
+  inout dst: Buf<u8>,
+  op_end_packed: u64,
+) -> u64 {
+  let mut op = (op_end_packed & 0xffffffff) as usize
+  let out_end = (op_end_packed >> 32) as usize
+  if huf_tab.len == 0 || rb_in < 64 {
+    return ((rb_in as u64) << 32) | (op as u64)
+  }
+  let hmask = huf_tab.len - 1
+  let bs_len = bs.len
+  let dst_len = dst.len
+  let mut rbm = rb_in - 57
+
+  while op + 4 <= out_end {
+    if rbm < 7 {
+      break
+    }
+    let rp = rbm >> 3
+    let ptr = rp & 0x7fffffff
+    let om = op & 0x7fffffff
+    if ptr + 8 <= bs_len {
+      if om + 4 <= dst_len {
+        let mut w = bs.load_u64_le(ptr) << (((rbm ^ 7) & 7) as u64)
+
+        let mut e = huf_tab[((w >> 53) as usize) & hmask]
+        let mut packed: u32 = e & 255
+        let mut nb = (e >> 8) as u64
+        w = w << nb; rbm = rbm - (nb as usize)
+
+        e = huf_tab[((w >> 53) as usize) & hmask]
+        packed = packed | ((e & 255) << 8)
+        nb = (e >> 8) as u64
+        w = w << nb; rbm = rbm - (nb as usize)
+
+        e = huf_tab[((w >> 53) as usize) & hmask]
+        packed = packed | ((e & 255) << 16)
+        nb = (e >> 8) as u64
+        w = w << nb; rbm = rbm - (nb as usize)
+
+        e = huf_tab[((w >> 53) as usize) & hmask]
+        packed = packed | ((e & 255) << 24)
+        rbm = rbm - ((e >> 8) as usize)
+
+        dst.store_u32_le(om, packed)
+        op = op + 4
+        continue
+      }
+    }
+    break
+  }
+  (((rbm + 57) as u64) << 32) | (op as u64)
+}
+
+@noinline
+fn huf_decode_1x(
+  src: Slice<u8>,
+  s_start: usize,
+  s_end: usize,
+  huf_tab: Slice<u32>,
+  inout dst: Buf<u8>,
+  out_off: usize,
+  out_len: usize,
+) -> bool {
+  if s_start >= s_end || out_off + out_len > dst.len {
+    return false
+  }
+  if s_end <= src.len {
+    let bs = src[s_start..s_end]
+    let last_b = src_u8(bs, bs.len - 1)
+    if last_b == 0 {
+      return false
+    }
+    let rb0 = (bs.len - 1) * 8 + (highbit32(last_b) as usize)
+    let op_end: u64 = (out_off as u64) | (((out_off + out_len) as u64) << 32)
+    let res = huf_decode_1x_fast(bs, rb0, huf_tab, inout dst, op_end)
+    let rb1 = (res >> 32) as usize
+    let op1 = (res & 0xffffffff) as usize
+    return huf_decode_tail(src, s_start, rb1, huf_tab, inout dst, op1, out_off + out_len)
+  }
+  false
+}
+
+// 0-spill 2-stream leaf Huffman decoder:
+// - `src_pair` pre-sliced to `[s1_start..s3_start]` -> `lim1 = 7` constant!
+// - Always-11-bit scaled `huf_tab` -> immediate `w >> 53` (saves 24 insns/iter on x86-64!)
+// - Packed `u64` return `(b1 << 42) | (b2 << 21) | o1` -> NO `cur` param!
+@noinline
+fn huf_decode_2x_fast(
+  src_pair: Slice<u8>,
+  huf_tab: Slice<u32>,
+  inout dst: Buf<u8>,
+  b1_in: usize,
+  b2_in: usize,
+  lim2: usize,
+  o1_in: usize,
+  o1_end: usize,
+  seg: usize,
+) -> u64 {
+  if huf_tab.len == 0 {
+    return ((b1_in as u64) << 42) | ((b2_in as u64) << 21) | (o1_in as u64)
+  }
+  let hmask = huf_tab.len - 1
+  let src_len = src_pair.len
+  let mut b1 = b1_in
+  let mut b2 = b2_in
+  let mut o1: usize = 0
+  o1 = o1_in
+
+  if Target.is_arm64() {
+    while o1 + 4 <= o1_end {
+      if b1 < 7 { break }
+      if b2 < lim2 { break }
+      let rp1 = b1 >> 3
+      let p1 = rp1 & 0x7fffffff
+      let rp2 = b2 >> 3
+      let p2 = rp2 & 0x7fffffff
+      let o1m = o1 & 0x7fffffff
+      let o2 = o1 + seg
+      let o2m = o2 & 0x7fffffff
+      if p1 + 8 <= src_len {
+        if p2 + 8 <= src_len {
+          if o1m + 4 <= dst.len {
+            if o2m + 4 <= dst.len {
+              let mut w1 = src_pair.load_u64_le(p1) << (((b1 ^ 7) & 7) as u64)
+              let mut w2 = src_pair.load_u64_le(p2) << (((b2 ^ 7) & 7) as u64)
+
+              let mut e1: u64 = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+              let mut e2: u64 = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+              let mut out1: u64 = e1 & 255
+              let mut out2: u64 = e2 & 255
+              let mut nb = e1 >> 8
+              w1 = w1 << nb; b1 = b1 - (nb as usize)
+              nb = e2 >> 8
+              w2 = w2 << nb; b2 = b2 - (nb as usize)
+
+              e1 = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+              e2 = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+              out1 = out1 | ((e1 & 255) << 8)
+              out2 = out2 | ((e2 & 255) << 8)
+              nb = e1 >> 8
+              w1 = w1 << nb; b1 = b1 - (nb as usize)
+              nb = e2 >> 8
+              w2 = w2 << nb; b2 = b2 - (nb as usize)
+
+              e1 = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+              e2 = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+              out1 = out1 | ((e1 & 255) << 16)
+              out2 = out2 | ((e2 & 255) << 16)
+              nb = e1 >> 8
+              w1 = w1 << nb; b1 = b1 - (nb as usize)
+              nb = e2 >> 8
+              w2 = w2 << nb; b2 = b2 - (nb as usize)
+
+              e1 = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+              e2 = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+              out1 = out1 | ((e1 & 255) << 24)
+              out2 = out2 | ((e2 & 255) << 24)
+              b1 = b1 - ((e1 >> 8) as usize)
+              b2 = b2 - ((e2 >> 8) as usize)
+              dst.store_u32_le(o1m, out1 as u32)
+              dst.store_u32_le(o2m, out2 as u32)
+              o1 = o1 + 4
+              continue
+            }
+          }
+        }
+      }
+      break
+    }
+  } else {
+    while o1 + 4 <= o1_end {
+      if b1 < 7 { break }
+      if b2 < lim2 { break }
+      let rp1 = b1 >> 3
+      let p1 = rp1 & 0x7fffffff
+      let o1m = o1 & 0x7fffffff
+      if p1 + 8 <= src_len {
+        if o1m + 4 <= dst.len {
+          let mut w1 = src_pair.load_u64_le(p1) << (((b1 ^ 7) & 7) as u64)
+          let mut e: u64 = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+          let mut out: u64 = e & 255
+          let mut nb = e >> 8
+          w1 = w1 << nb; b1 = b1 - (nb as usize)
+
+          e = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+          out = out | ((e & 255) << 8)
+          nb = e >> 8
+          w1 = w1 << nb; b1 = b1 - (nb as usize)
+
+          e = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+          out = out | ((e & 255) << 16)
+          nb = e >> 8
+          w1 = w1 << nb; b1 = b1 - (nb as usize)
+
+          e = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+          out = out | ((e & 255) << 24)
+          b1 = b1 - ((e >> 8) as usize)
+          dst.store_u32_le(o1m, out as u32)
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+
+      let rp2 = b2 >> 3
+      let p2 = rp2 & 0x7fffffff
+      let o2 = o1 + seg
+      let o2m = o2 & 0x7fffffff
+      if p2 + 8 <= src_len {
+        if o2m + 4 <= dst.len {
+          let mut w2 = src_pair.load_u64_le(p2) << (((b2 ^ 7) & 7) as u64)
+          let mut e: u64 = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+          let mut out: u64 = e & 255
+          let mut nb = e >> 8
+          w2 = w2 << nb; b2 = b2 - (nb as usize)
+
+          e = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+          out = out | ((e & 255) << 8)
+          nb = e >> 8
+          w2 = w2 << nb; b2 = b2 - (nb as usize)
+
+          e = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+          out = out | ((e & 255) << 16)
+          nb = e >> 8
+          w2 = w2 << nb; b2 = b2 - (nb as usize)
+
+          e = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+          out = out | ((e & 255) << 24)
+          b2 = b2 - ((e >> 8) as usize)
+          dst.store_u32_le(o2m, out as u32)
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+      o1 = o1 + 4
+    }
+  }
+
+  (((b1 + 57) as u64) << 42) | (((b2 + 57) as u64) << 21) | (o1 as u64)
+}
+
+// True 4-stream interleaved leaf Huffman decoder for ARM64 (4x ILP, packed `out12`/`out34`).
+// `cur` layout (16 u64s): [0]=b1, [1]=b2, [2]=b3, [3]=b4, [4]=lim2, [5]=lim3, [6]=lim4, [7]=seg, [8]=seg4, [9]=o1
+@noinline
+fn huf_decode_4x_fast(
+  src_all: Slice<u8>,
+  huf_tab: Slice<u32>,
+  inout dst: Buf<u8>,
+  inout cur: Buf<u64>,
+) {
+  if huf_tab.len == 0 || cur.len == 0 || cur.len < 16 {
+    return
+  }
+  let hmask = huf_tab.len - 1
+  let src_len = src_all.len
+  let mut b1: usize = 0
+  let mut b2: usize = 0
+  let mut b3: usize = 0
+  let mut b4: usize = 0
+  let mut lim2: usize = 0
+  let mut lim3: usize = 0
+  let mut lim4: usize = 0
+  let mut seg: usize = 0
+  let mut seg4: usize = 0
+  {
+    let cm0 = cur.len - 1
+    b1 = cur[0 & cm0] as usize
+    b2 = cur[1 & cm0] as usize
+    b3 = cur[2 & cm0] as usize
+    b4 = cur[3 & cm0] as usize
+    lim2 = cur[4 & cm0] as usize
+    lim3 = cur[5 & cm0] as usize
+    lim4 = cur[6 & cm0] as usize
+    seg = cur[7 & cm0] as usize
+    seg4 = cur[8 & cm0] as usize
+  }
+  let mut o1: usize = 0
+
+  while o1 + 4 <= seg4 {
+    if b1 < 7 { break }
+    if b2 < lim2 { break }
+    if b3 < lim3 { break }
+    if b4 < lim4 { break }
+    let r1 = b1 >> 3; let p1 = r1 & 0x7fffffff
+    let r2 = b2 >> 3; let p2 = r2 & 0x7fffffff
+    let r3 = b3 >> 3; let p3 = r3 & 0x7fffffff
+    let r4 = b4 >> 3; let p4 = r4 & 0x7fffffff
+    if p1 + 8 <= src_len {
+      if p2 + 8 <= src_len {
+        if p3 + 8 <= src_len {
+          if p4 + 8 <= src_len {
+            let mut w1 = src_all.load_u64_le(p1) << (((b1 ^ 7) & 7) as u64)
+            let mut w2 = src_all.load_u64_le(p2) << (((b2 ^ 7) & 7) as u64)
+            let mut w3 = src_all.load_u64_le(p3) << (((b3 ^ 7) & 7) as u64)
+            let mut w4 = src_all.load_u64_le(p4) << (((b4 ^ 7) & 7) as u64)
+
+            let mut e1: u64 = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+            let mut e2: u64 = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+            let mut e3: u64 = huf_tab[((w3 >> 53) as usize) & hmask] as u64
+            let mut e4: u64 = huf_tab[((w4 >> 53) as usize) & hmask] as u64
+            let mut out12: u64 = (e1 & 255) | ((e2 & 255) << 32)
+            let mut out34: u64 = (e3 & 255) | ((e4 & 255) << 32)
+            let mut nb = e1 >> 8; w1 = w1 << nb; b1 = b1 - (nb as usize)
+            nb = e2 >> 8; w2 = w2 << nb; b2 = b2 - (nb as usize)
+            nb = e3 >> 8; w3 = w3 << nb; b3 = b3 - (nb as usize)
+            nb = e4 >> 8; w4 = w4 << nb; b4 = b4 - (nb as usize)
+
+            e1 = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+            e2 = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+            e3 = huf_tab[((w3 >> 53) as usize) & hmask] as u64
+            e4 = huf_tab[((w4 >> 53) as usize) & hmask] as u64
+            out12 = out12 | ((e1 & 255) << 8) | ((e2 & 255) << 40)
+            out34 = out34 | ((e3 & 255) << 8) | ((e4 & 255) << 40)
+            nb = e1 >> 8; w1 = w1 << nb; b1 = b1 - (nb as usize)
+            nb = e2 >> 8; w2 = w2 << nb; b2 = b2 - (nb as usize)
+            nb = e3 >> 8; w3 = w3 << nb; b3 = b3 - (nb as usize)
+            nb = e4 >> 8; w4 = w4 << nb; b4 = b4 - (nb as usize)
+
+            e1 = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+            e2 = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+            e3 = huf_tab[((w3 >> 53) as usize) & hmask] as u64
+            e4 = huf_tab[((w4 >> 53) as usize) & hmask] as u64
+            out12 = out12 | ((e1 & 255) << 16) | ((e2 & 255) << 48)
+            out34 = out34 | ((e3 & 255) << 16) | ((e4 & 255) << 48)
+            nb = e1 >> 8; w1 = w1 << nb; b1 = b1 - (nb as usize)
+            nb = e2 >> 8; w2 = w2 << nb; b2 = b2 - (nb as usize)
+            nb = e3 >> 8; w3 = w3 << nb; b3 = b3 - (nb as usize)
+            nb = e4 >> 8; w4 = w4 << nb; b4 = b4 - (nb as usize)
+
+            e1 = huf_tab[((w1 >> 53) as usize) & hmask] as u64
+            e2 = huf_tab[((w2 >> 53) as usize) & hmask] as u64
+            e3 = huf_tab[((w3 >> 53) as usize) & hmask] as u64
+            e4 = huf_tab[((w4 >> 53) as usize) & hmask] as u64
+            out12 = out12 | ((e1 & 255) << 24) | ((e2 & 255) << 56)
+            out34 = out34 | ((e3 & 255) << 24) | ((e4 & 255) << 56)
+            b1 = b1 - ((e1 >> 8) as usize)
+            b2 = b2 - ((e2 >> 8) as usize)
+            b3 = b3 - ((e3 >> 8) as usize)
+            b4 = b4 - ((e4 >> 8) as usize)
+
+            let o2 = o1 + seg
+            let o3 = o2 + seg
+            let o4 = o3 + seg
+            let o1m = o1 & 0x7fffffff
+            let o2m = o2 & 0x7fffffff
+            let o3m = o3 & 0x7fffffff
+            let o4m = o4 & 0x7fffffff
+            if o1m + 4 <= dst.len {
+              if o2m + 4 <= dst.len {
+                if o3m + 4 <= dst.len {
+                  if o4m + 4 <= dst.len {
+                    dst.store_u32_le(o1m, out12 as u32)
+                    dst.store_u32_le(o2m, (out12 >> 32) as u32)
+                    dst.store_u32_le(o3m, out34 as u32)
+                    dst.store_u32_le(o4m, (out34 >> 32) as u32)
+                    o1 = o1 + 4
+                    continue
+                  }
+                }
+              }
+            }
+            break
+          }
+        }
+      }
+    }
+    break
+  }
+
+  let cm1 = cur.len - 1
+  cur[0 & cm1] = (b1 + 57) as u64
+  cur[1 & cm1] = (b2 + 57) as u64
+  cur[2 & cm1] = (b3 + 57) as u64
+  cur[3 & cm1] = (b4 + 57) as u64
+  cur[9 & cm1] = o1 as u64
+}
+
+@noinline
+fn huf_decode_4x(
+  src: Slice<u8>,
+  s1_start: usize,
+  s2_start: usize,
+  s3_start: usize,
+  s4_start: usize,
+  s4_end: usize,
+  huf_tab: Slice<u32>,
+  inout dst: Buf<u8>,
+  regen_size: usize,
+  inout cur: Buf<u64>,
+) -> bool {
+  if cur.len == 0 || cur.len < 16 || s1_start >= s2_start || s2_start >= s3_start || s3_start >= s4_start || s4_start >= s4_end || s4_end > src.len {
+    return false
+  }
+  if regen_size > dst.len {
+    return false
+  }
+  let seg = (regen_size + 3) >> 2
+  if seg * 3 > regen_size {
+    return false
+  }
+  let seg4 = regen_size - seg * 3
+
+  let b1 = src_u8(src, s2_start - 1)
+  let b2 = src_u8(src, s3_start - 1)
+  let b3 = src_u8(src, s4_start - 1)
+  let b4 = src_u8(src, s4_end - 1)
+  if b1 == 0 || b2 == 0 || b3 == 0 || b4 == 0 {
+    return false
+  }
+
+  let rb1_0 = (s2_start - s1_start - 1) * 8 + (highbit32(b1) as usize)
+  let rb2_0 = (s3_start - s2_start - 1) * 8 + (highbit32(b2) as usize)
+  let rb3_0 = (s4_start - s3_start - 1) * 8 + (highbit32(b3) as usize)
+  let rb4_0 = (s4_end - s4_start - 1) * 8 + (highbit32(b4) as usize)
+
+  if rb1_0 >= 64 && rb2_0 >= 64 && rb3_0 >= 64 && rb4_0 >= 64 && s4_end <= src.len {
+    let off2 = (s2_start - s1_start) << 3
+    let off3 = (s3_start - s1_start) << 3
+    let off4 = (s4_start - s1_start) << 3
+    let cm = cur.len - 1
+    cur[0 & cm] = (rb1_0 - 57) as u64
+    cur[1 & cm] = (off2 + rb2_0 - 57) as u64
+    cur[2 & cm] = (off3 + rb3_0 - 57) as u64
+    cur[3 & cm] = (off4 + rb4_0 - 57) as u64
+    cur[4 & cm] = (off2 + 7) as u64
+    cur[5 & cm] = (off3 + 7) as u64
+    cur[6 & cm] = (off4 + 7) as u64
+    cur[7 & cm] = seg as u64
+    cur[8 & cm] = seg4 as u64
+    huf_decode_4x_fast(src[s1_start..s4_end], huf_tab, inout dst, inout cur)
+    let rb1 = cur[0 & cm] as usize
+    let rb2 = (cur[1 & cm] as usize) - off2
+    let rb3 = (cur[2 & cm] as usize) - off3
+    let rb4 = (cur[3 & cm] as usize) - off4
+    let o1 = cur[9 & cm] as usize
+    if !huf_decode_tail(src, s1_start, rb1, huf_tab, inout dst, o1, seg) { return false }
+    if !huf_decode_tail(src, s2_start, rb2, huf_tab, inout dst, o1 + seg, seg * 2) { return false }
+    if !huf_decode_tail(src, s3_start, rb3, huf_tab, inout dst, o1 + seg * 2, seg * 3) { return false }
+    return huf_decode_tail(src, s4_start, rb4, huf_tab, inout dst, o1 + seg * 3, regen_size)
+  }
+
+  if rb1_0 >= 64 && rb2_0 >= 64 && s3_start <= src.len {
+    let off2 = (s2_start - s1_start) << 3
+    let r12 = huf_decode_2x_fast(src[s1_start..s3_start], huf_tab, inout dst, rb1_0 - 57, off2 + rb2_0 - 57, off2 + 7, 0, seg, seg)
+    let rb1 = (r12 >> 42) as usize
+    let rb2 = (((r12 >> 21) & 2097151) as usize) - off2
+    let o1 = (r12 & 2097151) as usize
+    if !huf_decode_tail(src, s1_start, rb1, huf_tab, inout dst, o1, seg) { return false }
+    if !huf_decode_tail(src, s2_start, rb2, huf_tab, inout dst, o1 + seg, seg * 2) { return false }
+  } else {
+    if !huf_decode_1x(src, s1_start, s2_start, huf_tab, inout dst, 0, seg) { return false }
+    if !huf_decode_1x(src, s2_start, s3_start, huf_tab, inout dst, seg, seg) { return false }
+  }
+
+  if rb3_0 >= 64 && rb4_0 >= 64 && s4_end <= src.len {
+    let off4 = (s4_start - s3_start) << 3
+    let r34 = huf_decode_2x_fast(src[s3_start..s4_end], huf_tab, inout dst, rb3_0 - 57, off4 + rb4_0 - 57, off4 + 7, seg * 2, seg * 2 + seg4, seg)
+    let rb3 = (r34 >> 42) as usize
+    let rb4 = (((r34 >> 21) & 2097151) as usize) - off4
+    let o3 = (r34 & 2097151) as usize
+    if !huf_decode_tail(src, s3_start, rb3, huf_tab, inout dst, o3, seg * 3) { return false }
+    return huf_decode_tail(src, s4_start, rb4, huf_tab, inout dst, o3 + seg, regen_size)
+  } else {
+    if !huf_decode_1x(src, s3_start, s4_start, huf_tab, inout dst, seg * 2, seg) { return false }
+    return huf_decode_1x(src, s4_start, s4_end, huf_tab, inout dst, seg * 3, seg4)
+  }
+  false
+}
+
+// Cold helper for long literals (`lit_len > 16`)
+@noinline
+fn copy_lit_long(
+  lit_buf: Slice<u8>,
+  inout dst: Buf<u8>,
+  op_in: usize,
+  lp_in: usize,
+  lit_len: usize,
+) -> bool {
+  let lit_cap = lit_buf.len
+  let dst_len = dst.len
+  let lit_end = op_in + lit_len
+  let lp_end = lp_in + lit_len
+  if lit_end > dst_len || lp_end > lit_cap {
+    return false
+  }
+  let mut op = op_in
+  let mut lp = lp_in
+  while op < lit_end {
+    let lm = lp & 0x7fffffff
+    let om = op & 0x7fffffff
+    if lm + 16 <= lit_cap {
+      if om + 16 <= dst_len {
+        u8x16::load(lit_buf, lm).store(dst, om)
+        lp = lp + 16
+        op = op + 16
+        continue
+      }
+    }
+    break
+  }
+  if op >= lit_end {
+    return true
+  }
+  while op < lit_end {
+    if lp < lit_cap && op < dst_len {
+      dst[op] = lit_buf[lp]
+      lp = lp + 1
+      op = op + 1
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+// Cold helper for overlapping matches (`offset < 16`)
+@noinline
+fn copy_match_overlap(
+  inout dst: Buf<u8>,
+  op_in: usize,
+  offset: usize,
+  match_len: usize,
+) -> bool {
+  let dst_len = dst.len
+  let match_end = op_in + match_len
+  if match_end > dst_len || offset == 0 || offset > op_in {
+    return false
+  }
+  let mut op = op_in
+  let mut mp = op - offset
+  if offset >= 8 {
+    while op < match_end {
+      let o2 = op & 0x7fffffff
+      let m2 = mp & 0x7fffffff
+      if o2 + 8 <= dst_len {
+        if m2 + 8 <= dst_len {
+          dst.store_u64_le(o2, dst.load_u64_le(m2))
+          op = op + 8
+          mp = mp + 8
+          continue
+        }
+      }
+      break
+    }
+    if op >= match_end {
+      return true
+    }
+  } else if offset == 1 {
+    if mp < dst_len {
+      let rep_v = u8x16::splat(dst[mp])
+      while op < match_end {
+        let o2 = op & 0x7fffffff
+        if o2 + 16 <= dst_len {
+          rep_v.store(dst, o2)
+          op = op + 16
+          continue
+        }
+        break
+      }
+      if op >= match_end {
+        return true
+      }
+    }
+  }
+  while op < match_end {
+    if op < dst_len && mp < dst_len {
+      dst[op] = dst[mp]
+      op = op + 1
+      mp = mp + 1
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+// Cold helper for single packed sequence with `lit_len > 16`, `offset < 16`, or near buffer end.
+@noinline
+fn exec_one_packed_slow(
+  seq: u64,
+  lit_buf: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout state: Buf<u64>,
+) -> bool {
+  if state.len == 0 || state.len < 8 {
+    return false
+  }
+  let smask = state.len - 1
+  let mut op = state[0 & smask] as usize
+  let mut lp = state[1 & smask] as usize
+  let mut rep1 = state[2 & smask] as usize
+  let mut rep2 = state[3 & smask] as usize
+  let mut rep3 = state[4 & smask] as usize
+
+  let lit_len: usize = (seq & 262143) as usize
+  let match_len: usize = ((seq >> 18) & 262143) as usize
+  let of_val: usize = (seq >> 36) as usize
+
+  let mut offset: usize = 0
+  if of_val > 3 {
+    offset = of_val - 3
+    rep3 = rep2; rep2 = rep1; rep1 = offset
+  } else if of_val == 1 && lit_len > 0 {
+    offset = rep1
+  } else {
+    let adj = of_val + select(lit_len == 0, 1, 0)
+    if adj == 2 {
+      offset = rep2; rep2 = rep1; rep1 = offset
+    } else if adj == 3 {
+      offset = rep3; rep3 = rep2; rep2 = rep1; rep1 = offset
+    } else {
+      offset = rep1 - 1; rep3 = rep2; rep2 = rep1; rep1 = offset
+    }
+  }
+
+  let lit_cap = lit_buf.len
+  let dst_len = dst.len
+  if lit_len > 0 {
+    if !copy_lit_long(lit_buf, inout dst, op, lp, lit_len) {
+      return false
+    }
+    lp = lp + lit_len
+    op = op + lit_len
+  }
+  if offset == 0 || offset > op || op + match_len > dst_len {
+    return false
+  }
+  if offset >= 16 {
+    let mut mp = op - offset
+    let match_end = op + match_len
+    while op + 16 <= match_end {
+      let om = op & 0x7fffffff
+      let mm = mp & 0x7fffffff
+      if om + 16 <= dst_len {
+        if mm + 16 <= dst_len {
+          u8x16::load(dst, mm).store(dst, om)
+          op = op + 16
+          mp = mp + 16
+          continue
+        }
+      }
+      break
+    }
+    while op < match_end {
+      if op < dst_len && mp < dst_len {
+        dst[op] = dst[mp]
+        op = op + 1
+        mp = mp + 1
+      } else {
+        return false
+      }
+    }
+  } else {
+    if !copy_match_overlap(inout dst, op, offset, match_len) {
+      return false
+    }
+    op = op + match_len
+  }
+
+  state[0 & smask] = op as u64
+  state[1 & smask] = lp as u64
+  state[2 & smask] = rep1 as u64
+  state[3 & smask] = rep2 as u64
+  state[4 & smask] = rep3 as u64
+  true
+}
+
+@inline
+fn read_tail_bits(bs: Slice<u8>, low64: u64, rb: usize, n: u64) -> u64 {
+  if n == 0 {
+    return 0
+  }
+  if rb >= 64 {
+    let ptr = (((rb + 7) >> 3) - 8) & 0x7fffffff
+    let pad = ((0 - rb) & 7) as u64
+    let w = src_u64(bs, ptr) << pad
+    return (w >> 1) >> (63 - n)
+  }
+  let n_us = n as usize
+  if rb >= n_us {
+    return (low64 >> ((rb - n_us) as u64)) & ((1 << n) - 1)
+  }
+  (low64 << ((n_us - rb) as u64)) & ((1 << n) - 1)
+}
+
+// Single-sequence fallback for `ll_ab > 0`, `ml_ab > 12`, `of_ab > 26`, or `tot > r`.
+// Fast 2-load path when `rb >= 128` (99.9% of calls!) avoids 6x `read_tail_bits` + `src_u64(bs, 0)`.
+@noinline
+fn exec_one_seq_slow(
+  bs: Slice<u8>,
+  lit_buf: Slice<u8>,
+  lit_total: usize,
+  seq_tabs: Slice<u64>,
+  inout dst: Buf<u8>,
+  op_in: usize,
+  lp_in: usize,
+  inout cur: SeqDecCursor,
+) -> u64 {
+  if seq_tabs.len == 0 {
+    return 0xffffffffffffffff
+  }
+  let tmask = seq_tabs.len - 1
+  let dst_len = dst.len
+  let mut rb = cur.rem_bits
+  let e_ll = seq_tabs[(cur.ll_st & 511) & tmask]
+  let e_of = seq_tabs[(512 + (cur.of_st & 255)) & tmask]
+  let e_ml = seq_tabs[(1024 + (cur.ml_st & 511)) & tmask]
+
+  let of_add = (e_of >> 22) & 31
+  let ml_add = (e_ml >> 36) & 31
+  let ll_add = (e_ll >> 36) & 31
+  let ll_nb = (e_ll >> 20) & 15
+  let ml_nb = (e_ml >> 20) & 15
+  let of_nb = (e_of >> 18) & 15
+  let of_base: u64 = 1 << of_add
+  let ml_base: u64 = select(ml_add <= 12, (e_ml >> 41) & 8191, (1 << ml_add) + 3)
+  let ll_base: u64 = select(ll_add <= 12, (e_ll >> 41) & 8191, 1 << ll_add)
+
+  let mut of_val: usize = 0
+  let mut match_len: usize = 0
+  let mut lit_len: usize = 0
+
+  if rb >= 128 {
+    // Load 1: extra bits (of_add + ml_add + ll_add <= 31 + 16 + 16 = 63, always fits in 1 or 2 words!)
+    let mut ptr = (((rb + 7) >> 3) - 8) & 0x7fffffff
+    let mut pad = ((0 - rb) & 7) as u64
+    let mut w = src_u64(bs, ptr) << pad
+    let of_ex = select(of_add == 0, 0, (w >> 1) >> (63 - of_add))
+    of_val = (of_base + of_ex) as usize
+    rb = rb - (of_add as usize)
+    if of_add + ml_add + ll_add <= 57 {
+      w = w << of_add
+      let ml_ex = select(ml_add == 0, 0, (w >> 1) >> (63 - ml_add))
+      match_len = (ml_base + ml_ex) as usize
+      w = w << ml_add
+      let ll_ex = select(ll_add == 0, 0, (w >> 1) >> (63 - ll_add))
+      lit_len = (ll_base + ll_ex) as usize
+      rb = rb - ((ml_add + ll_add) as usize)
+    } else {
+      ptr = (((rb + 7) >> 3) - 8) & 0x7fffffff
+      pad = ((0 - rb) & 7) as u64
+      w = src_u64(bs, ptr) << pad
+      let ml_ex = select(ml_add == 0, 0, (w >> 1) >> (63 - ml_add))
+      match_len = (ml_base + ml_ex) as usize
+      w = w << ml_add
+      let ll_ex = select(ll_add == 0, 0, (w >> 1) >> (63 - ll_add))
+      lit_len = (ll_base + ll_ex) as usize
+      rb = rb - ((ml_add + ll_add) as usize)
+    }
+    // Load 2: all 3 FSE state updates (`ll_nb + ml_nb + of_nb <= 26 <= 57`, ALWAYS fits in 1 word!)
+    ptr = (((rb + 7) >> 3) - 8) & 0x7fffffff
+    pad = ((0 - rb) & 7) as u64
+    w = src_u64(bs, ptr) << pad
+    let ll_u = select(ll_nb == 0, 0, (w >> 1) >> (63 - ll_nb))
+    cur.ll_st = (((e_ll >> 9) & 2047) + ll_u) as usize
+    w = w << ll_nb
+    let ml_u = select(ml_nb == 0, 0, (w >> 1) >> (63 - ml_nb))
+    cur.ml_st = ((((e_ml >> 9) & 2047) - 1024) + ml_u) as usize
+    w = w << ml_nb
+    let of_u = select(of_nb == 0, 0, (w >> 1) >> (63 - of_nb))
+    cur.of_st = ((((e_of >> 8) & 1023) - 512) + of_u) as usize
+    rb = rb - ((ll_nb + ml_nb + of_nb) as usize)
+  } else {
+    let low64 = src_u64(bs, 0)
+    of_val = (of_base + read_tail_bits(bs, low64, rb, of_add)) as usize
+    if rb >= (of_add as usize) { rb = rb - (of_add as usize) } else { rb = 0 }
+    match_len = (ml_base + read_tail_bits(bs, low64, rb, ml_add)) as usize
+    if rb >= (ml_add as usize) { rb = rb - (ml_add as usize) } else { rb = 0 }
+    lit_len = (ll_base + read_tail_bits(bs, low64, rb, ll_add)) as usize
+    if rb >= (ll_add as usize) { rb = rb - (ll_add as usize) } else { rb = 0 }
+    cur.ll_st = (((e_ll >> 9) & 2047) + read_tail_bits(bs, low64, rb, ll_nb)) as usize
+    if rb >= (ll_nb as usize) { rb = rb - (ll_nb as usize) } else { rb = 0 }
+    cur.ml_st = ((((e_ml >> 9) & 2047) - 1024) + read_tail_bits(bs, low64, rb, ml_nb)) as usize
+    if rb >= (ml_nb as usize) { rb = rb - (ml_nb as usize) } else { rb = 0 }
+    cur.of_st = ((((e_of >> 8) & 1023) - 512) + read_tail_bits(bs, low64, rb, of_nb)) as usize
+    if rb >= (of_nb as usize) { rb = rb - (of_nb as usize) } else { rb = 0 }
+  }
+  cur.rem_bits = rb
+
+  let mut offset: usize = 0
+  if of_val > 3 {
+    offset = of_val - 3
+    cur.rep3 = cur.rep2
+    cur.rep2 = cur.rep1
+    cur.rep1 = offset
+  } else {
+    let adj = of_val + select(lit_len == 0, 1, 0)
+    let is1 = adj == 1
+    let is2 = adj == 2
+    let is3 = adj == 3
+    offset = select(is1, cur.rep1, select(is2, cur.rep2, select(is3, cur.rep3, cur.rep1 - 1)))
+    cur.rep3 = select(is1 || is2, cur.rep3, cur.rep2)
+    cur.rep2 = select(is1, cur.rep2, cur.rep1)
+    cur.rep1 = offset
+  }
+
+  let mut op = op_in
+  let mut lp = lp_in
+  if lp + lit_len > lit_total || op + lit_len > dst_len {
+    return 0xffffffffffffffff
+  }
+  if lit_len > 0 {
+    if !copy_lit_long(lit_buf, inout dst, op, lp, lit_len) {
+      return 0xffffffffffffffff
+    }
+    lp = lp + lit_len
+    op = op + lit_len
+  }
+  if offset == 0 || offset > op || op + match_len > dst_len {
+    return 0xffffffffffffffff
+  }
+  if offset < 16 {
+    if !copy_match_overlap(inout dst, op, offset, match_len) {
+      return 0xffffffffffffffff
+    }
+    op = op + match_len
+  } else {
+    let mut mp = op - offset
+    let match_end = op + match_len
+    while op + 64 <= match_end {
+      let om = op & 0x7fffffff
+      let mm = mp & 0x7fffffff
+      if offset >= 64 {
+        if om + 64 <= dst_len {
+          if mm + 64 <= dst_len {
+            u8x16::load(dst, mm).store(dst, om)
+            u8x16::load(dst, mm + 16).store(dst, om + 16)
+            u8x16::load(dst, mm + 32).store(dst, om + 32)
+            u8x16::load(dst, mm + 48).store(dst, om + 48)
+            op = op + 64
+            mp = mp + 64
+            continue
+          }
+        }
+      }
+      break
+    }
+    while op < match_end {
+      let om = op & 0x7fffffff
+      let mm = mp & 0x7fffffff
+      if om + 16 <= dst_len {
+        if mm + 16 <= dst_len {
+          u8x16::load(dst, mm).store(dst, om)
+          op = op + 16
+          mp = mp + 16
+          continue
+        }
+      }
+      break
+    }
+    if op >= match_end {
+      op = match_end
+    } else {
+      while op < match_end {
+        if op < dst_len && mp < dst_len {
+          dst[op] = dst[mp]
+          op = op + 1
+          mp = mp + 1
+        } else {
+          return 0xffffffffffffffff
+        }
+      }
+    }
+  }
+  ((lp as u64) << 32) | (op as u64)
+}
+
+@noinline
+fn exec_sequences_tail(
+  bs: Slice<u8>,
+  lit_buf: Slice<u8>,
+  lit_total: usize,
+  seq_tabs: Slice<u64>,
+  rem_in: usize,
+  inout dst: Buf<u8>,
+  op_in: usize,
+  lp_in: usize,
+  inout cur: SeqDecCursor,
+) -> usize {
+  if seq_tabs.len == 0 {
+    return 0
+  }
+  let tmask = seq_tabs.len - 1
+  let dst_len = dst.len
+  let lit_cap = lit_buf.len
+
+  let mut low64: u64 = 0
+  if bs.len >= 8 {
+    low64 = src_u64(bs, 0)
+  } else {
+    let mut bi: usize = 0
+    while bi < bs.len {
+      let b: u64 = bs[bi] as u64
+      low64 = low64 | (b << ((bi * 8) as u64))
+      bi = bi + 1
+    }
+  }
+
+  let mut rb = cur.rem_bits
+  let mut ll_st = cur.ll_st
+  let mut of_st = cur.of_st
+  let mut ml_st = cur.ml_st
+  let mut rep1 = cur.rep1
+  let mut rep2 = cur.rep2
+  let mut rep3 = cur.rep3
+  let mut op = op_in
+  let mut lp = lp_in
+  let mut rem = rem_in
+
+  while rem > 0 {
+    let e_ll = seq_tabs[(ll_st & 511) & tmask]
+    let e_of = seq_tabs[(512 + (of_st & 255)) & tmask]
+    let e_ml = seq_tabs[(1024 + (ml_st & 511)) & tmask]
+
+    let of_add = (e_of >> 22) & 31
+    let of_ex = read_tail_bits(bs, low64, rb, of_add)
+    if rb >= (of_add as usize) { rb = rb - (of_add as usize) } else { rb = 0 }
+    let of_val: usize = ((1 << of_add) + of_ex) as usize
+
+    let ml_add = (e_ml >> 36) & 31
+    let ml_ex = read_tail_bits(bs, low64, rb, ml_add)
+    if rb >= (ml_add as usize) { rb = rb - (ml_add as usize) } else { rb = 0 }
+    let ml_base: u64 = select(ml_add <= 12, (e_ml >> 41) & 8191, (1 << ml_add) + 3)
+    let match_len: usize = (ml_base + ml_ex) as usize
+
+    let ll_add = (e_ll >> 36) & 31
+    let ll_ex = read_tail_bits(bs, low64, rb, ll_add)
+    if rb >= (ll_add as usize) { rb = rb - (ll_add as usize) } else { rb = 0 }
+    let ll_base: u64 = select(ll_add <= 12, (e_ll >> 41) & 8191, 1 << ll_add)
+    let lit_len: usize = (ll_base + ll_ex) as usize
+
+    if rem > 1 {
+      let ll_nb = (e_ll >> 20) & 15
+      let ll_u = read_tail_bits(bs, low64, rb, ll_nb)
+      if rb >= (ll_nb as usize) { rb = rb - (ll_nb as usize) } else { rb = 0 }
+      ll_st = (((e_ll >> 9) & 2047) + ll_u) as usize
+
+      let ml_nb = (e_ml >> 20) & 15
+      let ml_u = read_tail_bits(bs, low64, rb, ml_nb)
+      if rb >= (ml_nb as usize) { rb = rb - (ml_nb as usize) } else { rb = 0 }
+      ml_st = ((((e_ml >> 9) & 2047) - 1024) + ml_u) as usize
+
+      let of_nb = (e_of >> 18) & 15
+      let of_u = read_tail_bits(bs, low64, rb, of_nb)
+      if rb >= (of_nb as usize) { rb = rb - (of_nb as usize) } else { rb = 0 }
+      of_st = ((((e_of >> 8) & 1023) - 512) + of_u) as usize
+    }
+
+    let mut offset: usize = 0
+    if of_val > 3 {
+      offset = of_val - 3
+      rep3 = rep2
+      rep2 = rep1
+      rep1 = offset
+    } else {
+      let adj = of_val + select(lit_len == 0, 1, 0)
+      if adj == 1 {
+        offset = rep1
+      } else if adj == 2 {
+        offset = rep2
+        rep2 = rep1
+        rep1 = offset
+      } else if adj == 3 {
+        offset = rep3
+        rep3 = rep2
+        rep2 = rep1
+        rep1 = offset
+      } else {
+        offset = rep1 - 1
+        rep3 = rep2
+        rep2 = rep1
+        rep1 = offset
+      }
+    }
+
+    if lp + lit_len > lit_total || op + lit_len > dst_len {
+      return 0
+    }
+    let lit_end = op + lit_len
+    while op + 16 <= lit_end {
+      let lm = lp & 0x7fffffff
+      let om = op & 0x7fffffff
+      if lm + 16 <= lit_cap {
+        if om + 16 <= dst_len {
+          u8x16::load(lit_buf, lm).store(dst, om)
+          lp = lp + 16
+          op = op + 16
+          continue
+        }
+      }
+      break
+    }
+    while op < lit_end {
+      if lp < lit_cap && op < dst_len {
+        dst[op] = lit_buf[lp]
+        lp = lp + 1
+        op = op + 1
+      } else {
+        return 0
+      }
+    }
+
+    if offset == 0 || offset > op || op + match_len > dst_len {
+      return 0
+    }
+    let mut mp = op - offset
+    let match_end = op + match_len
+    if offset >= 16 {
+      while op + 16 <= match_end {
+        let om = op & 0x7fffffff
+        let mm = mp & 0x7fffffff
+        if om + 16 <= dst_len {
+          if mm + 16 <= dst_len {
+            u8x16::load(dst, mm).store(dst, om)
+            op = op + 16
+            mp = mp + 16
+            continue
+          }
+        }
+        break
+      }
+    }
+    while op < match_end {
+      if op < dst_len && mp < dst_len {
+        dst[op] = dst[mp]
+        op = op + 1
+        mp = mp + 1
+      } else {
+        return 0
+      }
+    }
+    rem = rem - 1
+  }
+
+  let rem_lits = lit_total - lp
+  if op + rem_lits > dst_len {
+    return 0
+  }
+  let t_end = op + rem_lits
+  while op + 16 <= t_end {
+    let lm = lp & 0x7fffffff
+    let om = op & 0x7fffffff
+    if lm + 16 <= lit_cap {
+      if om + 16 <= dst_len {
+        u8x16::load(lit_buf, lm).store(dst, om)
+        lp = lp + 16
+        op = op + 16
+        continue
+      }
+    }
+    break
+  }
+  while op < t_end {
+    if lp < lit_cap && op < dst_len {
+      dst[op] = lit_buf[lp]
+      lp = lp + 1
+      op = op + 1
+    } else {
+      break
+    }
+  }
+
+  cur.rep1 = rep1
+  cur.rep2 = rep2
+  cur.rep3 = rep3
+  op
+}
+
+// ============================================================================
+// FUSED SINGLE-LOOP FSE DECODE + SIMD SEQUENCE EXECUTOR (v16)!
+// Overlaps next-seq FSE bitstream decode with current-seq SIMD literal+match copy,
+// eliminates `out_seqs` pack/store/load/unpack + 4 loop branches/seq!
+// `st_buf` layout (512 u64s):
+//   [0]=op, [1]=lp, [2]=rep1, [3]=rep2, [4]=rep3,
+//   [5]=rem_bits, [6]=ll_st, [7]=of_st, [8]=ml_st,
+//   [9]=pending_seq, [10]=has_pending (0 or 1)
+// ============================================================================
+@noinline
+fn exec_sequences_fused(
+  bs: Slice<u8>,
+  lit_buf: Slice<u8>,
+  seq_tabs: Slice<u64>,
+  rem_in: usize,
+  inout dst: Buf<u8>,
+  inout st_buf: Buf<u64>,
+) -> usize {
+  if seq_tabs.len == 0 || st_buf.len == 0 || st_buf.len < 16 {
+    return rem_in
+  }
+  let tmask = seq_tabs.len - 1
+  let bs_len = bs.len
+  let lit_cap = lit_buf.len
+  let dst_len = dst.len
+  let mut op: usize = 0
+  let mut lp: usize = 0
+  let mut rep1: usize = 0
+  let mut rep23: u64 = 0
+  let mut rb0: usize = 0
+  let mut ll_st: usize = 0
+  let mut of_st: usize = 0
+  let mut ml_st: usize = 0
+  {
+    let sm0 = st_buf.len - 1
+    op = st_buf[0 & sm0] as usize
+    lp = st_buf[1 & sm0] as usize
+    rep1 = st_buf[2 & sm0] as usize
+    rep23 = (st_buf[3 & sm0] & 4294967295) | (st_buf[4 & sm0] << 32)
+    rb0 = st_buf[5 & sm0] as usize
+    st_buf[10 & sm0] = 0
+    if rb0 < 128 {
+      return rem_in
+    }
+    ll_st = (st_buf[6 & sm0] as usize) & 511
+    of_st = 512 + ((st_buf[7 & sm0] as usize) & 255)
+    ml_st = 1024 + ((st_buf[8 & sm0] as usize) & 511)
+  }
+  let mut rbm = rb0 - 57
+  let mut rem = rem_in
+  let mut bad_seq: u64 = 0
+
+  while rem > 1 {
+    if rbm < 71 {
+      break
+    }
+    if op <= dst_len && op + 64 <= dst_len {
+      if lp + 64 <= lit_cap {
+        let rp = rbm >> 3
+        let ptr = rp & 0x7fffffff
+        if ptr + 8 <= bs_len {
+          let mut e_ll = seq_tabs[ll_st & tmask]
+          let mut e_of = seq_tabs[of_st & tmask]
+          let mut e_ml = seq_tabs[ml_st & tmask]
+
+          let r: u64 = 57 + ((rbm & 7) as u64)
+          let tot: u64 = (e_of + e_ml + e_ll) >> 56
+          if tot - 1 >= r {
+            break
+          }
+
+          let mut wt = bs.load_u64_le(ptr) >> (r - tot)
+          rbm = rbm - (tot as usize)
+
+          // 1. CRITICAL PATH: 3 FSE state updates (`e_ll` has ab == 0 guaranteed by tot_b == 65 sentinel!)
+          of_st = ((wt & (e_of & 255)) + ((e_of >> 8) & 1023)) as usize
+          e_of = e_of >> 18
+          wt = wt >> (e_of & 15)
+
+          ml_st = ((wt & (e_ml & 511)) + ((e_ml >> 9) & 2047)) as usize
+          e_ml = e_ml >> 20
+          wt = wt >> (e_ml & 15)
+
+          ll_st = ((wt & (e_ll & 511)) + ((e_ll >> 9) & 2047)) as usize
+          e_ll = e_ll >> 20
+          wt = wt >> (e_ll & 15)
+
+          // 2. Extract lit_len (ZERO wt dependency, ZERO shift, proven <= 15!), match_len, of_val
+          let ll_raw = (e_ll >> 21) as usize
+          let lit_len: usize = ll_raw & 15
+
+          let mut match_len: usize = ((e_ml >> 21) & 8191) as usize
+          let ml_ab = (e_ml >> 16) & 31
+          if ml_ab != 0 {
+            match_len = match_len + ((wt & ((e_ml >> 4) & 4095)) as usize)
+            wt = wt >> ml_ab
+          }
+
+          e_of = (e_of >> 9) & 134217727
+          let of_val: usize = ((wt & (e_of - 1)) + e_of) as usize
+
+          if op + match_len + 48 > dst_len {
+            bad_seq = (lit_len as u64) | ((match_len as u64) << 18) | ((of_val as u64) << 36)
+            break
+          }
+
+          // 3. Resolve offset — single-clause fast checks, break BEFORE mutating rep1/rep23!
+          //    Invariant: any rep1/rep2/rep3 >= 16 came from a prior valid match, so <= op <= op + lit_len!
+          let mut offset: usize = 0
+          if of_val > 3 {
+            offset = of_val - 3
+            if offset < 16 {
+              bad_seq = (lit_len as u64) | ((match_len as u64) << 18) | ((of_val as u64) << 36)
+              break
+            }
+            if offset > op + lit_len {
+              bad_seq = (lit_len as u64) | ((match_len as u64) << 18) | ((of_val as u64) << 36)
+              break
+            }
+            rep23 = (rep1 as u64) | (rep23 << 32)
+            rep1 = offset
+          } else if of_val == 1 && lit_len > 0 {
+            offset = rep1
+            if offset < 16 {
+              bad_seq = (lit_len as u64) | ((match_len as u64) << 18) | ((of_val as u64) << 36)
+              break
+            }
+          } else {
+            let adj = of_val + select(lit_len == 0, 1, 0)
+            let mut cand: usize = rep1 - 1
+            if adj == 2 {
+              cand = (rep23 & 4294967295) as usize
+            } else if adj == 3 {
+              cand = (rep23 >> 32) as usize
+            }
+            if cand < 16 {
+              bad_seq = (lit_len as u64) | ((match_len as u64) << 18) | ((of_val as u64) << 36)
+              break
+            }
+            offset = cand
+            if adj == 2 {
+              rep23 = (rep1 as u64) | ((rep23 >> 32) << 32)
+            } else {
+              rep23 = (rep1 as u64) | (rep23 << 32)
+            }
+            rep1 = offset
+          }
+
+          // The match must start in the output (`mp = lit_end - offset` must not wrap).
+          let lit_end = op + lit_len
+          if offset > lit_end {
+            bad_seq = (lit_len as u64) | ((match_len as u64) << 18) | ((of_val as u64) << 36)
+            break
+          }
+
+          // 4. Unconditional 16B SIMD literal wild-copy (`lit_len <= 15` statically proven by `& 15`!)
+          u8x16::load(lit_buf, lp).store(dst, op)
+          lp = lp + lit_len
+          op = lit_end
+
+          // 7. Match copy (offset >= 16 AND match_end + 32 <= dst_len guaranteed -> NO byte loop!)
+          let mut mp: usize = 0
+          mp = lit_end - offset
+          let match_end = op + match_len
+
+          if offset >= 32 {
+            if Target.simd_bits() == 256 {
+              let lanes = u8xN::lanes()
+              if op + lanes <= dst_len {
+                if mp + lanes <= dst_len {
+                  u8xN::load(dst, mp).store(dst, op)
+                  if op + lanes >= match_end {
+                    op = match_end
+                    rem = rem - 1
+                    continue
+                  }
+                  op = op + lanes
+                  mp = mp + lanes
+                }
+              }
+              while op < match_end {
+                if op + lanes <= dst_len {
+                  if mp + lanes <= dst_len {
+                    u8xN::load(dst, mp).store(dst, op)
+                    op = op + lanes
+                    mp = mp + lanes
+                    continue
+                  }
+                }
+                break
+              }
+              op = match_end
+              rem = rem - 1
+              continue
+            } else {
+              if op + 32 <= dst_len {
+                if mp + 32 <= dst_len {
+                  u8x16::load(dst, mp).store(dst, op)
+                  u8x16::load(dst, mp + 16).store(dst, op + 16)
+                  if op + 32 >= match_end {
+                    op = match_end
+                    rem = rem - 1
+                    continue
+                  }
+                  op = op + 32
+                  mp = mp + 32
+                }
+              }
+              while op < match_end {
+                if op + 32 <= dst_len {
+                  if mp + 32 <= dst_len {
+                    u8x16::load(dst, mp).store(dst, op)
+                    u8x16::load(dst, mp + 16).store(dst, op + 16)
+                    op = op + 32
+                    mp = mp + 32
+                    continue
+                  }
+                }
+                break
+              }
+              op = match_end
+              rem = rem - 1
+              continue
+            }
+          } else {
+            if op + 16 <= dst_len {
+              if mp + 16 <= dst_len {
+                u8x16::load(dst, mp).store(dst, op)
+                if op + 16 >= match_end {
+                  op = match_end
+                  rem = rem - 1
+                  continue
+                }
+                op = op + 16
+                mp = mp + 16
+              }
+            }
+            while op < match_end {
+              if op + 16 <= dst_len {
+                if mp + 16 <= dst_len {
+                  u8x16::load(dst, mp).store(dst, op)
+                  op = op + 16
+                  mp = mp + 16
+                  continue
+                }
+              }
+              break
+            }
+            op = match_end
+            rem = rem - 1
+            continue
+          }
+        }
+      }
+    }
+    break
+  }
+
+  let sm1 = st_buf.len - 1
+  st_buf[0 & sm1] = op as u64
+  st_buf[1 & sm1] = lp as u64
+  st_buf[2 & sm1] = rep1 as u64
+  st_buf[3 & sm1] = rep23 & 4294967295
+  st_buf[4 & sm1] = rep23 >> 32
+  st_buf[5 & sm1] = (rbm + 57) as u64
+  st_buf[6 & sm1] = (ll_st & 511) as u64
+  st_buf[7 & sm1] = (of_st - 512) as u64
+  st_buf[8 & sm1] = (ml_st - 1024) as u64
+  st_buf[9 & sm1] = bad_seq
+  st_buf[10 & sm1] = select(bad_seq != 0, 1, 0)
+  rem
+}
+
+@noinline
+fn exec_sequences(
+  bs: Slice<u8>,
+  lit_buf: Slice<u8>,
+  lit_total: usize,
+  num_seqs: usize,
+  seq_tabs: Slice<u64>,
+  inout out_seqs: Buf<u64>,
+  inout exec_st: Buf<u64>,
+  inout dst: Buf<u8>,
+  op_in: usize,
+  inout st: ZstdState,
+) -> usize {
+  let bs_len = bs.len
+  if bs_len == 0 || lit_total > lit_buf.len || out_seqs.len == 0 || out_seqs.len < 512 || exec_st.len == 0 || exec_st.len < 8 {
+    return 0
+  }
+  let last_b = src_u8(bs, bs_len - 1)
+  if last_b == 0 {
+    return 0
+  }
+  let mut rb: usize = (bs_len - 1) * 8 + (highbit32(last_b) as usize)
+
+  let mut low64: u64 = 0
+  if bs_len >= 8 {
+    low64 = src_u64(bs, 0)
+  } else {
+    let mut bi: usize = 0
+    while bi < bs_len {
+      let b: u64 = bs[bi] as u64
+      low64 = low64 | (b << ((bi * 8) as u64))
+      bi = bi + 1
+    }
+  }
+
+  let ll_log = st.ll_log as u64
+  let of_log = st.of_log as u64
+  let ml_log = st.ml_log as u64
+
+  let ll_st = read_tail_bits(bs, low64, rb, ll_log) as usize
+  if rb >= (ll_log as usize) { rb = rb - (ll_log as usize) } else { rb = 0 }
+  let of_st = read_tail_bits(bs, low64, rb, of_log) as usize
+  if rb >= (of_log as usize) { rb = rb - (of_log as usize) } else { rb = 0 }
+  let ml_st = read_tail_bits(bs, low64, rb, ml_log) as usize
+  if rb >= (ml_log as usize) { rb = rb - (ml_log as usize) } else { rb = 0 }
+
+  let omask = out_seqs.len - 1
+  out_seqs[0 & omask] = op_in as u64
+  out_seqs[1 & omask] = 0
+  out_seqs[2 & omask] = st.rep1 as u64
+  out_seqs[3 & omask] = st.rep2 as u64
+  out_seqs[4 & omask] = st.rep3 as u64
+  out_seqs[5 & omask] = rb as u64
+  out_seqs[6 & omask] = ll_st as u64
+  out_seqs[7 & omask] = of_st as u64
+  out_seqs[8 & omask] = ml_st as u64
+  out_seqs[10 & omask] = 0
+
+  let mut rem = num_seqs
+  let dst_len = dst.len
+  let lit_cap = lit_buf.len
+
+  while rem > 1 {
+    let cur_rb = out_seqs[5 & omask] as usize
+    let cur_op = out_seqs[0 & omask] as usize
+    let cur_lp = out_seqs[1 & omask] as usize
+    if cur_rb < 128 || cur_op + 64 > dst_len || cur_lp + 64 > lit_cap {
+      break
+    }
+    rem = exec_sequences_fused(bs, lit_buf, seq_tabs, rem, inout dst, inout out_seqs)
+    if (out_seqs[1 & omask] as usize) > lit_total {
+      return 0
+    }
+    if rem <= 1 {
+      break
+    }
+    if out_seqs[10 & omask] != 0 {
+      let bad_seq = out_seqs[9 & omask]
+      if !exec_one_packed_slow(bad_seq, lit_buf, inout dst, inout out_seqs) {
+        return 0
+      }
+      if (out_seqs[1 & omask] as usize) > lit_total {
+        return 0
+      }
+      rem = rem - 1
+      continue
+    }
+    let rb_chk = out_seqs[5 & omask] as usize
+    let op_chk = out_seqs[0 & omask] as usize
+    let lp_chk = out_seqs[1 & omask] as usize
+    if rb_chk >= 128 && op_chk + 64 <= dst_len && lp_chk + 64 <= lit_cap {
+      let mut cur1 = SeqDecCursor {
+        rem_bits: rb_chk,
+        ll_st: out_seqs[6 & omask] as usize,
+        of_st: out_seqs[7 & omask] as usize,
+        ml_st: out_seqs[8 & omask] as usize,
+        rep1: out_seqs[2 & omask] as usize,
+        rep2: out_seqs[3 & omask] as usize,
+        rep3: out_seqs[4 & omask] as usize,
+        decoded: 0,
+      }
+      let res1 = exec_one_seq_slow(bs, lit_buf, lit_total, seq_tabs, inout dst, op_chk, lp_chk, inout cur1)
+      if res1 == 0xffffffffffffffff {
+        return 0
+      }
+      out_seqs[5 & omask] = cur1.rem_bits as u64
+      out_seqs[6 & omask] = cur1.ll_st as u64
+      out_seqs[7 & omask] = cur1.of_st as u64
+      out_seqs[8 & omask] = cur1.ml_st as u64
+      out_seqs[0 & omask] = res1 & 0xffffffff
+      out_seqs[1 & omask] = res1 >> 32
+      out_seqs[2 & omask] = cur1.rep1 as u64
+      out_seqs[3 & omask] = cur1.rep2 as u64
+      out_seqs[4 & omask] = cur1.rep3 as u64
+      rem = rem - 1
+      continue
+    }
+    break
+  }
+
+  let mut cur_end = SeqDecCursor {
+    rem_bits: out_seqs[5 & omask] as usize,
+    ll_st: out_seqs[6 & omask] as usize,
+    of_st: out_seqs[7 & omask] as usize,
+    ml_st: out_seqs[8 & omask] as usize,
+    rep1: out_seqs[2 & omask] as usize,
+    rep2: out_seqs[3 & omask] as usize,
+    rep3: out_seqs[4 & omask] as usize,
+    decoded: 0,
+  }
+  let op = out_seqs[0 & omask] as usize
+  let lp = out_seqs[1 & omask] as usize
+  let final_op = exec_sequences_tail(bs, lit_buf, lit_total, seq_tabs, rem, inout dst, op, lp, inout cur_end)
+  st.rep1 = cur_end.rep1
+  st.rep2 = cur_end.rep2
+  st.rep3 = cur_end.rep3
+  final_op
+}
+
+@noinline
+fn copy_bytes_fast(src: Slice<u8>, src_off: usize, inout dst: Buf<u8>, dst_off: usize, n: usize) {
+  let src_len = src.len
+  let dst_len = dst.len
+  if src_off + n > src_len || dst_off + n > dst_len {
+    return
+  }
+  let mut sp = src_off
+  let mut dp = dst_off
+  let end_dp = dst_off + n
+  while dp + 64 <= end_dp {
+    let sm = sp & 0x7fffffff
+    let dm = dp & 0x7fffffff
+    if sm + 64 <= src_len {
+      if dm + 64 <= dst_len {
+        u8x16::load(src, sm).store(dst, dm)
+        u8x16::load(src, sm + 16).store(dst, dm + 16)
+        u8x16::load(src, sm + 32).store(dst, dm + 32)
+        u8x16::load(src, sm + 48).store(dst, dm + 48)
+        sp = sp + 64
+        dp = dp + 64
+        continue
+      }
+    }
+    break
+  }
+  while dp + 16 <= end_dp {
+    let sm = sp & 0x7fffffff
+    let dm = dp & 0x7fffffff
+    if sm + 16 <= src_len {
+      if dm + 16 <= dst_len {
+        u8x16::load(src, sm).store(dst, dm)
+        sp = sp + 16
+        dp = dp + 16
+        continue
+      }
+    }
+    break
+  }
+  while dp < end_dp {
+    if sp < src_len && dp < dst_len {
+      dst[dp] = src[sp]
+      sp = sp + 1
+      dp = dp + 1
+    } else {
+      break
+    }
+  }
+}
+
+@noinline
+fn fill_bytes_fast(inout dst: Buf<u8>, dst_off: usize, n: usize, val: u8) {
+  let dst_len = dst.len
+  if dst_off + n > dst_len {
+    return
+  }
+  let v16 = u8x16::splat(val)
+  let mut dp = dst_off
+  let end_dp = dst_off + n
+  while dp + 64 <= end_dp {
+    let dm = dp & 0x7fffffff
+    if dm + 64 <= dst_len {
+      v16.store(dst, dm)
+      v16.store(dst, dm + 16)
+      v16.store(dst, dm + 32)
+      v16.store(dst, dm + 48)
+      dp = dp + 64
+      continue
+    }
+    break
+  }
+  while dp + 16 <= end_dp {
+    let dm = dp & 0x7fffffff
+    if dm + 16 <= dst_len {
+      v16.store(dst, dm)
+      dp = dp + 16
+      continue
+    }
+    break
+  }
+  while dp < end_dp {
+    if dp < dst_len {
+      dst[dp] = val
+      dp = dp + 1
+    } else {
+      break
+    }
+  }
+}
+
+@noinline
+fn zstd_peek_total_size(src: Slice<u8>) -> usize {
+  let src_len = src.len
+  let mut pos: usize = 0
+  let mut total: usize = 0
+  while pos < src_len {
+    if pos + 4 > src_len {
+      break
+    }
+    let magic = src_u32(src, pos)
+    if (magic & 0xfffffff0) == 0x184D2A50 {
+      if pos + 8 > src_len { break }
+      let skip_sz: usize = src_u32(src, pos + 4) as usize
+      pos = pos + 8 + skip_sz
+      continue
+    }
+    if magic != 0xFD2FB528 {
+      break
+    }
+    pos = pos + 4
+    if pos >= src_len { break }
+    let fhd = src_u8(src, pos)
+    pos = pos + 1
+    let fcs_flag = fhd >> 6
+    let single_seg = (fhd >> 5) & 1
+    let checksum_flag = (fhd >> 2) & 1
+    let dict_flag = fhd & 3
+    if single_seg == 0 { pos = pos + 1 }
+    if dict_flag == 1 { pos = pos + 1 }
+    else if dict_flag == 2 { pos = pos + 2 }
+    else if dict_flag == 3 { pos = pos + 4 }
+    let mut has_fcs = false
+    let mut fcs: usize = 0
+    if fcs_flag == 0 {
+      if single_seg == 1 {
+        if pos >= src_len { break }
+        fcs = src_u8(src, pos) as usize
+        pos = pos + 1
+        has_fcs = true
+      }
+    } else if fcs_flag == 1 {
+      if pos + 2 > src_len { break }
+      fcs = ((src_u8(src, pos) as usize) | ((src_u8(src, pos + 1) as usize) << 8)) + 256
+      pos = pos + 2
+      has_fcs = true
+    } else if fcs_flag == 2 {
+      if pos + 4 > src_len { break }
+      fcs = src_u32(src, pos) as usize
+      pos = pos + 4
+      has_fcs = true
+    } else {
+      if pos + 8 > src_len { break }
+      fcs = src_u64(src, pos) as usize
+      pos = pos + 8
+      has_fcs = true
+    }
+    let mut frame_ub: usize = 0
+    while pos + 3 <= src_len {
+      let bh: u32 = src_u8(src, pos) | (src_u8(src, pos + 1) << 8) | (src_u8(src, pos + 2) << 16)
+      pos = pos + 3
+      let last_block = bh & 1
+      let block_type = (bh >> 1) & 3
+      let block_size: usize = (bh >> 3) as usize
+      if block_type == 0 {
+        pos = pos + block_size
+        frame_ub = frame_ub + block_size
+      } else if block_type == 1 {
+        pos = pos + 1
+        frame_ub = frame_ub + block_size
+      } else if block_type == 2 {
+        pos = pos + block_size
+        frame_ub = frame_ub + 131072
+      } else {
+        break
+      }
+      if last_block == 1 {
+        break
+      }
+    }
+    if checksum_flag == 1 {
+      pos = pos + 4
+    }
+    if has_fcs {
+      total = total + fcs
+    } else {
+      total = total + frame_ub
+    }
+  }
+  total + 1024
+}
+
+@noinline
+fn zstd_decompress_frame(
+  src: Slice<u8>,
+  sym_meta: Slice<u64>,
+  hb_lut: Slice<u8>,
+  inout dst: Buf<u8>,
+  inout lit_buf: Buf<u8>,
+  inout huf_tab: Buf<u32>,
+  inout seq_tabs: Buf<u64>,
+  inout norm: Buf<u32>,
+  inout scratch: Buf<u32>,
+  inout seq_batch: Buf<u64>,
+  inout huf_cur: Buf<u64>,
+) -> usize {
+  if seq_tabs.len == 0 || seq_tabs.len < 2048 || sym_meta.len == 0 {
+    return 0
+  }
+  let tmask = seq_tabs.len - 1
+  let mmask = sym_meta.len - 1
+  let src_len = src.len
+  let mut pos: usize = 0
+  let mut op: usize = 0
+
+  while pos < src_len {
+    while pos <= src_len && pos + 8 <= src_len {
+      let magic = src.load_u32_le(pos)
+      if (magic & 0xfffffff0) == 0x184D2A50 {
+        let skip_sz: usize = src.load_u32_le(pos + 4) as usize
+        pos = pos + 8 + skip_sz
+        continue
+      }
+      break
+    }
+    if pos >= src_len {
+      break
+    }
+    if pos + 5 > src_len {
+      return 0
+    }
+    let magic = src_u32(src, pos)
+    if magic != 0xFD2FB528 {
+      return 0
+    }
+    pos = pos + 4
+    let frame_op_start = op
+
+    let fhd: u32 = src_u8(src, pos)
+    pos = pos + 1
+    let fcs_flag = fhd >> 6
+    let single_seg = (fhd >> 5) & 1
+    let reserved = (fhd >> 3) & 1
+    let checksum_flag = (fhd >> 2) & 1
+    let dict_flag = fhd & 3
+    if reserved != 0 {
+      return 0
+    }
+
+    if single_seg == 0 {
+      if pos >= src_len { return 0 }
+      pos = pos + 1
+    }
+    if dict_flag == 1 {
+      pos = pos + 1
+    } else if dict_flag == 2 {
+      pos = pos + 2
+    } else if dict_flag == 3 {
+      pos = pos + 4
+    }
+
+    let mut has_fcs = false
+    let mut fcs: usize = 0
+    if fcs_flag == 0 {
+      if single_seg == 1 {
+        if pos >= src_len { return 0 }
+        fcs = src_u8(src, pos) as usize
+        pos = pos + 1
+        has_fcs = true
+      }
+    } else if fcs_flag == 1 {
+      if pos + 2 > src_len { return 0 }
+      let lo: usize = src_u8(src, pos) as usize
+      let hi: usize = src_u8(src, pos + 1) as usize
+      fcs = (lo | (hi << 8)) + 256
+      pos = pos + 2
+      has_fcs = true
+    } else if fcs_flag == 2 {
+      if pos + 4 > src_len { return 0 }
+      fcs = src_u32(src, pos) as usize
+      pos = pos + 4
+      has_fcs = true
+    } else {
+      if pos + 8 > src_len { return 0 }
+      fcs = src_u64(src, pos) as usize
+      pos = pos + 8
+      has_fcs = true
+    }
+    if has_fcs && frame_op_start + fcs > dst.len {
+      return 0
+    }
+
+    let mut st = ZstdState {
+      huf_log: 0,
+      ll_log: 0,
+      of_log: 0,
+      ml_log: 0,
+      rep1: 1,
+      rep2: 4,
+      rep3: 8,
+    }
+
+    while true {
+      if pos + 3 > src_len {
+        return 0
+      }
+      let bh: u32 = src_u8(src, pos) | (src_u8(src, pos + 1) << 8) | (src_u8(src, pos + 2) << 16)
+      pos = pos + 3
+      let last_block = bh & 1
+      let block_type = (bh >> 1) & 3
+      let block_size: usize = (bh >> 3) as usize
+
+      if block_type == 0 {
+        if pos + block_size > src_len || op + block_size > dst.len {
+          return 0
+        }
+        copy_bytes_fast(src, pos, inout dst, op, block_size)
+        pos = pos + block_size
+        op = op + block_size
+      } else if block_type == 1 {
+        if pos >= src_len || op + block_size > dst.len {
+          return 0
+        }
+        fill_bytes_fast(inout dst, op, block_size, src_u8(src, pos) as u8)
+        pos = pos + 1
+        op = op + block_size
+      } else if block_type == 2 {
+        if pos + block_size > src_len {
+          return 0
+        }
+        let block_end = pos + block_size
+        let mut bp = pos
+
+        if bp >= block_end { return 0 }
+        let lh0: u32 = src_u8(src, bp)
+        let lit_type = lh0 & 3
+        let sf = (lh0 >> 2) & 3
+        let mut lit_regen: usize = 0
+
+        if lit_type == 0 || lit_type == 1 {
+          if sf == 0 || sf == 2 {
+            lit_regen = (lh0 >> 3) as usize
+            bp = bp + 1
+          } else if sf == 1 {
+            if bp + 2 > block_end { return 0 }
+            lit_regen = ((lh0 >> 4) | (src_u8(src, bp + 1) << 4)) as usize
+            bp = bp + 2
+          } else {
+            if bp + 3 > block_end { return 0 }
+            lit_regen = ((lh0 >> 4) | (src_u8(src, bp + 1) << 4) | (src_u8(src, bp + 2) << 12)) as usize
+            bp = bp + 3
+          }
+          if lit_regen > lit_buf.len { return 0 }
+          if lit_type == 0 {
+            if bp + lit_regen > block_end { return 0 }
+            copy_bytes_fast(src, bp, inout lit_buf, 0, lit_regen)
+            bp = bp + lit_regen
+          } else {
+            if bp >= block_end { return 0 }
+            fill_bytes_fast(inout lit_buf, 0, lit_regen, src_u8(src, bp) as u8)
+            bp = bp + 1
+          }
+        } else {
+          let mut lit_comp: usize = 0
+          let mut four_streams = false
+          if sf == 0 {
+            if bp + 3 > block_end { return 0 }
+            let v = (lh0 as u64) | ((src_u8(src, bp + 1) as u64) << 8) | ((src_u8(src, bp + 2) as u64) << 16)
+            lit_regen = ((v >> 4) & 1023) as usize
+            lit_comp = ((v >> 14) & 1023) as usize
+            bp = bp + 3
+          } else if sf == 1 {
+            if bp + 3 > block_end { return 0 }
+            let v = (lh0 as u64) | ((src_u8(src, bp + 1) as u64) << 8) | ((src_u8(src, bp + 2) as u64) << 16)
+            lit_regen = ((v >> 4) & 1023) as usize
+            lit_comp = ((v >> 14) & 1023) as usize
+            bp = bp + 3
+            four_streams = true
+          } else if sf == 2 {
+            if bp + 4 > block_end { return 0 }
+            let v = src_u32(src, bp) as u64
+            lit_regen = ((v >> 4) & 16383) as usize
+            lit_comp = ((v >> 18) & 16383) as usize
+            bp = bp + 4
+            four_streams = true
+          } else {
+            if bp + 5 > block_end { return 0 }
+            let v = (src_u32(src, bp) as u64) | ((src_u8(src, bp + 4) as u64) << 32)
+            lit_regen = ((v >> 4) & 262143) as usize
+            lit_comp = ((v >> 22) & 262143) as usize
+            bp = bp + 5
+            four_streams = true
+          }
+          if bp + lit_comp > block_end || lit_regen > lit_buf.len { return 0 }
+          let lit_end = bp + lit_comp
+          let mut stream_start = bp
+          if lit_type == 2 {
+            let hres = build_huffman_table(src, bp, lit_end, inout norm, inout scratch, inout huf_tab)
+            if hres == 0 { return 0 }
+            stream_start = bp + ((hres >> 8) as usize)
+            st.huf_log = (hres & 255) as u32
+          } else {
+            if st.huf_log == 0 { return 0 }
+          }
+          if !four_streams {
+            if !huf_decode_1x(src, stream_start, lit_end, huf_tab.as_slice(), inout lit_buf, 0, lit_regen) {
+              return 0
+            }
+          } else {
+            if stream_start + 6 > lit_end { return 0 }
+            let sz1 = (src_u8(src, stream_start) as usize) | ((src_u8(src, stream_start + 1) as usize) << 8)
+            let sz2 = (src_u8(src, stream_start + 2) as usize) | ((src_u8(src, stream_start + 3) as usize) << 8)
+            let sz3 = (src_u8(src, stream_start + 4) as usize) | ((src_u8(src, stream_start + 5) as usize) << 8)
+            let s1 = stream_start + 6
+            let s2 = s1 + sz1
+            let s3 = s2 + sz2
+            let s4 = s3 + sz3
+            if s4 >= lit_end { return 0 }
+            if !huf_decode_4x(src, s1, s2, s3, s4, lit_end, huf_tab.as_slice(), inout lit_buf, lit_regen, inout huf_cur) {
+              return 0
+            }
+          }
+          bp = lit_end
+        }
+
+        if bp >= block_end { return 0 }
+        let n0: usize = src_u8(src, bp) as usize
+        bp = bp + 1
+        let mut num_seqs: usize = 0
+        if n0 == 0 {
+          num_seqs = 0
+        } else if n0 < 128 {
+          num_seqs = n0
+        } else if n0 < 255 {
+          if bp >= block_end { return 0 }
+          num_seqs = ((n0 - 128) << 8) + (src_u8(src, bp) as usize)
+          bp = bp + 1
+        } else {
+          if bp + 2 > block_end { return 0 }
+          num_seqs = (src_u8(src, bp) as usize) + ((src_u8(src, bp + 1) as usize) << 8) + 32512
+          bp = bp + 2
+        }
+
+        if num_seqs == 0 {
+          if op + lit_regen > dst.len { return 0 }
+          copy_bytes_fast(lit_buf.as_slice(), 0, inout dst, op, lit_regen)
+          op = op + lit_regen
+        } else {
+          if bp >= block_end { return 0 }
+          let modes: u32 = src_u8(src, bp)
+          bp = bp + 1
+          let ll_mode = (modes >> 6) & 3
+          let of_mode = (modes >> 4) & 3
+          let ml_mode = (modes >> 2) & 3
+          if (modes & 3) != 0 { return 0 }
+
+          if ll_mode == 0 {
+            st.ll_log = build_predefined_seq_table(0, 0, sym_meta, hb_lut, inout norm, inout scratch, inout seq_tabs)
+          } else if ll_mode == 1 {
+            if bp >= block_end { return 0 }
+            let sym = src_u8(src, bp) as usize
+            if sym > 35 { return 0 }
+            bp = bp + 1
+            seq_tabs[0 & tmask] = sym_meta[sym & mmask]
+            st.ll_log = 0
+          } else if ll_mode == 2 {
+            let hdr = read_fse_ncount(src, bp, block_end, 35, 9, inout norm)
+            if hdr == 0 { return 0 }
+            bp = bp + ((hdr >> 16) as usize)
+            let nsyms = ((hdr >> 8) & 255) as usize
+            let alog = (hdr & 255) as u32
+            build_fse_seq_table(norm.as_slice(), nsyms, alog, 0, 0, sym_meta, hb_lut, inout scratch, inout seq_tabs)
+            st.ll_log = alog
+          }
+
+          if of_mode == 0 {
+            st.of_log = build_predefined_seq_table(1, 512, sym_meta, hb_lut, inout norm, inout scratch, inout seq_tabs)
+          } else if of_mode == 1 {
+            if bp >= block_end { return 0 }
+            let sym = (src_u8(src, bp) & 31) as usize
+            bp = bp + 1
+            seq_tabs[512 & tmask] = sym_meta[(36 + sym) & mmask] | (512 << 8)
+            st.of_log = 0
+          } else if of_mode == 2 {
+            let hdr = read_fse_ncount(src, bp, block_end, 31, 8, inout norm)
+            if hdr == 0 { return 0 }
+            bp = bp + ((hdr >> 16) as usize)
+            let nsyms = ((hdr >> 8) & 255) as usize
+            let alog = (hdr & 255) as u32
+            build_fse_seq_table(norm.as_slice(), nsyms, alog, 36, 512, sym_meta, hb_lut, inout scratch, inout seq_tabs)
+            st.of_log = alog
+          }
+
+          if ml_mode == 0 {
+            st.ml_log = build_predefined_seq_table(2, 1024, sym_meta, hb_lut, inout norm, inout scratch, inout seq_tabs)
+          } else if ml_mode == 1 {
+            if bp >= block_end { return 0 }
+            let sym = src_u8(src, bp) as usize
+            if sym > 52 { return 0 }
+            bp = bp + 1
+            seq_tabs[1024 & tmask] = sym_meta[(68 + sym) & mmask] | (1024 << 9)
+            st.ml_log = 0
+          } else if ml_mode == 2 {
+            let hdr = read_fse_ncount(src, bp, block_end, 52, 9, inout norm)
+            if hdr == 0 { return 0 }
+            bp = bp + ((hdr >> 16) as usize)
+            let nsyms = ((hdr >> 8) & 255) as usize
+            let alog = (hdr & 255) as u32
+            build_fse_seq_table(norm.as_slice(), nsyms, alog, 68, 1024, sym_meta, hb_lut, inout scratch, inout seq_tabs)
+            st.ml_log = alog
+          }
+
+          if bp < block_end && block_end <= src.len {
+            op = exec_sequences(src[bp..block_end], lit_buf.as_slice(), lit_regen, num_seqs, seq_tabs.as_slice(), inout seq_batch, inout huf_cur, inout dst, op, inout st)
+          } else {
+            return 0
+          }
+          if op == 0 { return 0 }
+        }
+
+        pos = block_end
+      } else {
+        return 0
+      }
+
+      if last_block == 1 {
+        break
+      }
+    }
+
+    if has_fcs && (op - frame_op_start) != fcs {
+      return 0
+    }
+
+    if checksum_flag == 1 {
+      if pos + 4 > src_len {
+        return 0
+      }
+      let want: u64 = src_u32(src, pos) as u64
+      pos = pos + 4
+      let dst_s = dst.as_slice()
+      if op <= dst_s.len {
+        let got = xxh64(dst_s[frame_op_start..op]) & 0xffffffff
+        if got != want {
+          return 0
+        }
+      }
+    }
+  }
+
+  op
+}
+
+fn main() with { Alloc, Clock, Fs, Env } {
+  let path = Args.file_path()
+  let arg_iters = Args.threads()
+  let iters = select(arg_iters > 1, arg_iters, 10)
+  let src = Fs.mmap(path)
+
+  let dst_cap = zstd_peek_total_size(src)
+  let mut dst = BufU8::zeros(dst_cap)
+  let mut lit_buf = BufU8::zeros(131200)
+  let mut huf_tab = BufU32::zeros(2048)
+  let mut seq_tabs = BufU64::zeros(2048)
+  let mut norm = BufU32::zeros(64)
+  let mut scratch = BufU32::zeros(1024)
+  let mut sym_meta = BufU64::zeros(128)
+  let mut hb_lut = BufU8::zeros(1024)
+  let mut seq_batch = BufU64::zeros(512)
+  let mut huf_cur = BufU64::zeros(16)
+
+  init_static_luts(inout sym_meta, inout hb_lut)
+
+  let t0 = Clock.now_ns()
+  let mut out_len: usize = 0
+  let mut digest: u64 = 0
+  for it in 0..iters {
+    out_len = zstd_decompress_frame(
+      src,
+      sym_meta.as_slice(),
+      hb_lut.as_slice(),
+      inout dst,
+      inout lit_buf,
+      inout huf_tab,
+      inout seq_tabs,
+      inout norm,
+      inout scratch,
+      inout seq_batch,
+      inout huf_cur,
+    )
+    if it == 0 {
+      let dst_s = dst.as_slice()
+      if out_len <= dst_s.len {
+        digest = fnv1a_prefix(dst_s[0..out_len])
+      }
+    }
+  }
+  let t1 = Clock.now_ns()
+
+  dst.free()
+  lit_buf.free()
+  huf_tab.free()
+  seq_tabs.free()
+  norm.free()
+  scratch.free()
+  sym_meta.free()
+  hb_lut.free()
+  seq_batch.free()
+  huf_cur.free()
+
+  Fs.print_u64(out_len)
+  Fs.print_u64(digest)
+  Fs.print_u64(t1 - t0)
+}

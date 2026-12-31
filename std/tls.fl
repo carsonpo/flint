@@ -1,0 +1,344 @@
+// std/tls.fl — Effect-gated dynamic `dlopen` OpenSSL TLS 1.2/1.3 Client (`0` Unsafe, `0` @trusted).
+// Zero bundled crypto crates: dynamically resolves `libssl.3.dylib` (macOS) or `libssl.so.3` (Linux)
+// via `Ffi.dlopen` + `Ffi.dlsym` + `Ffi.call*` (`CallIndirect`), with full SNI & CA verification.
+
+use "std/net.fl"
+use "std/string.fl"
+
+pub const TLS_VERIFY_NONE: i32 = 0
+pub const TLS_VERIFY_PEER: i32 = 1
+pub const TLS_CTRL_SET_TLSEXT_HOSTNAME: u64 = 55
+pub const TLS_EXT_NAMETYPE_HOST_NAME: u64 = 0
+
+pub const TLS_ERR_NO_LIBSSL: i32 = -1001
+pub const TLS_ERR_MISSING_SYM: i32 = -1002
+pub const TLS_ERR_CTX_INIT: i32 = -1003
+pub const TLS_ERR_SSL_INIT: i32 = -1004
+pub const TLS_ERR_SNI: i32 = -1005
+pub const TLS_ERR_SET_FD: i32 = -1006
+pub const TLS_ERR_HANDSHAKE: i32 = -1007
+
+@cfg(macos)
+fn tls_dlopen_libssl() -> u64 with { Ffi } {
+  let mut h = Ffi.dlopen("/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", 1)
+  if h != 0 { return h }
+  h = Ffi.dlopen("/usr/local/opt/openssl@3/lib/libssl.3.dylib", 1)
+  if h != 0 { return h }
+  h = Ffi.dlopen("/opt/homebrew/lib/libssl.3.dylib", 1)
+  if h != 0 { return h }
+  h = Ffi.dlopen("libssl.3.dylib", 1)
+  if h != 0 { return h }
+  Ffi.dlopen("libssl.dylib", 1)
+}
+
+@cfg(linux)
+fn tls_dlopen_libssl() -> u64 with { Ffi } {
+  let mut h = Ffi.dlopen("libssl.so.3", 1)
+  if h != 0 { return h }
+  h = Ffi.dlopen("/lib/x86_64-linux-gnu/libssl.so.3", 1)
+  if h != 0 { return h }
+  h = Ffi.dlopen("/usr/lib/x86_64-linux-gnu/libssl.so.3", 1)
+  if h != 0 { return h }
+  h = Ffi.dlopen("/usr/lib64/libssl.so.3", 1)
+  if h != 0 { return h }
+  Ffi.dlopen("libssl.so", 1)
+}
+
+pub struct TlsSymbols {
+  lib_handle: u64,
+  tls_client_method: u64,
+  ssl_ctx_new: u64,
+  ssl_ctx_free: u64,
+  ssl_ctx_set_default_verify_paths: u64,
+  ssl_ctx_set_verify: u64,
+  ssl_new: u64,
+  ssl_free: u64,
+  ssl_set_fd: u64,
+  ssl_ctrl: u64,
+  ssl_set1_host: u64,
+  ssl_connect: u64,
+  ssl_read: u64,
+  ssl_write: u64,
+  ssl_shutdown: u64,
+  ssl_get_error: u64,
+}
+
+pub fn tls_load_symbols() -> Result<TlsSymbols, i32> with { Ffi } {
+  let h = tls_dlopen_libssl()
+  if h == 0 {
+    return Err(TLS_ERR_NO_LIBSSL)
+  }
+  let s_method = Ffi.dlsym(h, "TLS_client_method")
+  let s_ctx_new = Ffi.dlsym(h, "SSL_CTX_new")
+  let s_ctx_free = Ffi.dlsym(h, "SSL_CTX_free")
+  let s_def_paths = Ffi.dlsym(h, "SSL_CTX_set_default_verify_paths")
+  let s_set_verify = Ffi.dlsym(h, "SSL_CTX_set_verify")
+  let s_ssl_new = Ffi.dlsym(h, "SSL_new")
+  let s_ssl_free = Ffi.dlsym(h, "SSL_free")
+  let s_set_fd = Ffi.dlsym(h, "SSL_set_fd")
+  let s_ctrl = Ffi.dlsym(h, "SSL_ctrl")
+  let s_set1_host = Ffi.dlsym(h, "SSL_set1_host")
+  let s_connect = Ffi.dlsym(h, "SSL_connect")
+  let s_read = Ffi.dlsym(h, "SSL_read")
+  let s_write = Ffi.dlsym(h, "SSL_write")
+  let s_shutdown = Ffi.dlsym(h, "SSL_shutdown")
+  let s_get_error = Ffi.dlsym(h, "SSL_get_error")
+
+  if s_method == 0
+    || s_ctx_new == 0
+    || s_ctx_free == 0
+    || s_def_paths == 0
+    || s_set_verify == 0
+    || s_ssl_new == 0
+    || s_ssl_free == 0
+    || s_set_fd == 0
+    || s_ctrl == 0
+    || s_set1_host == 0
+    || s_connect == 0
+    || s_read == 0
+    || s_write == 0
+    || s_shutdown == 0
+    || s_get_error == 0
+  {
+    let _ = Ffi.dlclose(h)
+    return Err(TLS_ERR_MISSING_SYM)
+  }
+
+  Ok(TlsSymbols {
+    lib_handle: h,
+    tls_client_method: s_method,
+    ssl_ctx_new: s_ctx_new,
+    ssl_ctx_free: s_ctx_free,
+    ssl_ctx_set_default_verify_paths: s_def_paths,
+    ssl_ctx_set_verify: s_set_verify,
+    ssl_new: s_ssl_new,
+    ssl_free: s_ssl_free,
+    ssl_set_fd: s_set_fd,
+    ssl_ctrl: s_ctrl,
+    ssl_set1_host: s_set1_host,
+    ssl_connect: s_connect,
+    ssl_read: s_read,
+    ssl_write: s_write,
+    ssl_shutdown: s_shutdown,
+    ssl_get_error: s_get_error,
+  })
+}
+
+pub fn tls_is_available() -> bool with { Ffi } {
+  match tls_load_symbols() {
+    Ok(syms) => {
+      let _ = Ffi.dlclose(syms.lib_handle)
+      true
+    }
+    Err(_) => false,
+  }
+}
+
+pub linear struct TlsClient {
+  fd: i32,
+  ctx: u64,
+  ssl: u64,
+  syms: TlsSymbols,
+  closed: bool,
+}
+
+impl TlsClient {
+  pub fn connect(host: Slice<u8>, port: u16, verify_cert: bool) -> Result<TlsClient, i32> with { Net, Ffi, Alloc } {
+    let syms = tls_load_symbols()?
+    let fd = match tcp_connect_host(host, port) {
+      Ok(f) => f,
+      Err(e) => {
+        let _ = Ffi.dlclose(syms.lib_handle)
+        return Err(e)
+      }
+    }
+
+    let method = Ffi.call0(syms.tls_client_method)
+    if method == 0 {
+      let _ = tcp_close(fd)
+      let _ = Ffi.dlclose(syms.lib_handle)
+      return Err(TLS_ERR_CTX_INIT)
+    }
+
+    let ctx = Ffi.call1(syms.ssl_ctx_new, method)
+    if ctx == 0 {
+      let _ = tcp_close(fd)
+      let _ = Ffi.dlclose(syms.lib_handle)
+      return Err(TLS_ERR_CTX_INIT)
+    }
+
+    if verify_cert {
+      let _ = Ffi.call1(syms.ssl_ctx_set_default_verify_paths, ctx)
+      let _ = Ffi.call3(syms.ssl_ctx_set_verify, ctx, TLS_VERIFY_PEER as u64, 0)
+    } else {
+      let _ = Ffi.call3(syms.ssl_ctx_set_verify, ctx, TLS_VERIFY_NONE as u64, 0)
+    }
+
+    let ssl = Ffi.call1(syms.ssl_new, ctx)
+    if ssl == 0 {
+      let _ = Ffi.call1(syms.ssl_ctx_free, ctx)
+      let _ = tcp_close(fd)
+      let _ = Ffi.dlclose(syms.lib_handle)
+      return Err(TLS_ERR_SSL_INIT)
+    }
+
+    // Null-terminated hostname for SNI and X.509 hostname verification
+    let mut host_c = BufU8::with_cap(host.len + 1)
+    host_c.extend_slice(host)
+    host_c.push(0)
+    let host_ptr = Ffi.buf_ptr(host_c)
+
+    let sni_rc = Ffi.call4(
+      syms.ssl_ctrl,
+      ssl,
+      TLS_CTRL_SET_TLSEXT_HOSTNAME,
+      TLS_EXT_NAMETYPE_HOST_NAME,
+      host_ptr,
+    ) as i64
+    let mut host_rc: i32 = 1
+    if verify_cert {
+      host_rc = Ffi.call2(syms.ssl_set1_host, ssl, host_ptr) as i32
+    }
+    host_c.free()
+
+    if sni_rc != 1 || host_rc != 1 {
+      let _ = Ffi.call1(syms.ssl_free, ssl)
+      let _ = Ffi.call1(syms.ssl_ctx_free, ctx)
+      let _ = tcp_close(fd)
+      let _ = Ffi.dlclose(syms.lib_handle)
+      return Err(TLS_ERR_SNI)
+    }
+
+    let fd_rc = Ffi.call2(syms.ssl_set_fd, ssl, fd as u64) as i32
+    if fd_rc != 1 {
+      let _ = Ffi.call1(syms.ssl_free, ssl)
+      let _ = Ffi.call1(syms.ssl_ctx_free, ctx)
+      let _ = tcp_close(fd)
+      let _ = Ffi.dlclose(syms.lib_handle)
+      return Err(TLS_ERR_SET_FD)
+    }
+
+    let conn_rc = Ffi.call1(syms.ssl_connect, ssl) as i32
+    if conn_rc != 1 {
+      let ssl_err = Ffi.call2(syms.ssl_get_error, ssl, conn_rc as u64) as i32
+      let _ = Ffi.call1(syms.ssl_free, ssl)
+      let _ = Ffi.call1(syms.ssl_ctx_free, ctx)
+      let _ = tcp_close(fd)
+      let _ = Ffi.dlclose(syms.lib_handle)
+      return Err(if ssl_err != 0 { -ssl_err } else { TLS_ERR_HANDSHAKE })
+    }
+
+    Ok(TlsClient {
+      fd: fd,
+      ctx: ctx,
+      ssl: ssl,
+      syms: syms,
+      closed: false,
+    })
+  }
+
+  pub fn read(inout self, inout out: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Net, Ffi, Alloc } {
+    if self.closed {
+      return Ok(0)
+    }
+    if max_bytes == 0 {
+      return Ok(0)
+    }
+    let tmp = BufU8::zeros(max_bytes)
+    let n = Ffi.call3(self.syms.ssl_read, self.ssl, Ffi.buf_ptr(tmp), max_bytes as u64) as i32
+    if n > 0 {
+      let cnt = n as usize
+      if cnt <= tmp.len {
+        out.extend_slice(tmp.slice(0, cnt))
+      }
+      tmp.free()
+      return Ok(cnt)
+    }
+    tmp.free()
+    let err = Ffi.call2(self.syms.ssl_get_error, self.ssl, n as u64) as i32
+    // SSL_ERROR_ZERO_RETURN (6) or clean EOF (n == 0)
+    if err == 6 || n == 0 {
+      return Ok(0)
+    }
+    Err(-err)
+  }
+
+  pub fn write(inout self, data: Slice<u8>) -> Result<usize, i32> with { Net, Ffi } {
+    if self.closed {
+      return Err(-1)
+    }
+    if data.len == 0 {
+      return Ok(0)
+    }
+    let n = Ffi.call3(self.syms.ssl_write, self.ssl, Ffi.slice_ptr(data), data.len as u64) as i32
+    if n > 0 {
+      return Ok(n as usize)
+    }
+    let err = Ffi.call2(self.syms.ssl_get_error, self.ssl, n as u64) as i32
+    Err(if err != 0 { -err } else { -1 })
+  }
+
+  pub fn write_all(inout self, data: Slice<u8>) -> Result<usize, i32> with { Net, Ffi } {
+    if self.closed {
+      return Err(-1)
+    }
+    let base_ptr = Ffi.slice_ptr(data)
+    let mut sent: usize = 0
+    while sent < data.len {
+      let rem = data.len - sent
+      let n = Ffi.call3(self.syms.ssl_write, self.ssl, base_ptr + (sent as u64), rem as u64) as i32
+      if n <= 0 {
+        let err = Ffi.call2(self.syms.ssl_get_error, self.ssl, n as u64) as i32
+        return Err(if err != 0 { -err } else { -1 })
+      }
+      sent = sent + (n as usize)
+    }
+    Ok(sent)
+  }
+
+  pub fn shutdown(inout self) -> i32 with { Net, Ffi } {
+    if self.closed {
+      return 0
+    }
+    let rc = Ffi.call1(self.syms.ssl_shutdown, self.ssl) as i32
+    self.closed = true
+    rc
+  }
+
+  pub fn close(move self) with { Net, Ffi } {
+    if !self.closed && self.ssl != 0 {
+      let _ = Ffi.call1(self.syms.ssl_shutdown, self.ssl)
+    }
+    if self.ssl != 0 {
+      let _ = Ffi.call1(self.syms.ssl_free, self.ssl)
+    }
+    if self.ctx != 0 {
+      let _ = Ffi.call1(self.syms.ssl_ctx_free, self.ctx)
+    }
+    if self.fd >= 0 {
+      let _ = tcp_close(self.fd)
+    }
+    if self.syms.lib_handle != 0 {
+      let _ = Ffi.dlclose(self.syms.lib_handle)
+    }
+    consume(move self)
+  }
+
+  pub fn drop(move self) with { Net, Ffi } {
+    if !self.closed && self.ssl != 0 {
+      let _ = Ffi.call1(self.syms.ssl_shutdown, self.ssl)
+    }
+    if self.ssl != 0 {
+      let _ = Ffi.call1(self.syms.ssl_free, self.ssl)
+    }
+    if self.ctx != 0 {
+      let _ = Ffi.call1(self.syms.ssl_ctx_free, self.ctx)
+    }
+    if self.fd >= 0 {
+      let _ = tcp_close(self.fd)
+    }
+    if self.syms.lib_handle != 0 {
+      let _ = Ffi.dlclose(self.syms.lib_handle)
+    }
+  }
+}

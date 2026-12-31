@@ -1,0 +1,504 @@
+// std/sys_tests.fl — Comprehensive live integration test suite for
+// `std/fs.fl`, `std/process.fl`, `std/io.fl`, and `std/env.fl`.
+// Runs LIVE on both macOS ARM64 and Linux x86-64.
+
+use "std/string.fl"
+use "std/fs.fl"
+use "std/process.fl"
+use "std/io.fl"
+use "std/env.fl"
+
+fn make_test_root(tag: Slice<u8>) -> StrBuf with { Env, Ffi, Alloc } {
+  let td = temp_dir()
+  defer { td.free() }
+  let mut name = StrBuf::from_slice("flint_sys_test_")
+  defer { name.free() }
+  name.push_str(tag)
+  name.push_byte(b'_')
+  name.push_i32(current_pid())
+  path_join(td.as_slice(), name.as_slice())
+}
+
+test "std/fs pure path helpers" {
+  provide { Alloc } {
+    check path_is_abs("/usr/bin")
+    check path_is_abs("/")
+    check !path_is_abs("foo/bar")
+    check !path_is_abs("")
+
+    let j1 = path_join("/tmp", "a/b.txt")
+    check str_eq(j1.as_slice(), "/tmp/a/b.txt")
+    let j2 = path_join("/tmp/", "a.txt")
+    check str_eq(j2.as_slice(), "/tmp/a.txt")
+    let j3 = path_join("/", "etc")
+    check str_eq(j3.as_slice(), "/etc")
+    let j4 = path_join("/tmp", "/abs/path")
+    check str_eq(j4.as_slice(), "/abs/path")
+    let j5 = path_join("", "rel")
+    check str_eq(j5.as_slice(), "rel")
+    let j6 = path_join("dir", "")
+    check str_eq(j6.as_slice(), "dir")
+
+    check str_eq(path_parent("/a/b/c.txt"), "/a/b")
+    check str_eq(path_parent("/a/b/"), "/a")
+    check str_eq(path_parent("/a"), "/")
+    check str_eq(path_parent("/"), "/")
+    check str_eq(path_parent("a/b"), "a")
+    check str_eq(path_parent("single"), "")
+    check str_eq(path_parent(""), "")
+
+    check str_eq(path_file_name("/a/b/c.txt"), "c.txt")
+    check str_eq(path_file_name("/a/b/"), "b")
+    check str_eq(path_file_name("/"), "")
+    check str_eq(path_file_name("hello.fl"), "hello.fl")
+    check str_eq(path_file_name(""), "")
+
+    check str_eq(path_extension("/a/b/file.tar.gz"), "gz")
+    check str_eq(path_extension("hello.fl"), "fl")
+    check str_eq(path_extension(".bashrc"), "")
+    check str_eq(path_extension("/dir/.hidden"), "")
+    check str_eq(path_extension("noext"), "")
+    check str_eq(path_extension("trailing."), "")
+
+    let sp1 = path_strip_prefix("/a/b/c.txt", "/a/b")
+    check sp1.is_some()
+    if let Some(rest) = sp1 {
+      check str_eq(rest, "c.txt")
+    }
+    let sp2 = path_strip_prefix("/a/b/c.txt", "/a/b/")
+    check sp2.is_some()
+    if let Some(rest) = sp2 {
+      check str_eq(rest, "c.txt")
+    }
+    let sp3 = path_strip_prefix("/foo/bar", "/fo")
+    check sp3.is_none()
+    let sp4 = path_strip_prefix("/a/b", "/a/b")
+    check sp4.is_some()
+    if let Some(rest) = sp4 {
+      check str_eq(rest, "")
+    }
+    let sp5 = path_strip_prefix("/a/b", "/")
+    check sp5.is_some()
+    if let Some(rest) = sp5 {
+      check str_eq(rest, "a/b")
+    }
+  }
+}
+
+test "std/fs mkdir_all, write/read/append, linear File pread/seek, mtime_ns, sorted read_dir, rename, canonicalize, remove_dir_all" {
+  provide { Fs, Env, Clock, Ffi, Alloc } {
+    let root = make_test_root("fs")
+    defer { root.free() }
+    let root_s = root.as_slice()
+    if exists(root_s) {
+      let _ = remove_dir_all(root_s)
+    }
+
+    // 1. Nested mkdir_all + exists/is_dir/is_file
+    let nested = path_join(root_s, "a/b/c")
+    defer { nested.free() }
+    let mk_res = mkdir_all(nested.as_slice())
+    check mk_res.is_ok()
+    check exists(nested.as_slice())
+    check is_dir(nested.as_slice())
+    check !is_file(nested.as_slice())
+
+    // 2. write_file, read_to_string, append_file, file_size
+    let f1 = path_join(root_s, "hello.txt")
+    defer { f1.free() }
+    let w1 = write_file(f1.as_slice(), "Hello, ")
+    check w1.is_ok()
+    let a1 = append_file(f1.as_slice(), "Flint!")
+    check a1.is_ok()
+    check exists(f1.as_slice())
+    check is_file(f1.as_slice())
+    check !is_dir(f1.as_slice())
+
+    match file_size(f1.as_slice()) {
+      Ok(sz) => { check sz == 13 }
+      Err(_) => { check false }
+    }
+    match read_to_string(f1.as_slice()) {
+      Ok(s) => {
+        check str_eq(s.as_slice(), "Hello, Flint!")
+        s.free()
+      }
+      Err(_) => { check false }
+    }
+
+    // 3. Linear File: open_write, write_all, flush/fsync, close; open_read, pread, seek, read
+    let f2 = path_join(root_s, "linear.bin")
+    defer { f2.free() }
+    match File::open_write(f2.as_slice()) {
+      Ok(fh0) => {
+        let mut fh = fh0
+        check fh.fd() >= 0
+        let wr = fh.write_all("0123456789ABCDEF")
+        check wr.is_ok()
+        let fl = fh.flush()
+        check fl.is_ok()
+        let cl = fh.close()
+        check cl.is_ok()
+      }
+      Err(_) => { check false }
+    }
+    match File::open_read(f2.as_slice()) {
+      Ok(fh0) => {
+        let mut fh = fh0
+        // pread at offset 10 ("ABCDEF") without advancing file cursor
+        let mut pbuf = BufU8::new()
+        defer { pbuf.free() }
+        match fh.pread(inout pbuf, 6, 10) {
+          Ok(n) => {
+            check n == 6
+            check str_eq(pbuf.as_slice(), "ABCDEF")
+          }
+          Err(_) => { check false }
+        }
+        // Cursor should still be at 0!
+        let mut rbuf = BufU8::new()
+        defer { rbuf.free() }
+        match fh.read(inout rbuf, 4) {
+          Ok(n) => {
+            check n == 4
+            check str_eq(rbuf.as_slice(), "0123")
+          }
+          Err(_) => { check false }
+        }
+        // Seek to offset 6 from SEEK_SET
+        match fh.seek(6, SEEK_SET) {
+          Ok(pos) => { check pos == 6 }
+          Err(_) => { check false }
+        }
+        rbuf.clear()
+        match fh.read(inout rbuf, 4) {
+          Ok(n) => {
+            check n == 4
+            check str_eq(rbuf.as_slice(), "6789")
+          }
+          Err(_) => { check false }
+        }
+        // Seek to end to verify length
+        match fh.seek(0, SEEK_END) {
+          Ok(end_pos) => { check end_pos == 16 }
+          Err(_) => { check false }
+        }
+        // Implicit `drop` closes `fh` cleanly at end of match arm!
+      }
+      Err(_) => { check false }
+    }
+
+    // 4. mtime_ns monotonic increase on rewrite
+    let mut mt1: u64 = 0
+    match mtime_ns(f1.as_slice()) {
+      Ok(t) => { mt1 = t }
+      Err(_) => { check false }
+    }
+    check mt1 > 1000000000000000000
+    sleep_ms(30)
+    let w2 = write_file(f1.as_slice(), "Updated content!")
+    check w2.is_ok()
+    let mut mt2: u64 = 0
+    match mtime_ns(f1.as_slice()) {
+      Ok(t) => { mt2 = t }
+      Err(_) => { check false }
+    }
+    check mt2 > mt1
+
+    // 5. Sorted `read_dir`
+    let list_dir = path_join(root_s, "dirlist")
+    defer { list_dir.free() }
+    check mkdir(list_dir.as_slice()).is_ok()
+    let pz = path_join(list_dir.as_slice(), "z_last.txt")
+    defer { pz.free() }
+    let pa = path_join(list_dir.as_slice(), "a_first.txt")
+    defer { pa.free() }
+    let pm = path_join(list_dir.as_slice(), "m_subdir")
+    defer { pm.free() }
+    let pb = path_join(list_dir.as_slice(), "b_second.txt")
+    defer { pb.free() }
+    check write_file(pz.as_slice(), "z").is_ok()
+    check write_file(pa.as_slice(), "a").is_ok()
+    check mkdir(pm.as_slice()).is_ok()
+    check write_file(pb.as_slice(), "b").is_ok()
+
+    match read_dir(list_dir.as_slice()) {
+      Ok(entries) => {
+        check entries.len == 4
+        if entries.len == 4 {
+          check str_eq(entries[0].name.as_slice(), "a_first.txt")
+          check entries[0].is_file && !entries[0].is_dir
+          check str_eq(entries[1].name.as_slice(), "b_second.txt")
+          check entries[1].is_file && !entries[1].is_dir
+          check str_eq(entries[2].name.as_slice(), "m_subdir")
+          check entries[2].is_dir && !entries[2].is_file
+          check str_eq(entries[3].name.as_slice(), "z_last.txt")
+          check entries[3].is_file && !entries[3].is_dir
+        }
+        entries.free()
+      }
+      Err(_) => { check false }
+    }
+
+    // 6. rename + canonicalize
+    let renamed = path_join(root_s, "renamed.txt")
+    defer { renamed.free() }
+    check rename(f1.as_slice(), renamed.as_slice()).is_ok()
+    check !exists(f1.as_slice())
+    check exists(renamed.as_slice())
+
+    let dotdot = path_join(nested.as_slice(), "..")
+    defer { dotdot.free() }
+    match canonicalize(dotdot.as_slice()) {
+      Ok(canon) => {
+        check path_is_abs(canon.as_slice())
+        check str_ends_with(canon.as_slice(), "/a/b")
+        canon.free()
+      }
+      Err(_) => { check false }
+    }
+
+    // 7. Non-existent file returns Err(ENOENT = 2)
+    let missing = path_join(root_s, "does_not_exist.txt")
+    defer { missing.free() }
+    match read_file(missing.as_slice()) {
+      Ok(b) => {
+        b.free()
+        check false
+      }
+      Err(e) => { check e == 2 }
+    }
+
+    // 8. remove_file + remove_dir_all
+    check remove_file(renamed.as_slice()).is_ok()
+    check !exists(renamed.as_slice())
+    check remove_dir_all(root_s).is_ok()
+    check !exists(root_s)
+  }
+}
+
+test "std/process Command echo, non-zero exit, env override, cwd, spawn/kill/wait" {
+  provide { Fs, Env, Clock, Ffi, Alloc } {
+    check current_pid() > 0
+
+    // 1. `/bin/echo hello flint`
+    let mut c_echo = Command::new("/bin/echo")
+    c_echo.arg("hello")
+    c_echo.arg("flint")
+    match c_echo.output() {
+      Ok(out) => {
+        check out.status == 0
+        check str_eq(out.stdout.as_slice(), "hello flint\n")
+        check out.stderr.len == 0
+      }
+      Err(_) => { check false }
+    }
+
+    // 2. Non-zero exit code (`/bin/sh -c "exit 7"`)
+    let mut c_exit = Command::new("/bin/sh")
+    c_exit.arg("-c")
+    c_exit.arg("exit 7")
+    match c_exit.status() {
+      Ok(code) => { check code == 7 }
+      Err(_) => { check false }
+    }
+
+    // 3. Stdout + stderr simultaneous capture
+    let mut c_both = Command::new("/bin/sh")
+    c_both.arg("-c")
+    c_both.arg("printf out_ok; printf err_ok >&2")
+    match c_both.output() {
+      Ok(out) => {
+        check out.status == 0
+        check str_eq(out.stdout.as_slice(), "out_ok")
+        check str_eq(out.stderr.as_slice(), "err_ok")
+      }
+      Err(_) => { check false }
+    }
+
+    // 4. Custom env var override
+    let mut c_env = Command::new("/bin/sh")
+    c_env.arg("-c")
+    c_env.arg("printf %s \"$FLINT_PROC_TEST_ENV\"")
+    c_env.env("FLINT_PROC_TEST_ENV", "value_987")
+    match c_env.output() {
+      Ok(out) => {
+        check out.status == 0
+        check str_eq(out.stdout.as_slice(), "value_987")
+      }
+      Err(_) => { check false }
+    }
+
+    // 5. Working directory override (`cwd`)
+    let work = make_test_root("cwd")
+    defer { work.free() }
+    check mkdir_all(work.as_slice()).is_ok()
+    match canonicalize(work.as_slice()) {
+      Ok(canon_work) => {
+        let mut c_pwd = Command::new("/bin/pwd")
+        c_pwd.cwd(canon_work.as_slice())
+        match c_pwd.output() {
+          Ok(out) => {
+            check out.status == 0
+            check str_eq(str_trim(out.stdout.as_slice()), canon_work.as_slice())
+          }
+          Err(_) => { check false }
+        }
+        canon_work.free()
+      }
+      Err(_) => { check false }
+    }
+    check remove_dir_all(work.as_slice()).is_ok()
+
+    // 6. spawn() + try_wait() + kill() (SIGKILL) + wait() on `sleep 30`
+    let mut c_sleep = Command::new("/bin/sleep")
+    c_sleep.arg("30")
+    match c_sleep.spawn() {
+      Ok(ch0) => {
+        let mut child = ch0
+        check child.pid() > 0
+        match child.try_wait() {
+          Ok(opt) => { check opt.is_none() }
+          Err(_) => { check false }
+        }
+        check child.kill().is_ok()
+        match child.wait() {
+          Ok(code) => { check code == 128 + SIGKILL }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+
+    // 7. output_with_stdin empty & small round-trip through `/bin/cat`
+    let c_cat_empty = Command::new("/bin/cat")
+    match c_cat_empty.output_with_stdin("") {
+      Ok(out) => {
+        check out.status == 0
+        check out.stdout.len == 0
+        check out.stderr.len == 0
+      }
+      Err(_) => { check false }
+    }
+
+    let c_cat = Command::new("/bin/cat")
+    match c_cat.output_with_stdin("piped stdin ok\n") {
+      Ok(out) => {
+        check out.status == 0
+        check str_eq(out.stdout.as_slice(), "piped stdin ok\n")
+        check out.stderr.len == 0
+      }
+      Err(_) => { check false }
+    }
+
+    // 8. spawn_piped interactive write_stdin_all / close_stdin / read_stdout_all / read_stderr_all
+    let mut c_pipe = Command::new("/bin/sh")
+    c_pipe.arg("-c")
+    c_pipe.arg("read line; printf 'OUT:%s' \"$line\"; printf 'ERR:%s' \"$line\" >&2")
+    match c_pipe.spawn_piped() {
+      Ok(ch0) => {
+        let mut child = ch0
+        check child.write_stdin_all("ping\n").is_ok()
+        child.close_stdin()
+        child.close_stdin()  // idempotent
+        match child.read_stdout_all() {
+          Ok(so) => {
+            check str_eq(so.as_slice(), "OUT:ping")
+            so.free()
+          }
+          Err(_) => { check false }
+        }
+        match child.read_stderr_all() {
+          Ok(se) => {
+            check str_eq(se.as_slice(), "ERR:ping")
+            se.free()
+          }
+          Err(_) => { check false }
+        }
+        match child.wait() {
+          Ok(code) => { check code == 0 }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+
+    // 9. kill_signal(SIGTERM) + try_wait caching
+    let mut c_term = Command::new("/bin/sleep")
+    c_term.arg("30")
+    match c_term.spawn() {
+      Ok(ch0) => {
+        let mut child = ch0
+        check child.kill_signal(SIGTERM).is_ok()
+        match child.wait() {
+          Ok(code) => { check code == 128 + SIGTERM }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+  }
+}
+
+test "std/env args, env_set/get/remove, current_dir, temp_dir, current_exe, clocks, sleep_ms" {
+  provide { Fs, Env, Clock, Ffi, Alloc } {
+    // 1. args_count, args_get, args_all
+    let argc = args_count()
+    check argc >= 1
+    match args_get(0) {
+      Some(a0) => {
+        check a0.len() > 0
+        a0.free()
+      }
+      None => { check false }
+    }
+    check args_get(9999).is_none()
+    let all = args_all()
+    check all.len == argc
+    all.free()
+
+    // 2. env_set / env_get / env_remove
+    check env_set("FLINT_SELF_ENV_KEY", "flint_v1").is_ok()
+    match env_get("FLINT_SELF_ENV_KEY") {
+      Some(v) => {
+        check str_eq(v.as_slice(), "flint_v1")
+        v.free()
+      }
+      None => { check false }
+    }
+    check env_remove("FLINT_SELF_ENV_KEY").is_ok()
+    check env_get("FLINT_SELF_ENV_KEY").is_none()
+
+    // 3. current_dir, temp_dir, current_exe
+    match current_dir() {
+      Ok(cd) => {
+        check path_is_abs(cd.as_slice())
+        check is_dir(cd.as_slice())
+        cd.free()
+      }
+      Err(_) => { check false }
+    }
+    let td = temp_dir()
+    check td.len() > 0
+    check is_dir(td.as_slice())
+    td.free()
+
+    match current_exe() {
+      Ok(exe) => {
+        check path_is_abs(exe.as_slice())
+        check is_file(exe.as_slice())
+        exe.free()
+      }
+      Err(_) => { check false }
+    }
+
+    // 4. now_ms, monotonic_ns, sleep_ms
+    let wall = now_ms()
+    check wall > 1700000000000
+    let t0 = monotonic_ns()
+    sleep_ms(25)
+    let t1 = monotonic_ns()
+    check t1 > t0
+    check (t1 - t0) >= 20000000
+  }
+}

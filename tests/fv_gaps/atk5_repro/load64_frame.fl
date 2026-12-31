@@ -1,0 +1,21 @@
+fn f(inout a: Buf<u8>) -> u64
+  ensures result == 1
+{
+  if a.len < 8 { return 1 }
+  let x = a.load_u64_le(0)
+  a[0] = 7
+  let y = a.load_u64_le(0)
+  if x == y { 1 } else { 0 }
+} proof { omega }
+
+fn main() with { Fs } {
+  provide { Alloc } {
+  let mut a = Buf<u8>::new()
+  let mut i: u64 = 0
+  while i < 8 { a.push(0); i = i + 1 }
+  let r = f(inout a)
+  Fs.print_u64(r)
+  a.free()
+  }
+}
+

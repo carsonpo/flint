@@ -1,0 +1,13 @@
+fn find(xs: Slice<u8>, v: u8) -> Option<usize>
+  ensures match result {
+    Some(i) => i < xs.len && xs[i] == v,
+    None => forall k in 0..xs.len: xs[k] != v
+  }
+{
+  for i in 0..xs.len
+    invariant forall k in 0..i: xs[k] != v
+  {
+    if xs[i] == v { return Some(i) }
+  }
+  None
+} proof { omega }

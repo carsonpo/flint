@@ -1,0 +1,530 @@
+// std/compress/lz4_tests.fl — Comprehensive unit test suite for `std/compress/lz4.fl`.
+// Runs on ARM64, WASM32, and x86-64 (`flint test --target arm64|wasm32|x86_64-linux`).
+
+use "std/compress/lz4.fl"
+
+fn test_slice_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len {
+    return false
+  }
+  for i in 0..a.len {
+    if i >= b.len {
+      return false
+    }
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn fill_prng(inout b: Buf<u8>, n: usize, seed0: u64) with { Alloc } {
+  b.clear()
+  let mut x: u64 = seed0
+  for i in 0..n {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    b.push(((x >> 24) & 255) as u8)
+  }
+}
+
+fn make_pattern_repeat(inout b: Buf<u8>, period: usize, total: usize) with { Alloc } {
+  b.clear()
+  if period > 0 {
+    for i in 0..total {
+      let idx = i % period
+      let v: u8 = ((idx * 37 + 11) & 255) as u8
+      b.push(v)
+    }
+  }
+}
+
+test "xxh32 RFC reference vectors and streaming parity" {
+  // Known XXH32(seed=0) test vectors
+  check xxh32("", 0) == 0x02cc5d05
+  check xxh32("a", 0) == 0x550d7456
+  check xxh32("abc", 0) == 0x32d153ff
+  check xxh32("abcdefghijklmnopqrstuvwxyz", 0) == 0x63a14d5f
+
+  provide { Alloc } {
+    let mut data = BufU8::new()
+    fill_prng(inout data, 200, 0x123456789abcdef1)
+    let sl = data.as_slice()
+    let expected = xxh32(sl, 0)
+
+    // Streaming in uneven chunks (1, 3, 13, 16, 67, rest)
+    let mut st = xxh32_init(0)
+    xxh32_update(inout st, data.slice(0, 1))
+    xxh32_update(inout st, data.slice(1, 4))
+    xxh32_update(inout st, data.slice(4, 17))
+    xxh32_update(inout st, data.slice(17, 33))
+    xxh32_update(inout st, data.slice(33, 100))
+    xxh32_update(inout st, data.slice(100, 200))
+    check xxh32_finish(st) == expected
+
+    // Streaming short input (< 16 bytes)
+    let mut st2 = xxh32_init(0)
+    xxh32_update(inout st2, "a")
+    xxh32_update(inout st2, "bc")
+    check xxh32_finish(st2) == 0x32d153ff
+
+    data.free()
+  }
+}
+
+test "lz4_compress_bound edge cases" {
+  check lz4_compress_bound(0) == 16
+  check lz4_compress_bound(1) == 17
+  check lz4_compress_bound(255) == 272
+  check lz4_compress_bound(65536) == 65536 + 257 + 16
+  check lz4_compress_bound(LZ4_MAX_INPUT_SIZE) > LZ4_MAX_INPUT_SIZE
+  check lz4_compress_bound(LZ4_MAX_INPUT_SIZE + 1) == 0
+}
+
+test "raw block empty and tiny inputs (0..40 bytes)" {
+  provide { Alloc } {
+    let mut src = BufU8::new()
+    let mut comp = BufU8::new()
+    let mut dec = BufU8::zeros(128)
+
+    // Empty input -> canonical 1-byte [0x00] block
+    let empty_len = lz4_compress_block(src.as_slice(), inout comp)
+    check empty_len == 1
+    check comp.len > 0
+    if comp.len > 0 {
+      check comp[0] == 0
+    }
+    let r0 = lz4_decompress_block_checked(comp.slice(0, empty_len), inout dec)
+    check r0.ok
+    check r0.len == 0
+
+    // Empty slice "" also decodes cleanly to 0 bytes
+    let r_empty = lz4_decompress_block_checked("", inout dec)
+    check r_empty.ok
+    check r_empty.len == 0
+
+    // Tiny sizes 1..40
+    for sz in 1..41 {
+      fill_prng(inout src, sz, 0xdeadbeef00000001 + (sz as u64))
+      let clen = lz4_compress_block(src.as_slice(), inout comp)
+      check clen > 0
+      check clen <= lz4_compress_bound(sz)
+      let res = lz4_decompress_block_checked(comp.slice(0, clen), inout dec)
+      check res.ok
+      check res.len == sz
+      check test_slice_eq(dec.slice(0, res.len), src.as_slice())
+    }
+
+    src.free()
+    comp.free()
+    dec.free()
+  }
+}
+
+test "raw block incompressible random data and acceleration" {
+  provide { Alloc } {
+    let n: usize = 32768
+    let mut src = BufU8::new()
+    fill_prng(inout src, n, 0x9e3779b97f4a7c15)
+
+    let mut st = lz4_compress_state_new()
+    let mut comp = BufU8::zeros(lz4_compress_bound(n))
+    let mut dec = BufU8::zeros(n + 64)
+
+    let clen1 = lz4_compress_block_accel(src.as_slice(), inout comp, inout st, 1)
+    check clen1 > 0
+    check clen1 <= lz4_compress_bound(n)
+    let r1 = lz4_decompress_block_checked(comp.slice(0, clen1), inout dec)
+    check r1.ok
+    check r1.len == n
+    check test_slice_eq(dec.slice(0, n), src.as_slice())
+
+    let clen8 = lz4_compress_block_accel(src.as_slice(), inout comp, inout st, 8)
+    check clen8 > 0
+    let r8 = lz4_decompress_block_checked(comp.slice(0, clen8), inout dec)
+    check r8.ok
+    check r8.len == n
+    check test_slice_eq(dec.slice(0, n), src.as_slice())
+
+    lz4_compress_state_free(move st)
+    src.free()
+    comp.free()
+    dec.free()
+  }
+}
+
+test "raw block RLE and overlapping match offsets (1, 2, 3, 4, 7, 8, 15, 16, 32)" {
+  provide { Alloc } {
+    let mut src = BufU8::new()
+    let mut comp = BufU8::new()
+    let mut dec = BufU8::new()
+
+    // Test exact periods corresponding to overlap offsets 1, 2, 3, 4, 7, 8, 15, 16, 32
+    let mut periods = BufU64::new()
+    periods.push(1)
+    periods.push(2)
+    periods.push(3)
+    periods.push(4)
+    periods.push(7)
+    periods.push(8)
+    periods.push(15)
+    periods.push(16)
+    periods.push(32)
+
+    for pi in 0..periods.len {
+      let period = periods[pi] as usize
+      // Both short (64B) and long (4096B, triggering >270B multi-byte match len)
+      make_pattern_repeat(inout src, period, 64)
+      let c1 = lz4_compress_block(src.as_slice(), inout comp)
+      check c1 > 0
+      check c1 < 64
+      let d1 = lz4_decompress_block_grow(comp.slice(0, c1), inout dec, 65536)
+      check d1.ok
+      check d1.len == 64
+      check test_slice_eq(dec.as_slice(), src.as_slice())
+
+      make_pattern_repeat(inout src, period, 4096)
+      let c2 = lz4_compress_block(src.as_slice(), inout comp)
+      check c2 > 0
+      check c2 < 128
+      let d2 = lz4_decompress_block_grow(comp.slice(0, c2), inout dec, 65536)
+      check d2.ok
+      check d2.len == 4096
+      check test_slice_eq(dec.as_slice(), src.as_slice())
+    }
+
+    // Large 128 KiB all-zeros RLE
+    let mut zeros = BufU8::zeros(131072)
+    let cz = lz4_compress_block(zeros.as_slice(), inout comp)
+    check cz > 0
+    check cz < 600
+    let dz = lz4_decompress_block_grow(comp.slice(0, cz), inout dec, 262144)
+    check dz.ok
+    check dz.len == 131072
+    check test_slice_eq(dec.as_slice(), zeros.as_slice())
+
+    periods.free()
+    zeros.free()
+    src.free()
+    comp.free()
+    dec.free()
+  }
+}
+
+test "raw block long literals (>64B and >300B) and tight destination buffer" {
+  provide { Alloc } {
+    // Construct: 400 random bytes + repeated 64-byte match + 120 random bytes + repeated 64-byte match
+    let mut src = BufU8::new()
+    let mut rnd = BufU8::new()
+    fill_prng(inout rnd, 600, 0xabcdef1234567890)
+    src.extend_slice(rnd.slice(0, 400))
+    for i in 0..64 { src.push((b'A' + ((i % 26) as u8)) as u8) }
+    src.extend_slice(rnd.slice(400, 520))
+    for i in 0..64 { src.push((b'A' + ((i % 26) as u8)) as u8) }
+    src.extend_slice(rnd.slice(520, 600))
+
+    let mut comp = BufU8::new()
+    let clen = lz4_compress_block(src.as_slice(), inout comp)
+    check clen > 0
+    let mut dec = BufU8::new()
+    let dres = lz4_decompress_block_grow(comp.slice(0, clen), inout dec, 65536)
+    check dres.ok
+    check dres.len == src.len
+    check test_slice_eq(dec.as_slice(), src.as_slice())
+
+    // Tight destination buffer (< 96 bytes) on small compressible input
+    let mut tiny = BufU8::new()
+    make_pattern_repeat(inout tiny, 4, 80)
+    let mut st = lz4_compress_state_new()
+    let mut tight_ok = BufU8::zeros(40)
+    let rt1 = lz4_compress_block_exact(tiny.as_slice(), inout tight_ok, inout st, 1)
+    check rt1.ok
+    check rt1.len < 40
+    let d_tight = lz4_decompress_block_grow(tight_ok.slice(0, rt1.len), inout dec, 1024)
+    check d_tight.ok
+    check test_slice_eq(dec.as_slice(), tiny.as_slice())
+
+    // Tight destination overflow -> LZ4_ERR_DST_TOO_SMALL
+    let mut tight_fail = BufU8::zeros(4)
+    let rt2 = lz4_compress_block_exact(tiny.as_slice(), inout tight_fail, inout st, 1)
+    check !rt2.ok
+    check rt2.err == LZ4_ERR_DST_TOO_SMALL
+
+    lz4_compress_state_free(move st)
+    tight_ok.free()
+    tight_fail.free()
+    tiny.free()
+    rnd.free()
+    src.free()
+    comp.free()
+    dec.free()
+  }
+}
+
+test "raw block corrupt and truncated input rejection" {
+  provide { Alloc } {
+    let mut dst = BufU8::zeros(256)
+
+    // 1. Truncated literal length extension: [0xf0] (missing ext byte)
+    let mut b1 = BufU8::new()
+    b1.push(0xf0)
+    let r1 = lz4_decompress_block_checked(b1.as_slice(), inout dst)
+    check !r1.ok
+    check r1.err == LZ4_ERR_TRUNCATED
+
+    // 2. Truncated literal bytes: token 0x50 claims 5 literals, only 2 provided
+    let mut b2 = BufU8::new()
+    b2.push(0x50)
+    b2.push(b'a')
+    b2.push(b'b')
+    let r2 = lz4_decompress_block_checked(b2.as_slice(), inout dst)
+    check !r2.ok
+    check r2.err == LZ4_ERR_TRUNCATED
+
+    // 3. Truncated 1-byte offset after literals
+    let mut b3 = BufU8::new()
+    b3.push(0x10)
+    b3.push(b'a')
+    b3.push(0x01)
+    let r3 = lz4_decompress_block_checked(b3.as_slice(), inout dst)
+    check !r3.ok
+    check r3.err == LZ4_ERR_TRUNCATED
+
+    // 4. Zero offset (corrupt)
+    let mut b4 = BufU8::new()
+    b4.push(0x40)
+    b4.push(b'a')
+    b4.push(b'b')
+    b4.push(b'c')
+    b4.push(b'd')
+    b4.push(0x00)
+    b4.push(0x00)
+    b4.push(0x00)
+    let r4 = lz4_decompress_block_checked(b4.as_slice(), inout dst)
+    check !r4.ok
+    check r4.err == LZ4_ERR_CORRUPT
+
+    // 5. Out-of-bounds offset (offset=10 when only 4 bytes output)
+    let mut b5 = BufU8::new()
+    b5.push(0x40)
+    b5.push(b'a')
+    b5.push(b'b')
+    b5.push(b'c')
+    b5.push(b'd')
+    b5.push(0x0a)
+    b5.push(0x00)
+    b5.push(0x00)
+    let r5 = lz4_decompress_block_checked(b5.as_slice(), inout dst)
+    check !r5.ok
+    check r5.err == LZ4_ERR_CORRUPT
+
+    // 6. Block ending immediately after match (missing trailing literal sequence)
+    let mut b6 = BufU8::new()
+    b6.push(0x40)
+    b6.push(b'a')
+    b6.push(b'b')
+    b6.push(b'c')
+    b6.push(b'd')
+    b6.push(0x04)
+    b6.push(0x00)
+    let r6 = lz4_decompress_block_checked(b6.as_slice(), inout dst)
+    check !r6.ok
+    check r6.err == LZ4_ERR_TRUNCATED
+
+    // 7. Truncated match length extension
+    let mut b7 = BufU8::new()
+    b7.push(0x4f)
+    b7.push(b'a')
+    b7.push(b'b')
+    b7.push(b'c')
+    b7.push(b'd')
+    b7.push(0x04)
+    b7.push(0x00)
+    b7.push(0xff)
+    let r7 = lz4_decompress_block_checked(b7.as_slice(), inout dst)
+    check !r7.ok
+    check r7.err == LZ4_ERR_TRUNCATED
+
+    // 8. Destination too small
+    let mut tiny_dst = BufU8::zeros(2)
+    let mut b8 = BufU8::new()
+    b8.push(0x40)
+    b8.push(b'a')
+    b8.push(b'b')
+    b8.push(b'c')
+    b8.push(b'd')
+    let r8 = lz4_decompress_block_checked(b8.as_slice(), inout tiny_dst)
+    check !r8.ok
+    check r8.err == LZ4_ERR_DST_TOO_SMALL
+
+    b1.free()
+    b2.free()
+    b3.free()
+    b4.free()
+    b5.free()
+    b6.free()
+    b7.free()
+    b8.free()
+    tiny_dst.free()
+    dst.free()
+  }
+}
+
+test "LZ4 frame roundtrip: empty, multi-block 64K, incompressible fallback, options, skippable, concatenated" {
+  provide { Alloc } {
+    let mut frame = BufU8::new()
+    let mut dec = BufU8::new()
+
+    // 1. Empty frame
+    let fl0 = lz4_compress_frame("", inout frame)
+    check fl0 >= 11
+    let d0 = lz4_decompress_frame(frame.as_slice(), inout dec)
+    check d0.ok
+    check d0.len == 0
+
+    // 2. Large multi-block frame (220 KiB with 64 KiB block size => 4 blocks, mix of compressible & random)
+    let mut src = BufU8::new()
+    let mut part = BufU8::new()
+    make_pattern_repeat(inout part, 19, 70000)
+    src.extend_slice(part.as_slice())
+    fill_prng(inout part, 75000, 0xfeedfacecafebeef)
+    src.extend_slice(part.as_slice())
+    make_pattern_repeat(inout part, 7, 75000)
+    src.extend_slice(part.as_slice())
+
+    let mut st = lz4_compress_state_new()
+    let opts = Lz4FrameOptions {
+      block_size_id: LZ4F_BLOCK_64K,
+      content_size: true,
+      content_checksum: true,
+      block_checksum: true,
+      accel: 1,
+    }
+    let fl1 = lz4_compress_frame_with_options(src.as_slice(), inout frame, opts, inout st)
+    check fl1 > 0
+    let d1 = lz4_decompress_frame(frame.as_slice(), inout dec)
+    check d1.ok
+    check d1.len == src.len
+    check test_slice_eq(dec.as_slice(), src.as_slice())
+
+    // 3. Zero-Alloc `lz4_decompress_frame_slice` parity
+    let mut pre = BufU8::zeros(src.len + 64)
+    let d1s = lz4_decompress_frame_slice(frame.as_slice(), inout pre)
+    check d1s.ok
+    check d1s.len == src.len
+    check test_slice_eq(pre.slice(0, d1s.len), src.as_slice())
+
+    // 4. Without content_size and without content_checksum
+    let opts_min = Lz4FrameOptions {
+      block_size_id: LZ4F_BLOCK_256K,
+      content_size: false,
+      content_checksum: false,
+      block_checksum: false,
+      accel: 1,
+    }
+    let fl2 = lz4_compress_frame_with_options(src.as_slice(), inout frame, opts_min, inout st)
+    check fl2 > 0
+    let d2 = lz4_decompress_frame(frame.as_slice(), inout dec)
+    check d2.ok
+    check d2.len == src.len
+    check test_slice_eq(dec.as_slice(), src.as_slice())
+
+    // 5. Concatenated frames + skippable frame between them
+    let mut f_a = BufU8::new()
+    let mut f_b = BufU8::new()
+    let _ = lz4_compress_frame("hello flint lz4 frame! ", inout f_a)
+    let _ = lz4_compress_frame("concatenated second frame.", inout f_b)
+    let mut concat = BufU8::new()
+    concat.extend_slice(f_a.as_slice())
+    // Insert skippable frame (magic 0x184d2a53, length 4, payload "SKIP")
+    concat.push(0x53)
+    concat.push(0x2a)
+    concat.push(0x4d)
+    concat.push(0x18)
+    concat.push(0x04)
+    concat.push(0x00)
+    concat.push(0x00)
+    concat.push(0x00)
+    concat.extend_slice("SKIP")
+    concat.extend_slice(f_b.as_slice())
+    let dc = lz4_decompress_frame(concat.as_slice(), inout dec)
+    check dc.ok
+    check test_slice_eq(dec.as_slice(), "hello flint lz4 frame! concatenated second frame.")
+
+    lz4_compress_state_free(move st)
+    f_a.free()
+    f_b.free()
+    concat.free()
+    pre.free()
+    part.free()
+    src.free()
+    frame.free()
+    dec.free()
+  }
+}
+
+test "LZ4 frame corrupt headers, checksums, and cap enforcement" {
+  provide { Alloc } {
+    let mut frame = BufU8::new()
+    let mut dec = BufU8::new()
+    let mut st = lz4_compress_state_new()
+    let opts = Lz4FrameOptions {
+      block_size_id: LZ4F_BLOCK_64K,
+      content_size: true,
+      content_checksum: true,
+      block_checksum: true,
+      accel: 1,
+    }
+    let fl = lz4_compress_frame_with_options("The quick brown fox jumps over the lazy dog. The quick brown fox!", inout frame, opts, inout st)
+    check fl > 20
+
+    // 1. Bad magic
+    let mut bad = BufU8::new()
+    bad.extend_slice(frame.as_slice())
+    if bad.len > 0 {
+      bad[0] = bad[0] ^ 0xff
+    }
+    let r_magic = lz4_decompress_frame(bad.as_slice(), inout dec)
+    check !r_magic.ok
+    check r_magic.err == LZ4_ERR_BAD_MAGIC
+
+    // 2. Corrupted header checksum (byte 14 for FLG+BD+8B content_size)
+    bad.clear()
+    bad.extend_slice(frame.as_slice())
+    if bad.len > 14 {
+      bad[14] = bad[14] ^ 0x01
+    }
+    let r_hc = lz4_decompress_frame(bad.as_slice(), inout dec)
+    check !r_hc.ok
+    check r_hc.err == LZ4_ERR_HEADER_CHECKSUM
+
+    // 3. Corrupted content checksum (last byte)
+    bad.clear()
+    bad.extend_slice(frame.as_slice())
+    if bad.len > 0 {
+      let last = bad.len - 1
+      if last < bad.len {
+        bad[last] = bad[last] ^ 0x01
+      }
+    }
+    let r_cc = lz4_decompress_frame(bad.as_slice(), inout dec)
+    check !r_cc.ok
+    check r_cc.err == LZ4_ERR_CONTENT_CHECKSUM
+
+    // 4. Truncated frame
+    let r_trunc = lz4_decompress_frame(frame.slice(0, fl - 2), inout dec)
+    check !r_trunc.ok
+    check r_trunc.err == LZ4_ERR_TRUNCATED
+
+    // 5. max_out cap enforcement
+    let r_cap = lz4_decompress_frame_into(frame.as_slice(), inout dec, 10)
+    check !r_cap.ok
+    check r_cap.err == LZ4_ERR_DST_TOO_SMALL
+
+    lz4_compress_state_free(move st)
+    bad.free()
+    frame.free()
+    dec.free()
+  }
+}

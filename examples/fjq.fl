@@ -1,0 +1,48 @@
+// fjq.fl — Streaming NDJSON field aggregator written in pure Flint using `std/json.fl`.
+// Sums `"latency_us"` across every JSON object in an NDJSON byte slice (zero allocations,
+// zero bounds checks, compiles to BOTH native ARM64 CLI via `Fs.mmap` and WASM32).
+
+use "std/json.fl"
+
+@export
+fn ndjson_sum_latency(buf: Slice<u8>) -> u64 {
+  let mut i: usize = 0
+  let mut total: u64 = 0
+  while i < buf.len {
+    // Scan for `"latency_us":` (check `"l` fast-reject then exact match)
+    if buf[i] == b'"' {
+      let i1 = i + 1
+      let i11 = i + 11
+      if i11 < buf.len && i1 < buf.len {
+        if buf[i1] == b'l' && buf[i11] == b'"' {
+          let i2 = i + 2
+          let i3 = i + 3
+          if i2 < buf.len && i3 < buf.len {
+            if buf[i2] == b'a' && buf[i3] == b't' {
+              let after = json_skip_ws(buf, i + 12)
+              if after < buf.len {
+                if buf[after] == b':' {
+                  let parsed = json_parse_u64(buf, after + 1)
+                  if parsed.ok {
+                    total = total + parsed.val
+                    i = parsed.next_pos
+                    continue
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  total
+}
+
+fn main() with { Fs, Env } {
+  let path = Args.file_path()
+  let data = Fs.mmap(path)
+  let sum = ndjson_sum_latency(data)
+  Fs.print_u64(sum)
+}

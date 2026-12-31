@@ -1,0 +1,164 @@
+// std/math_tests.fl — Accuracy and edge-case verification for `std/math.fl` (`0` Unsafe).
+// Verifies hardware float rounding + transcendental functions (< 2 ULPs) on ARM64, WASM32, and x86-64.
+
+use "std/math.fl"
+
+fn ulp_diff(a: f64, b: f64) -> u64 {
+  let ba = f64_to_bits(a)
+  let bb = f64_to_bits(b)
+  // Handle signed zero equality (+0.0 == -0.0)
+  if a == 0.0 && b == 0.0 {
+    return 0
+  }
+  let sa = ba >> 63
+  let sb = bb >> 63
+  if sa == sb {
+    if ba >= bb { ba - bb } else { bb - ba }
+  } else {
+    (ba & 0x7FFFFFFFFFFFFFFF) + (bb & 0x7FFFFFFFFFFFFFFF)
+  }
+}
+
+fn check_ulps(got: f64, expected: f64, max_ulps: u64) -> bool {
+  ulp_diff(got, expected) <= max_ulps
+}
+
+test "native hardware float rounding (f64 & f32)" {
+  // Positive values
+  check floor(2.7) == 2.0
+  check ceil(2.3) == 3.0
+  check trunc(2.9) == 2.0
+  check round(2.4) == 2.0
+  check round(2.6) == 3.0
+  // IEEE-754 ties-to-even
+  check round(2.5) == 2.0
+  check round(3.5) == 4.0
+  check round(-2.5) == -2.0
+  check round(-3.5) == -4.0
+  // Negative values
+  check floor(-2.3) == -3.0
+  check ceil(-2.7) == -2.0
+  check trunc(-2.9) == -2.0
+  // Zero and exact integers
+  check floor(0.0) == 0.0
+  check ceil(0.0) == 0.0
+  check round(0.0) == 0.0
+  check trunc(0.0) == 0.0
+  check floor(-5.0) == -5.0
+  check ceil(5.0) == 5.0
+  // Method syntax + f32
+  let x32: f32 = -3.25f32
+  check floor(x32) == -4.0f32
+  check ceil(x32) == -3.0f32
+  check trunc(x32) == -3.0f32
+  check round(3.5f32) == 4.0f32
+  check x32.abs() == 3.25f32
+  check (9.0f32).sqrt() == 3.0f32
+  check (2.75).floor() == 2.0
+  check (2.25).ceil() == 3.0
+  check (-2.75).trunc() == -2.0
+}
+
+test "trig functions sin/cos/tan (< 2 ULPs)" {
+  check sin(0.0) == 0.0
+  check cos(0.0) == 1.0
+  check tan(0.0) == 0.0
+
+  // Reference values computed in IEEE-754 exact f64
+  check check_ulps(sin(0.5), 0.479425538604203, 2)
+  check check_ulps(sin(1.0), 0.8414709848078965, 2)
+  check check_ulps(sin(2.5), 0.5984721441039565, 2)
+  check check_ulps(sin(-1.2345), -0.9439833239445111, 2)
+  check check_ulps(sin(100.0), -0.5063656411097588, 2)
+  check check_ulps(sin(10000.0), -0.30561438888825215, 2)
+
+  check check_ulps(cos(0.5), 0.8775825618903728, 2)
+  check check_ulps(cos(1.0), 0.5403023058681398, 2)
+  check check_ulps(cos(2.5), -0.8011436155469337, 2)
+  check check_ulps(cos(PI), -1.0, 2)
+  check check_ulps(cos(100.0), 0.8623188722876839, 2)
+  check check_ulps(cos(10000.0), -0.9521553682590148, 2)
+
+  check check_ulps(tan(0.5), 0.5463024898437905, 2)
+  check check_ulps(tan(1.0), 1.5574077246549023, 2)
+  check check_ulps(tan(-0.7), -0.8422883804630794, 2)
+  check check_ulps(tan(2.0), -2.185039863261519, 2)
+  // Pythagorean identity
+  let s = sin(1.7)
+  let c = cos(1.7)
+  check check_ulps(s * s + c * c, 1.0, 2)
+}
+
+test "inverse trig atan/atan2/asin/acos (< 2 ULPs)" {
+  check atan(0.0) == 0.0
+  check check_ulps(atan(0.25), 0.24497866312686414, 2)
+  check check_ulps(atan(1.0), FRAC_PI_4, 2)
+  check check_ulps(atan(3.5), 1.2924966677897853, 2)
+  check check_ulps(atan(-10.0), -1.4711276743037347, 2)
+
+  check check_ulps(atan2(1.0, 1.0), FRAC_PI_4, 2)
+  check check_ulps(atan2(1.0, -1.0), 3.0 * FRAC_PI_4, 2)
+  check check_ulps(atan2(-1.0, -1.0), -3.0 * FRAC_PI_4, 2)
+  check check_ulps(atan2(-1.0, 1.0), -FRAC_PI_4, 2)
+  check check_ulps(atan2(1.0, 0.0), FRAC_PI_2, 2)
+  check check_ulps(atan2(-1.0, 0.0), -FRAC_PI_2, 2)
+  check check_ulps(atan2(0.0, -1.0), PI, 2)
+
+  check asin(0.0) == 0.0
+  check check_ulps(asin(0.5), 0.5235987755982989, 2)
+  check check_ulps(asin(-0.85), -1.015985293814825, 2)
+  check check_ulps(asin(1.0), FRAC_PI_2, 2)
+
+  check acos(1.0) == 0.0
+  check check_ulps(acos(0.5), 1.0471975511965979, 2)
+  check check_ulps(acos(0.0), FRAC_PI_2, 2)
+  check check_ulps(acos(-0.85), 2.5867816206097216, 2)
+  check check_ulps(acos(-1.0), PI, 2)
+}
+
+test "exp/exp2/ln/log2/log10/pow/hypot/clamp/lerp (< 2 ULPs)" {
+  check exp(0.0) == 1.0
+  check check_ulps(exp(1.0), E, 2)
+  check check_ulps(exp(-1.0), 0.36787944117144233, 2)
+  check check_ulps(exp(10.0), 22026.465794806718, 2)
+  check check_ulps(exp(-20.0), 2.061153622438558e-9, 2)
+
+  check exp2(0.0) == 1.0
+  check exp2(10.0) == 1024.0
+  check exp2(-4.0) == 0.0625
+  check check_ulps(exp2(0.5), SQRT_2, 2)
+  check check_ulps(exp2(3.7), 12.99603834169977, 2)
+
+  check ln(1.0) == 0.0
+  check check_ulps(ln(E), 1.0, 2)
+  check check_ulps(ln(2.0), LN_2, 2)
+  check check_ulps(ln(10.0), LN_10, 2)
+  check check_ulps(ln(1.0001), 9.999500033329732e-5, 2)
+  check check_ulps(ln(1000.0), 6.907755278982137, 2)
+  check check_ulps(ln(1e-100), -230.25850929940458, 2)
+
+  check log2(1.0) == 0.0
+  check log2(1024.0) == 10.0
+  check log2(0.125) == -3.0
+  check check_ulps(log2(3.0), 1.584962500721156, 2)
+
+  check log10(1.0) == 0.0
+  check check_ulps(log10(10.0), 1.0, 2)
+  check check_ulps(log10(1000.0), 3.0, 2)
+  check check_ulps(log10(2.0), 0.3010299956639812, 2)
+
+  check pow(2.0, 10.0) == 1024.0
+  check pow(-2.0, 3.0) == -8.0
+  check pow(-2.0, 4.0) == 16.0
+  check check_ulps(pow(3.0, 4.5), 140.29611541307906, 2)
+  check check_ulps(pow(1.05, 50.0), 11.4673997857537, 2)
+
+  check check_ulps(hypot(3.0, 4.0), 5.0, 1)
+  check check_ulps(hypot(3e200, 4e200), 5e200, 2)
+  check check_ulps(hypot(3e-200, 4e-200), 5e-200, 2)
+
+  check clamp_f64(-5.0, 0.0, 10.0) == 0.0
+  check clamp_f64(5.0, 0.0, 10.0) == 5.0
+  check clamp_f64(25.0, 0.0, 10.0) == 10.0
+  check lerp(10.0, 20.0, 0.25) == 12.5
+}

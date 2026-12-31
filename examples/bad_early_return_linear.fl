@@ -1,0 +1,13 @@
+// Negative control: early `return` while a `linear struct` is live MUST fail with F222!
+
+linear struct GpuBuf {
+  handle: u64,
+}
+
+fn leak_early(cond: bool) {
+  let b = GpuBuf { handle: 11 }
+  if cond {
+    return
+  }
+  consume(move b)
+}

@@ -1,0 +1,80 @@
+// The home page: what Flint is, one program, how fast it is, what the compiler finds, and the docs.
+
+component HomeHead(title: string, words: string)
+  column gap=8 max-width=680
+    h2 title margin=0 font-size=24 line-height=1.25 font-weight=600 letter-spacing=-0.3 text-wrap=balance
+      phone font-size=21
+    text words font-size=16 line-height=1.6 color=dim
+
+component HomeLink(href: string, words: string)
+  link href=href text-decoration=none display=inline-flex align-items=center gap=5 font-size=14.5 font-weight=500 color=accent
+    hover text-decoration=underline
+    text words
+    icon "arrow-right" size=14
+
+component HomePage(samples: Sample[])
+  let dot = samples.find(s => s.name == "dot")
+  let find = samples.find(s => s.name == "find")
+  column gap=72 width=100% class="home-page"
+    phone gap=52
+
+    column gap=20
+      h1 "A systems language that builds in milliseconds" margin=0 font-size=44 line-height=1.12 font-weight=650 letter-spacing=-1.1 max-width=680 text-wrap=balance
+        phone font-size=32 letter-spacing=-0.6
+      text "Flint compiles to ARM64, x86-64 and WebAssembly. The compiler finds memory errors before the program runs. It has no garbage collector and no lifetime annotations." font-size=18 line-height=1.6 color=dim max-width=640
+        phone font-size=16.5
+      row gap=20 row-gap=12 align-items=center flex-wrap=wrap
+        link "Get started" href="/getting-started" text-decoration=none padding="10px 18px" border-radius=11 font-size=15 font-weight=650 color="#ffffff" background="#c2410c"
+          hover opacity=0.86
+        HomeLink href="/language" words="Read the language guide"
+      text font-size=14 color=dim
+        text "Version 0.1. Before you start a project, read the "
+        link "known limits" href="/limits" color=fg
+        text "."
+
+    column gap=24
+      HomeHead title="Write one kernel and call it from your language" words="This file is the source for the Python module, the WebAssembly module and the C library. The compiler proves each index, so the loop has no hidden checks."
+      row gap=28 align-items=flex-start
+        tablet flex-direction=column align-items=stretch
+        phone flex-direction=column align-items=stretch
+        view flex=1 min-width=0
+          if dot
+            CodeFrame code=dot.code lang="flint" title="dot.fl"
+        view flex=1 min-width=0
+          EmitFigure
+
+    column gap=24
+      HomeHead title="Change one function in 100,000 lines. Build again in 40 ms." words="The compiler builds only the file that changed, then puts the new code in the program. A full build of the same program takes 0.5 seconds."
+      ScaleFigure
+      HomeLink href="/benchmarks/a-large-program" words="See how we measure this"
+
+    column gap=24
+      HomeHead title="Small programs build in milliseconds" words="Flint makes machine code directly. It does not use LLVM or an external linker."
+      BuildFigure blood=false
+      HomeLink href="/benchmarks" words="See all measurements"
+
+    column gap=24
+      HomeHead title="Run time" words="Flint is faster than C in six of these nine tests. It is equal in one, and slower in two."
+      RunFigure
+      HomeLink href="/benchmarks/read-the-results-correctly" words="Read the results correctly"
+
+    column gap=24
+      HomeHead title="The compiler finds memory errors" words="These four programs do not build. The second block is the output of the compiler."
+      view max-width=760
+        ErrorFigure samples=samples
+      HomeLink href="/errors" words="See all error codes"
+
+    if find
+      column gap=24
+        HomeHead title="Prove what a function does" words="State the result that you need. The compiler proves it for all inputs, or the program does not build. The proof has no cost at run time."
+        view max-width=760
+          CodeFrame code=find.code lang="flint" title="find.fl"
+        text "The same method proves file checks, a tokenizer check, an eBPF verifier and a ring all-reduce for up to 1,000,000 GPUs. A second program, with no code from the compiler, examines each proof again." font-size=15 line-height=1.6 color=dim max-width=680
+        row gap=20 row-gap=8 flex-wrap=wrap
+          HomeLink href="/verified" words="See what is proven"
+          HomeLink href="/verification" words="Learn to write a proof"
+
+    column gap=24
+      HomeHead title="One source, all vector widths" words="The type f32xN has 4, 8 or 16 lanes. The compiler selects the number for the target."
+      LanesFigure
+      HomeLink href="/simd" words="Learn SIMD"

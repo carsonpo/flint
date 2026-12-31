@@ -1,0 +1,4 @@
+fn f(a: u8) -> u8
+  ensures result > a
+{ a + 1 } proof { omega }
+fn main() with { Fs } { Fs.print_u64(f(255) as u64) }

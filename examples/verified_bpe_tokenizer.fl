@@ -1,0 +1,696 @@
+// examples/verified_bpe_tokenizer.fl
+// Formally verified BPE Tokenizer Output Certificate & Lossless Decoder.
+// Zero `sorry`, zero `Unsafe`, zero `@trusted`, 100% checked by strict `flint-check-proof --source`.
+//
+// What IS formally proven (machine-checked by Flint + standalone `flint-check-proof --source`):
+//   1. `bpe_verify_vocab` (one-time setup check, sound + complete): returns 1 iff every token ID
+//      `id in 0..tok_off.len` has an in-bounds, overflow-free slice `tok_off[id] + tok_len[id] <= vocab_bytes.len`.
+//      Allows empty/unused ID slots (`tok_len[id] == 0`) for real-world vocabularies with ID gaps
+//      such as OpenAI `cl100k_base` (`100256`, `100261..100275`).
+//   2. `bpe_verify_no_special` (sound + complete): uses a per-ID special-token flag table
+//      `is_special[id] != 0` supporting special tokens at ANY ID (low IDs like `0=<|bos|>`, `1=<|eos|>`
+//      or scattered high IDs like cl100k `100257..100260`, `100276`). Returns 1 iff every token ID
+//      is `< vocab_size` and, whenever `allow_special == 0`, `is_special[toks[i]] == 0`.
+//   3. `bpe_verify_spans` + `bpe_verify_encoding` (O(toks.len + input.len) hot path, sound + complete):
+//      assuming the one-time `bpe_verify_vocab` invariant (no per-call vocab scan!), returns 1 iff
+//      `bpe_verify_no_special == 1`, every USED token is non-empty (`tok_len[toks[i]] >= 1`, rejecting
+//      unused gap IDs), `span_off` is an exact gap-free & overlap-free partition of `0..input.len`
+//      (`span_off[0] == 0`, `span_off[i + 1] == span_off[i] + tok_len[toks[i]]`, `span_off[toks.len] == input.len`),
+//      and every token's vocabulary bytes match `input` byte-for-byte.
+//   4. `bpe_decode_verified` + `bpe_certified_decode_equals_input` + `bpe_verify_and_decode`
+//      (+ `bpe_verify_and_decode_with_vocab` convenience wrapper):
+//      blind streaming decoder (takes no `input`) + inductive lossless round-trip theorem proving
+//      that for any certified encoding, `forall p in 0..input.len: out[p] == input[p]` (`decode(encode(x)) == x`).
+//
+// What is NOT formally proven:
+//   - Does NOT prove that BPE merge-rank priority / tie-breaking in the untrusted encoder matches
+//     OpenAI `tiktoken` or HuggingFace `tokenizers` (canonical merge order remains differential-tested).
+//   - Does NOT prove UTF-8 validity of decoded output (operates over arbitrary lossless byte streams).
+
+// ============================================================================
+// 1. One-Time Vocab Well-Formedness Verifier (Sound + Complete, allows gap IDs)
+// ============================================================================
+
+// Allows empty/unused IDs (`tok_len[id] == 0`, e.g. cl100k gaps 100256, 100261..100275)
+// while proving every vocab entry slice `[tok_off[id], tok_off[id] + tok_len[id])` is in-bounds & overflow-free.
+pub fn bpe_verify_vocab(tok_off: Slice<usize>, tok_len: Slice<usize>, vocab_bytes: Slice<u8>) -> u64
+  requires tok_off.len == tok_len.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall id in 0..tok_off.len: tok_off[id] + tok_len[id] <= vocab_bytes.len)
+  ensures (forall id in 0..tok_off.len: tok_off[id] + tok_len[id] <= vocab_bytes.len) => (result == 1)
+{
+  let mut id: usize = 0
+  while id < tok_off.len && id < tok_len.len
+    invariant id <= tok_off.len && tok_off.len == tok_len.len
+    invariant forall k in 0..id: tok_off[k] + tok_len[k] <= vocab_bytes.len
+    decreases tok_off.len - id
+  {
+    let off = tok_off[id]
+    let len = tok_len[id]
+    if off > vocab_bytes.len || len > vocab_bytes.len - off { return 0 }
+    id = id + 1
+  }
+  1
+} proof { omega }
+
+// ============================================================================
+// 2. Per-ID Special-Token Non-Injection Verifier (Sound + Complete)
+// ============================================================================
+
+// Congruence helper extending per-ID special-token safety from `0..i` to `0..(i + 1)`.
+lemma bpe_extend_no_special(
+  i: usize, toks: Slice<u32>, vocab_size: usize, is_special: Slice<u8>, allow_special: u64
+)
+  requires i < toks.len && is_special.len == vocab_size
+  requires (allow_special == 0) => (forall k in 0..i: is_special[toks[k]] == 0)
+  requires (allow_special == 0) => (is_special[toks[i]] == 0)
+  ensures forall k in 0..(i + 1): (allow_special == 0) => (is_special[toks[k]] == 0)
+{
+  intro k
+  by_cases k < i { omega } else {
+    assert k == i && toks[k] == toks[i] && is_special[toks[k]] == is_special[toks[i]]
+    omega
+  }
+}
+
+// Per-ID special-token policy checker: `is_special[id] != 0` marks special tokens at ANY ID
+// (e.g. low IDs `0=<|bos|>`, `1=<|eos|>` AND scattered high IDs `100257..100260`, `100276`).
+pub fn bpe_verify_no_special(
+  toks: Slice<u32>, vocab_size: usize, is_special: Slice<u8>, allow_special: u64
+) -> u64
+  requires is_special.len == vocab_size
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    (forall i in 0..toks.len: toks[i] < vocab_size)
+    && ((allow_special == 0) => (forall i in 0..toks.len: is_special[toks[i]] == 0))
+  )
+  ensures (
+    (forall i in 0..toks.len: toks[i] < vocab_size)
+    && ((allow_special == 0) => (forall i in 0..toks.len: is_special[toks[i]] == 0))
+  ) => (result == 1)
+{
+  let mut i: usize = 0
+  while i < toks.len
+    invariant i <= toks.len && is_special.len == vocab_size
+    invariant forall k in 0..i: toks[k] < vocab_size
+    invariant (allow_special == 0) => (forall k in 0..i: is_special[toks[k]] == 0)
+    decreases toks.len - i
+  {
+    let tid = toks[i] as usize
+    if allow_special == 0 {
+      if tid >= is_special.len || is_special[tid] != 0 { return 0 }
+    } else {
+      if tid >= vocab_size { return 0 }
+    }
+    use_lemma bpe_extend_no_special(i, toks, vocab_size, is_special, allow_special)
+    i = i + 1
+  }
+  1
+} proof { omega }
+
+// ============================================================================
+// 3. Contiguous Span Coverage & Byte-Level Certificate (O(toks + input), Sound + Complete)
+// ============================================================================
+
+// Inductive monotonicity lemma: contiguous non-negative token spans satisfy `span_off[i] <= span_off[i + d]`.
+pub theorem bpe_span_monotone(
+  d: usize, i: usize, toks: Slice<u32>, span_off: Slice<usize>, tok_len: Slice<usize>
+)
+  requires i + d <= toks.len && span_off.len == toks.len + 1
+  requires forall k in 0..toks.len: span_off[k + 1] == span_off[k] + tok_len[toks[k]]
+  ensures span_off[i] <= span_off[i + d]
+{
+  induction d { omega } step { omega }
+}
+
+// Congruence helper extending used-token non-emptiness and contiguous span coverage from `0..i` to `0..(i + 1)`.
+lemma bpe_extend_span(
+  i: usize, input_len: usize, toks: Slice<u32>, span_off: Slice<usize>, tok_len: Slice<usize>
+)
+  requires i < toks.len && span_off.len == toks.len + 1
+  requires forall k in 0..i: tok_len[toks[k]] >= 1 && span_off[k + 1] == span_off[k] + tok_len[toks[k]] && span_off[k + 1] <= input_len
+  requires tok_len[toks[i]] >= 1 && span_off[i + 1] == span_off[i] + tok_len[toks[i]] && span_off[i + 1] <= input_len
+  ensures forall k in 0..(i + 1): tok_len[toks[k]] >= 1 && span_off[k + 1] == span_off[k] + tok_len[toks[k]] && span_off[k + 1] <= input_len
+{
+  intro k
+  by_cases k < i { omega } else {
+    assert k == i && toks[k] == toks[i] && tok_len[toks[k]] == tok_len[toks[i]] && span_off[k] == span_off[i] && span_off[k + 1] == span_off[i + 1]
+    omega
+  }
+}
+
+// Verifies gap-free, overlap-free partition of `0..input_len` AND requires every USED token
+// `toks[i]` to be non-empty (`tok_len[toks[i]] >= 1`), rejecting unused empty vocab gap IDs.
+pub fn bpe_verify_spans(
+  input_len: usize, toks: Slice<u32>, span_off: Slice<usize>, tok_len: Slice<usize>
+) -> u64
+  requires span_off.len == toks.len + 1
+  requires forall i in 0..toks.len: toks[i] < tok_len.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    span_off[0] == 0 && span_off[toks.len] == input_len
+    && (forall i in 0..toks.len: tok_len[toks[i]] >= 1 && span_off[i + 1] == span_off[i] + tok_len[toks[i]] && span_off[i + 1] <= input_len)
+  )
+  ensures (
+    span_off[0] == 0 && span_off[toks.len] == input_len
+    && (forall i in 0..toks.len: tok_len[toks[i]] >= 1 && span_off[i + 1] == span_off[i] + tok_len[toks[i]] && span_off[i + 1] <= input_len)
+  ) => (result == 1)
+{
+  if span_off[0] != 0 { return 0 }
+  let mut i: usize = 0
+  while i < toks.len
+    invariant i <= toks.len && span_off.len == toks.len + 1 && span_off[0] == 0 && span_off[i] <= input_len
+    invariant forall k in 0..toks.len: toks[k] < tok_len.len
+    invariant forall k in 0..i: tok_len[toks[k]] >= 1 && span_off[k + 1] == span_off[k] + tok_len[toks[k]] && span_off[k + 1] <= input_len
+    decreases toks.len - i
+  {
+    let tid = toks[i] as usize
+    let tlen = tok_len[tid]
+    let cur = span_off[i]
+    let nxt = span_off[i + 1]
+    if tlen < 1 { return 0 }
+    if tlen > input_len - cur || nxt != cur + tlen { return 0 }
+    use_lemma bpe_extend_span(i, input_len, toks, span_off, tok_len)
+    i = i + 1
+  }
+  if span_off[toks.len] != input_len { return 0 }
+  1
+} proof { omega }
+
+// Congruence helper extending per-token byte equality from `0..i` to `0..(i + 1)`.
+lemma bpe_extend_tok_bytes(
+  i: usize, toks: Slice<u32>, span_off: Slice<usize>,
+  tok_off: Slice<usize>, tok_len: Slice<usize>,
+  vocab_bytes: Slice<u8>, input: Slice<u8>
+)
+  requires i < toks.len
+  requires forall a in 0..i: forall j in 0..tok_len[toks[a]]: vocab_bytes[tok_off[toks[a]] + j] == input[span_off[a] + j]
+  requires forall j in 0..tok_len[toks[i]]: vocab_bytes[tok_off[toks[i]] + j] == input[span_off[i] + j]
+  ensures forall a in 0..(i + 1): forall j in 0..tok_len[toks[a]]: vocab_bytes[tok_off[toks[a]] + j] == input[span_off[a] + j]
+{
+  intro a
+  intro j
+  by_cases a < i { omega } else {
+    assert a == i && toks[a] == toks[i] && tok_off[toks[a]] == tok_off[toks[i]] && tok_len[toks[a]] == tok_len[toks[i]] && span_off[a] == span_off[i]
+    omega
+  }
+}
+
+// Verifies byte-for-byte equality for a single token slice `vocab_bytes[v_off..v_off+len] == input[in_off..in_off+len]`.
+fn bpe_verify_token_bytes(
+  input: Slice<u8>, vocab_bytes: Buf<u8>,
+  in_off: usize, v_off: usize, len: usize
+) -> u64
+  requires in_off + len <= input.len && v_off + len <= vocab_bytes.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall j in 0..len: vocab_bytes[v_off + j] == input[in_off + j])
+  ensures (forall j in 0..len: vocab_bytes[v_off + j] == input[in_off + j]) => (result == 1)
+{
+  let mut j: usize = 0
+  while j < len
+    invariant j <= len && in_off + len <= input.len && v_off + len <= vocab_bytes.len
+    invariant forall k in 0..j: vocab_bytes[v_off + k] == input[in_off + k]
+    decreases len - j
+  {
+    let vi = v_off + j
+    let ii = in_off + j
+    if vocab_bytes[vi] != input[ii] { return 0 }
+    j = j + 1
+  }
+  1
+} proof { omega }
+
+// Verifies every byte of every token in `toks` matches its corresponding span in `input`.
+fn bpe_verify_all_token_bytes(
+  input: Slice<u8>, toks: Slice<u32>, span_off: Slice<usize>,
+  tok_off: Buf<usize>, tok_len: Buf<usize>, vocab_bytes: Buf<u8>
+) -> u64
+  requires tok_off.len == tok_len.len && span_off.len == toks.len + 1
+  requires forall i in 0..toks.len: toks[i] < tok_off.len && tok_off[toks[i]] + tok_len[toks[i]] <= vocab_bytes.len && span_off[i] + tok_len[toks[i]] <= input.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall i in 0..toks.len: forall j in 0..tok_len[toks[i]]: vocab_bytes[tok_off[toks[i]] + j] == input[span_off[i] + j])
+  ensures (forall i in 0..toks.len: forall j in 0..tok_len[toks[i]]: vocab_bytes[tok_off[toks[i]] + j] == input[span_off[i] + j]) => (result == 1)
+{
+  let mut i: usize = 0
+  while i < toks.len
+    invariant i <= toks.len && tok_off.len == tok_len.len && span_off.len == toks.len + 1
+    invariant forall k in 0..toks.len: toks[k] < tok_off.len && tok_off[toks[k]] + tok_len[toks[k]] <= vocab_bytes.len && span_off[k] + tok_len[toks[k]] <= input.len
+    invariant forall a in 0..i: forall j in 0..tok_len[toks[a]]: vocab_bytes[tok_off[toks[a]] + j] == input[span_off[a] + j]
+    decreases toks.len - i
+  {
+    let tid = toks[i] as usize
+    assert tid < tok_off.len
+    if bpe_verify_token_bytes(input, vocab_bytes, span_off[i], tok_off[tid], tok_len[tid]) == 0 {
+      return 0
+    }
+    use_lemma bpe_extend_tok_bytes(i, toks, span_off, tok_off, tok_len, vocab_bytes, input)
+    i = i + 1
+  }
+  1
+} proof { omega }
+
+// O(toks.len + input.len) hot-path BPE output certificate verifier (11 GPRs <= 12).
+// Requires the one-time `bpe_verify_vocab` invariant (zero per-call vocab scan!).
+// Sound + complete: returns 1 iff no forbidden special tokens appear, every used token is non-empty,
+// `span_off` is an exact gap-free/overlap-free partition of `0..input.len`, and every token matches `input`.
+pub fn bpe_verify_encoding(
+  input: Slice<u8>, toks: Slice<u32>, span_off: Slice<usize>,
+  tok_off: Buf<usize>, tok_len: Buf<usize>, vocab_bytes: Buf<u8>,
+  is_special: Buf<u8>, allow_special: u64
+) -> u64
+  requires tok_off.len == tok_len.len && is_special.len == tok_off.len && span_off.len == toks.len + 1
+  requires forall id in 0..tok_off.len: tok_off[id] + tok_len[id] <= vocab_bytes.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    (forall i in 0..toks.len: toks[i] < tok_off.len)
+    && ((allow_special == 0) => (forall i in 0..toks.len: is_special[toks[i]] == 0))
+    && span_off[0] == 0 && span_off[toks.len] == input.len
+    && (forall i in 0..toks.len: tok_len[toks[i]] >= 1 && span_off[i + 1] == span_off[i] + tok_len[toks[i]] && span_off[i + 1] <= input.len)
+    && (forall i in 0..toks.len: forall j in 0..tok_len[toks[i]]: vocab_bytes[tok_off[toks[i]] + j] == input[span_off[i] + j])
+  )
+  ensures (
+    (forall i in 0..toks.len: toks[i] < tok_off.len)
+    && ((allow_special == 0) => (forall i in 0..toks.len: is_special[toks[i]] == 0))
+    && span_off[0] == 0 && span_off[toks.len] == input.len
+    && (forall i in 0..toks.len: tok_len[toks[i]] >= 1 && span_off[i + 1] == span_off[i] + tok_len[toks[i]] && span_off[i + 1] <= input.len)
+    && (forall i in 0..toks.len: forall j in 0..tok_len[toks[i]]: vocab_bytes[tok_off[toks[i]] + j] == input[span_off[i] + j])
+  ) => (result == 1)
+{
+  if bpe_verify_no_special(toks, tok_off.len, is_special.as_slice(), allow_special) == 0 { return 0 }
+  if bpe_verify_spans(input.len, toks, span_off, tok_len.as_slice()) == 0 { return 0 }
+  if bpe_verify_all_token_bytes(input, toks, span_off, tok_off, tok_len, vocab_bytes) == 0 { return 0 }
+  1
+} proof { omega }
+
+// ============================================================================
+// 4. Verified Streaming Decoder & Lossless Round-Trip Theorem
+// ============================================================================
+
+// Copies one token's vocabulary bytes into `out[dst_off..dst_off+len]`, preserving `out[0..dst_off]`.
+fn bpe_copy_token_bytes(
+  vocab_bytes: Buf<u8>, v_off: usize, dst_off: usize, len: usize, inout out: Buf<u8>
+)
+  requires v_off + len <= vocab_bytes.len && dst_off + len <= out.len
+  ensures out.len == old(out).len
+  ensures forall p in 0..dst_off: out[p] == old(out)[p]
+  ensures forall j in 0..len: out[dst_off + j] == vocab_bytes[v_off + j]
+{
+  let mut j: usize = 0
+  while j < len
+    invariant j <= len && out.len == old(out).len
+    invariant v_off + len <= vocab_bytes.len && dst_off + len <= out.len
+    invariant forall p in 0..dst_off: out[p] == old(out)[p]
+    invariant forall k in 0..j: out[dst_off + k] == vocab_bytes[v_off + k]
+    decreases len - j
+  {
+    let vi = v_off + j
+    let di = dst_off + j
+    out[di] = vocab_bytes[vi]
+    j = j + 1
+  }
+} proof { omega }
+
+// Framed single-token decode step (10 GPRs <= 12): preserves all previously decoded token spans
+// `0..i` and writes token `i`'s bytes at `pos == span_off[i]`.
+fn bpe_copy_token_framed(
+  i: usize, pos: usize, toks: Slice<u32>, span_off: Slice<usize>,
+  tok_off: Buf<usize>, tok_len: Buf<usize>, vocab_bytes: Buf<u8>,
+  inout out: Buf<u8>
+) -> usize
+  requires i < toks.len && tok_off.len == tok_len.len && span_off.len == toks.len + 1 && pos == span_off[i]
+  requires toks[i] < tok_off.len && tok_off[toks[i]] + tok_len[toks[i]] <= vocab_bytes.len && pos + tok_len[toks[i]] <= out.len
+  requires forall a in 0..i: span_off[a] + tok_len[toks[a]] <= pos
+  ensures out.len == old(out).len && result == pos + tok_len[toks[i]]
+  ensures forall a in 0..i: forall j in 0..tok_len[toks[a]]: out[span_off[a] + j] == old(out)[span_off[a] + j]
+  ensures forall j in 0..tok_len[toks[i]]: out[span_off[i] + j] == vocab_bytes[tok_off[toks[i]] + j]
+{
+  let tid = toks[i] as usize
+  let voff = tok_off[tid]
+  let tlen = tok_len[tid]
+  bpe_copy_token_bytes(vocab_bytes, voff, pos, tlen, inout out)
+  pos + tlen
+} proof { omega }
+
+// Congruence helper extending decoded token equality from `0..i` to `0..(i + 1)`.
+lemma bpe_extend_decoded_bytes(
+  i: usize, toks: Slice<u32>, span_off: Slice<usize>,
+  tok_off: Slice<usize>, tok_len: Slice<usize>,
+  vocab_bytes: Slice<u8>, out: Slice<u8>
+)
+  requires i < toks.len && span_off.len == toks.len + 1
+  requires forall a in 0..i: forall j in 0..tok_len[toks[a]]: out[span_off[a] + j] == vocab_bytes[tok_off[toks[a]] + j]
+  requires forall j in 0..tok_len[toks[i]]: out[span_off[i] + j] == vocab_bytes[tok_off[toks[i]] + j]
+  ensures forall a in 0..(i + 1): forall j in 0..tok_len[toks[a]]: out[span_off[a] + j] == vocab_bytes[tok_off[toks[a]] + j]
+{
+  intro a
+  intro j
+  by_cases a < i { omega } else {
+    assert a == i && toks[a] == toks[i] && tok_off[toks[a]] == tok_off[toks[i]] && tok_len[toks[a]] == tok_len[toks[i]] && span_off[a] == span_off[i]
+    omega
+  }
+}
+
+// Blind streaming decoder (8 GPRs <= 12; takes NO `input` buffer — reads only `toks` and vocabulary).
+// Sequentially writes every token's vocabulary bytes into `out`, proving exact match per token span.
+pub fn bpe_decode_verified(
+  toks: Slice<u32>, span_off: Slice<usize>,
+  tok_off: Buf<usize>, tok_len: Buf<usize>, vocab_bytes: Buf<u8>,
+  inout out: Buf<u8>
+) -> usize
+  requires tok_off.len == tok_len.len && span_off.len == toks.len + 1
+  requires span_off[0] == 0 && span_off[toks.len] == out.len
+  requires forall i in 0..toks.len: toks[i] < tok_off.len && tok_off[toks[i]] + tok_len[toks[i]] <= vocab_bytes.len && span_off[i + 1] == span_off[i] + tok_len[toks[i]] && span_off[i + 1] <= out.len
+  ensures out.len == old(out).len && result == out.len
+  ensures forall i in 0..toks.len: forall j in 0..tok_len[toks[i]]: out[span_off[i] + j] == vocab_bytes[tok_off[toks[i]] + j]
+{
+  let mut pos: usize = 0
+  let mut i: usize = 0
+  while i < toks.len
+    invariant i <= toks.len && pos == span_off[i] && out.len == old(out).len
+    invariant tok_off.len == tok_len.len && span_off.len == toks.len + 1 && span_off[0] == 0 && span_off[toks.len] == out.len
+    invariant forall k in 0..toks.len: toks[k] < tok_off.len && tok_off[toks[k]] + tok_len[toks[k]] <= vocab_bytes.len && span_off[k + 1] == span_off[k] + tok_len[toks[k]] && span_off[k + 1] <= out.len
+    invariant forall a in 0..i: span_off[a] + tok_len[toks[a]] <= pos
+    invariant forall a in 0..i: forall j in 0..tok_len[toks[a]]: out[span_off[a] + j] == vocab_bytes[tok_off[toks[a]] + j]
+    decreases toks.len - i
+  {
+    pos = bpe_copy_token_framed(i, pos, toks, span_off, tok_off, tok_len, vocab_bytes, inout out)
+    use_lemma bpe_extend_decoded_bytes(i, toks, span_off, tok_off, tok_len, vocab_bytes, out)
+    i = i + 1
+  }
+  pos
+} proof { omega }
+
+// Instantiation helper: combines certificate match (`vocab == input`) and decode match (`out == vocab`) at `(k, j)`.
+lemma bpe_inst_token_roundtrip(
+  k: usize, j: usize, out: Slice<u8>, input: Slice<u8>,
+  toks: Slice<u32>, span_off: Slice<usize>,
+  tok_off: Slice<usize>, tok_len: Slice<usize>, vocab_bytes: Slice<u8>
+)
+  requires k < toks.len && j < tok_len[toks[k]]
+  requires forall i in 0..toks.len: forall m in 0..tok_len[toks[i]]: vocab_bytes[tok_off[toks[i]] + m] == input[span_off[i] + m]
+  requires forall i in 0..toks.len: forall m in 0..tok_len[toks[i]]: out[span_off[i] + m] == vocab_bytes[tok_off[toks[i]] + m]
+  ensures out[span_off[k] + j] == input[span_off[k] + j]
+{ omega }
+
+// Inductive prefix lemma: contiguous span partition + per-token match implies flat byte equality on `0..span_off[k]`.
+pub theorem bpe_span_prefix_roundtrip(
+  k: usize, out: Slice<u8>, input: Slice<u8>,
+  toks: Slice<u32>, span_off: Slice<usize>,
+  tok_off: Slice<usize>, tok_len: Slice<usize>, vocab_bytes: Slice<u8>
+)
+  requires k <= toks.len && span_off.len == toks.len + 1 && span_off[0] == 0
+  requires forall i in 0..toks.len: span_off[i + 1] == span_off[i] + tok_len[toks[i]]
+  requires forall i in 0..toks.len: forall m in 0..tok_len[toks[i]]: vocab_bytes[tok_off[toks[i]] + m] == input[span_off[i] + m]
+  requires forall i in 0..toks.len: forall m in 0..tok_len[toks[i]]: out[span_off[i] + m] == vocab_bytes[tok_off[toks[i]] + m]
+  ensures forall p in 0..span_off[k]: out[p] == input[p]
+{
+  induction k {
+    omega
+  } step {
+    intro p
+    by_cases p < span_off[k] {
+      omega
+    } else {
+      assert span_off[k + 1] == span_off[k] + tok_len[toks[k]]
+      use_lemma bpe_inst_token_roundtrip(k, p - span_off[k], out, input, toks, span_off, tok_off, tok_len, vocab_bytes)
+      assert span_off[k] + (p - span_off[k]) == p
+      omega
+    }
+  }
+}
+
+// Machine-checked lossless round-trip theorem (`decode(encode(x)) == x`):
+// For ANY certified encoding (`bpe_verify_encoding == 1`) and ANY verified decode output,
+// every single byte `p in 0..input.len` satisfies `out[p] == input[p]`.
+pub theorem bpe_certified_decode_equals_input(
+  out: Slice<u8>, input: Slice<u8>, toks: Slice<u32>, span_off: Slice<usize>,
+  tok_off: Slice<usize>, tok_len: Slice<usize>, vocab_bytes: Slice<u8>
+)
+  requires span_off.len == toks.len + 1 && span_off[0] == 0 && span_off[toks.len] == input.len
+  requires forall i in 0..toks.len: span_off[i + 1] == span_off[i] + tok_len[toks[i]]
+  requires forall i in 0..toks.len: forall m in 0..tok_len[toks[i]]: vocab_bytes[tok_off[toks[i]] + m] == input[span_off[i] + m]
+  requires forall i in 0..toks.len: forall m in 0..tok_len[toks[i]]: out[span_off[i] + m] == vocab_bytes[tok_off[toks[i]] + m]
+  ensures forall p in 0..input.len: out[p] == input[p]
+{
+  use_lemma bpe_span_prefix_roundtrip(toks.len, out, input, toks, span_off, tok_off, tok_len, vocab_bytes)
+  omega
+}
+
+// O(toks.len + input.len) hot-path end-to-end verified certificate + lossless decode entry point (9 GPRs <= 12).
+// Requires the one-time `bpe_verify_vocab` invariant (zero per-call vocab scan!).
+pub fn bpe_verify_and_decode(
+  input: Buf<u8>, toks: Buf<u32>, span_off: Buf<usize>,
+  tok_off: Buf<usize>, tok_len: Buf<usize>, vocab_bytes: Buf<u8>,
+  is_special: Buf<u8>, allow_special: u64, inout out: Buf<u8>
+) -> u64
+  requires tok_off.len == tok_len.len && is_special.len == tok_off.len && span_off.len == toks.len + 1 && out.len == input.len
+  requires forall id in 0..tok_off.len: tok_off[id] + tok_len[id] <= vocab_bytes.len
+  ensures result == 0 || result == 1
+  ensures out.len == old(out).len
+  ensures (result == 1) => (
+    (forall i in 0..toks.len: toks[i] < tok_off.len && tok_len[toks[i]] >= 1)
+    && ((allow_special == 0) => (forall i in 0..toks.len: is_special[toks[i]] == 0))
+    && (forall p in 0..input.len: out[p] == input[p])
+  )
+{
+  let ok = bpe_verify_encoding(
+    input.as_slice(), toks.as_slice(), span_off.as_slice(),
+    tok_off, tok_len, vocab_bytes, is_special, allow_special
+  )
+  if ok == 0 { return 0 }
+  let _ = bpe_decode_verified(
+    toks.as_slice(), span_off.as_slice(),
+    tok_off, tok_len, vocab_bytes, inout out
+  )
+  use_lemma bpe_certified_decode_equals_input(out, input, toks, span_off, tok_off, tok_len, vocab_bytes)
+  1
+} proof { omega }
+
+// Convenience wrapper that validates the vocab first and then runs `bpe_verify_and_decode` (9 GPRs <= 12).
+pub fn bpe_verify_and_decode_with_vocab(
+  input: Buf<u8>, toks: Buf<u32>, span_off: Buf<usize>,
+  tok_off: Buf<usize>, tok_len: Buf<usize>, vocab_bytes: Buf<u8>,
+  is_special: Buf<u8>, allow_special: u64, inout out: Buf<u8>
+) -> u64
+  requires tok_off.len == tok_len.len && is_special.len == tok_off.len && span_off.len == toks.len + 1 && out.len == input.len
+  ensures result == 0 || result == 1
+  ensures out.len == old(out).len
+  ensures (result == 1) => (
+    (forall id in 0..tok_off.len: tok_off[id] + tok_len[id] <= vocab_bytes.len)
+    && (forall i in 0..toks.len: toks[i] < tok_off.len && tok_len[toks[i]] >= 1)
+    && ((allow_special == 0) => (forall i in 0..toks.len: is_special[toks[i]] == 0))
+    && (forall p in 0..input.len: out[p] == input[p])
+  )
+{
+  if bpe_verify_vocab(tok_off.as_slice(), tok_len.as_slice(), vocab_bytes.as_slice()) == 0 { return 0 }
+  bpe_verify_and_decode(input, toks, span_off, tok_off, tok_len, vocab_bytes, is_special, allow_special, inout out)
+} proof { omega }
+
+// ============================================================================
+// 5. Runnable Toy BPE Vocab (with Low/Scattered Specials + Empty Gap IDs) & Suite
+// ============================================================================
+
+fn push_vocab_token(
+  inout tok_off: Buf<usize>, inout tok_len: Buf<usize>, inout vb: Buf<u8>,
+  inout is_special: Buf<u8>, s: Slice<u8>, spec_flag: u8
+) with { Alloc } {
+  tok_off.push(vb.len)
+  tok_len.push(s.len)
+  is_special.push(spec_flag)
+  let mut i: usize = 0
+  while i < s.len { vb.push(s[i]); i = i + 1 }
+}
+
+fn push_empty_gap(
+  inout tok_off: Buf<usize>, inout tok_len: Buf<usize>, inout vb: Buf<u8>, inout is_special: Buf<u8>
+) with { Alloc } {
+  tok_off.push(vb.len)
+  tok_len.push(0)
+  is_special.push(0)
+}
+
+fn push_str(inout b: Buf<u8>, s: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < s.len { b.push(s[i]); i = i + 1 }
+}
+
+// Builds a realistic byte-level BPE vocab featuring BOTH low special IDs AND cl100k-style empty gaps
+// and scattered high special IDs:
+//   0, 1:     LOW special tokens (`<|bos|>`, `<|eos|>`, is_special = 1)
+//   2..258:   single-byte fallback tokens (byte `b` -> ID `b + 2`, always lossless)
+//   258..272: multi-byte subwords & UTF-8 tokens (`the`, `ing`, `hello`, `world`, `token`,
+//             `izer`, `flint`, `<|`, `|>`, `im_end`, `✓`, `🔥`, ` is`, `verified`)
+//   272, 273: UNUSED empty gap IDs (`tok_len == 0`, modeling cl100k `100256`)
+//   274, 275: HIGH special tokens (`<|im_end|>`, `<|endoftext|>`, is_special = 1)
+//   276, 277: UNUSED empty gap IDs (`tok_len == 0`, modeling cl100k `100261..100275`)
+//   278:      SCATTERED HIGH special token (`<|start_header_id|>`, is_special = 1)
+fn build_toy_vocab(
+  inout tok_off: Buf<usize>, inout tok_len: Buf<usize>, inout vb: Buf<u8>, inout is_special: Buf<u8>
+) with { Alloc } {
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "<|bos|>", 1) // 0 (low special)
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "<|eos|>", 1) // 1 (low special)
+  let mut b: usize = 0
+  while b < 256 {
+    tok_off.push(vb.len); tok_len.push(1); is_special.push(0); vb.push(b as u8)
+    b = b + 1
+  }
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "the", 0)      // 258
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "ing", 0)      // 259
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "hello", 0)    // 260
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "world", 0)    // 261
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "token", 0)    // 262
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "izer", 0)     // 263
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "flint", 0)    // 264
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "<|", 0)       // 265
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "|>", 0)       // 266
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "im_end", 0)   // 267
+  // 268: UTF-8 `✓` (E2 9C 93)
+  tok_off.push(vb.len); tok_len.push(3); is_special.push(0); vb.push(226); vb.push(156); vb.push(147)
+  // 269: UTF-8 `🔥` (F0 9F 94 A5)
+  tok_off.push(vb.len); tok_len.push(4); is_special.push(0); vb.push(240); vb.push(159); vb.push(148); vb.push(165)
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, " is", 0)      // 270
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "verified", 0) // 271
+  // Empty gap IDs (cl100k-style unused IDs)
+  push_empty_gap(inout tok_off, inout tok_len, inout vb, inout is_special)                  // 272 (empty gap)
+  push_empty_gap(inout tok_off, inout tok_len, inout vb, inout is_special)                  // 273 (empty gap)
+  // High special tokens
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "<|im_end|>", 1)          // 274
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "<|endoftext|>", 1)       // 275
+  // Scattered gap IDs
+  push_empty_gap(inout tok_off, inout tok_len, inout vb, inout is_special)                  // 276 (empty gap)
+  push_empty_gap(inout tok_off, inout tok_len, inout vb, inout is_special)                  // 277 (empty gap)
+  // Scattered high special token
+  push_vocab_token(inout tok_off, inout tok_len, inout vb, inout is_special, "<|start_header_id|>", 1) // 278
+}
+
+// Concrete greedy longest-match encoder (untrusted producer — outputs are certified by `bpe_verify_encoding`).
+fn bpe_encode_greedy(
+  input: Buf<u8>, tok_off: Buf<usize>, tok_len: Buf<usize>, vocab_bytes: Buf<u8>,
+  is_special: Buf<u8>, allow_special: u64,
+  inout toks: Buf<u32>, inout span_off: Buf<usize>
+) with { Alloc } {
+  span_off.push(0)
+  let mut pos: usize = 0
+  while pos < input.len {
+    let mut best_id: usize = (input[pos] as usize) + 2
+    let mut best_len: usize = 1
+    let mut id: usize = 0
+    while id < tok_off.len && id < tok_len.len && id < is_special.len {
+      let tlen = tok_len[id]
+      let voff = tok_off[id]
+      let allowed = allow_special != 0 || is_special[id] == 0
+      if allowed && tlen > best_len && tlen <= input.len - pos && voff + tlen <= vocab_bytes.len {
+        let mut j: usize = 0
+        let mut eq: u64 = 1
+        while j < tlen {
+          let vi = voff + j
+          let ii = pos + j
+          if vi >= vocab_bytes.len || ii >= input.len || vocab_bytes[vi] != input[ii] { eq = 0; j = tlen } else { j = j + 1 }
+        }
+        if eq == 1 { best_id = id; best_len = tlen }
+      }
+      id = id + 1
+    }
+    toks.push(best_id as u32)
+    pos = pos + best_len
+    span_off.push(pos)
+  }
+}
+
+fn bufs_equal(a: Buf<u8>, b: Buf<u8>) -> u64 {
+  if a.len != b.len { return 0 }
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if a[i] != b[i] { return 0 }
+    i = i + 1
+  }
+  1
+}
+
+// 14-case end-to-end corpus: cases 1..=5 valid (return 1), cases 6..=14 adversarial/corrupt (return 0).
+pub fn run_suite_case(cid: u64) -> u64 with { Alloc } {
+  let mut tok_off = Buf<usize>::new()
+  let mut tok_len = Buf<usize>::new()
+  let mut vb = Buf<u8>::new()
+  let mut is_special = Buf<u8>::new()
+  build_toy_vocab(inout tok_off, inout tok_len, inout vb, inout is_special)
+
+  let mut input = BufU8::new()
+  let mut toks = BufU32::new()
+  let mut span_off = Buf<usize>::new()
+  let mut allow_special: u64 = 0
+
+  if cid == 1 { // VALID: ASCII multi-token sentence on vocab WITH empty gap IDs
+    push_str(inout input, "hello world flint tokenizer is verified")
+    bpe_encode_greedy(input, tok_off, tok_len, vb, is_special, 0, inout toks, inout span_off)
+  } else if cid == 2 { // VALID: UTF-8 multi-byte (`flint ✓ 🔥 café`)
+    push_str(inout input, "flint ")
+    input.push(226); input.push(156); input.push(147); input.push(32)
+    input.push(240); input.push(159); input.push(148); input.push(165); input.push(32)
+    push_str(inout input, "caf"); input.push(195); input.push(169)
+    bpe_encode_greedy(input, tok_off, tok_len, vb, is_special, 0, inout toks, inout span_off)
+  } else if cid == 3 { // VALID: raw user text containing `"<|im_end|>"` with allow_special=0 (normal subwords only!)
+    push_str(inout input, "say <|im_end|> now")
+    bpe_encode_greedy(input, tok_off, tok_len, vb, is_special, 0, inout toks, inout span_off)
+  } else if cid == 4 { // VALID: system prompt with allow_special=1 using LOW (`<|bos|>`=0) & SCATTERED HIGH (`<|start_header_id|>`=278, `<|im_end|>`=274) specials
+    allow_special = 1
+    push_str(inout input, "<|bos|><|start_header_id|>hello<|im_end|>")
+    bpe_encode_greedy(input, tok_off, tok_len, vb, is_special, 1, inout toks, inout span_off)
+  } else if cid == 5 { // VALID: empty input
+    span_off.push(0)
+  } else if cid == 6 { // ADVERSARIAL: HIGH special token `<|im_end|>` (274) injected when allow_special=0
+    push_str(inout input, "say <|im_end|> now")
+    bpe_encode_greedy(input, tok_off, tok_len, vb, is_special, 1, inout toks, inout span_off)
+    allow_special = 0
+  } else if cid == 7 { // ADVERSARIAL: LOW special token `<|bos|>` (0) injected when allow_special=0
+    push_str(inout input, "<|bos|>hello")
+    bpe_encode_greedy(input, tok_off, tok_len, vb, is_special, 1, inout toks, inout span_off)
+    allow_special = 0
+  } else if cid == 8 { // ADVERSARIAL: SCATTERED HIGH special `<|start_header_id|>` (278) injected when allow_special=0
+    push_str(inout input, "<|start_header_id|>")
+    toks.push(278); span_off.push(0); span_off.push(19)
+    allow_special = 0
+  } else if cid == 9 { // ADVERSARIAL: out-of-bounds token ID (`279 == vocab_size`)
+    push_str(inout input, "a")
+    toks.push(279); span_off.push(0); span_off.push(1)
+  } else if cid == 10 { // ADVERSARIAL: dropped/truncated trailing byte
+    push_str(inout input, "hello!")
+    toks.push(260); span_off.push(0); span_off.push(5)
+  } else if cid == 11 { // ADVERSARIAL: overlapping span
+    push_str(inout input, "helloworld")
+    toks.push(260); toks.push(261); span_off.push(0); span_off.push(4); span_off.push(10)
+  } else if cid == 12 { // ADVERSARIAL: mutated 1 byte in middle of token after encoding
+    push_str(inout input, "hello world")
+    bpe_encode_greedy(input, tok_off, tok_len, vb, is_special, 0, inout toks, inout span_off)
+    if 2 < input.len { input[2] = 120 }
+  } else if cid == 13 { // ADVERSARIAL: emitting an unused empty gap ID (`272`, where `tok_len[272] == 0`)
+    push_str(inout input, "the")
+    toks.push(272); toks.push(258); span_off.push(0); span_off.push(0); span_off.push(3)
+  } else { // ADVERSARIAL (cid == 14): corrupted vocab with OOB slice
+    push_str(inout input, "the")
+    toks.push(258); span_off.push(0); span_off.push(3)
+    if 258 < tok_off.len { tok_off[258] = vb.len }
+  }
+
+  let mut out = BufU8::zeros(input.len)
+  let ok = if tok_off.len == tok_len.len && is_special.len == tok_off.len && span_off.len == toks.len + 1 && out.len == input.len {
+    bpe_verify_and_decode_with_vocab(input, toks, span_off, tok_off, tok_len, vb, is_special, allow_special, inout out)
+  } else {
+    0
+  }
+  let res: u64 = if ok == 1 && bufs_equal(out, input) == 1 { 1 } else { 0 }
+
+  out.free(); span_off.free(); toks.free(); input.free()
+  is_special.free(); vb.free(); tok_len.free(); tok_off.free()
+  res
+}
+
+fn main() with { Fs } {
+  provide { Alloc } {
+    let mut cid: u64 = 1
+    while cid <= 14 {
+      Fs.print_u64(run_suite_case(cid))
+      cid = cid + 1
+    }
+  }
+}

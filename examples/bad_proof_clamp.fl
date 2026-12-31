@@ -1,0 +1,14 @@
+// Negative control: broken `clamp` that forgets to clamp upper bound `hi`
+// MUST be rejected by WP VCG + omega (F401)!
+
+fn bad_clamp(x: usize, lo: usize, hi: usize) -> usize
+  requires lo <= hi
+  ensures result >= lo && result <= hi
+{
+  if x < lo {
+    return lo
+  }
+  x
+} proof {
+  omega
+}

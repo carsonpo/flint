@@ -1,0 +1,19 @@
+/target/
+benchmarks/rust_crates/target/
+**/.flint/
+**/__pycache__/
+*.pyc
+.DS_Store
+*.o
+*.elf
+*.wasm
+*.mjs
+!docs/site/build.mjs
+*.d.ts
+/a.out
+
+# Generated docs site artifacts
+docs/site/dist/
+docs/site/public/
+docs/site/deploy/.wrangler/
+.wrangler/

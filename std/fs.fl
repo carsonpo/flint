@@ -1,0 +1,885 @@
+// std/fs.fl — Full POSIX Filesystem, Linear `File`, and Pure Path Helpers (`0` Unsafe, `0` @trusted).
+// Works identically on macOS ARM64 and Linux x86-64 using `@cfg(macos)` / `@cfg(linux)` and `Os.is_macos()`.
+
+use "std/string.fl"
+
+pub const SEEK_SET: i32 = 0
+pub const SEEK_CUR: i32 = 1
+pub const SEEK_END: i32 = 2
+
+// ---- Platform-specific POSIX C bindings ----
+
+@cfg(macos)
+@link_name("__error")
+extern "C" fn fs_posix_errno_ptr() -> u64 with { Fs }
+
+@cfg(linux)
+@link_name("__errno_location")
+extern "C" fn fs_posix_errno_ptr() -> u64 with { Fs }
+
+@link_name("open")
+extern "C" fn fs_posix_open2(path: u64, flags: i32) -> i32 with { Fs }
+
+@link_name("creat")
+extern "C" fn fs_posix_creat(path: u64, mode: u32) -> i32 with { Fs }
+
+@link_name("fopen")
+extern "C" fn fs_posix_fopen(path: u64, mode: u64) -> u64 with { Fs }
+
+@link_name("fileno")
+extern "C" fn fs_posix_fileno(fp: u64) -> i32 with { Fs }
+
+@link_name("dup")
+extern "C" fn fs_posix_dup(fd: i32) -> i32 with { Fs }
+
+@link_name("fclose")
+extern "C" fn fs_posix_fclose(fp: u64) -> i32 with { Fs }
+
+@link_name("close")
+extern "C" fn fs_posix_close(fd: i32) -> i32 with { Fs }
+
+@link_name("read")
+extern "C" fn fs_posix_read(fd: i32, buf: u64, count: usize) -> i64 with { Fs }
+
+@link_name("write")
+extern "C" fn fs_posix_write(fd: i32, buf: u64, count: usize) -> i64 with { Fs }
+
+@link_name("pread")
+extern "C" fn fs_posix_pread(fd: i32, buf: u64, count: usize, offset: i64) -> i64 with { Fs }
+
+@link_name("lseek")
+extern "C" fn fs_posix_lseek(fd: i32, offset: i64, whence: i32) -> i64 with { Fs }
+
+@link_name("fsync")
+extern "C" fn fs_posix_fsync(fd: i32) -> i32 with { Fs }
+
+@link_name("stat")
+extern "C" fn fs_posix_stat(path: u64, st: u64) -> i32 with { Fs }
+
+@link_name("lstat")
+extern "C" fn fs_posix_lstat(path: u64, st: u64) -> i32 with { Fs }
+
+@link_name("mkdir")
+extern "C" fn fs_posix_mkdir(path: u64, mode: u32) -> i32 with { Fs }
+
+@link_name("unlink")
+extern "C" fn fs_posix_unlink(path: u64) -> i32 with { Fs }
+
+@link_name("rmdir")
+extern "C" fn fs_posix_rmdir(path: u64) -> i32 with { Fs }
+
+@link_name("rename")
+extern "C" fn fs_posix_rename(old_path: u64, new_path: u64) -> i32 with { Fs }
+
+@link_name("realpath")
+extern "C" fn fs_posix_realpath(path: u64, resolved: u64) -> u64 with { Fs }
+
+@link_name("opendir")
+extern "C" fn fs_posix_opendir(path: u64) -> u64 with { Fs }
+
+@link_name("readdir")
+extern "C" fn fs_posix_readdir(dirp: u64) -> u64 with { Fs }
+
+@link_name("closedir")
+extern "C" fn fs_posix_closedir(dirp: u64) -> i32 with { Fs }
+
+// ---- Internal helpers ----
+
+fn fs_last_errno() -> i32 with { Fs, Ffi } {
+  let p = fs_posix_errno_ptr()
+  if p == 0 {
+    return 1 as i32
+  }
+  Ffi.read_i32(p)
+}
+
+fn fs_make_cstr(s: Slice<u8>) -> Result<Buf<u8>, i32> with { Alloc } {
+  let mut out = BufU8::with_cap(s.len + 1)
+  for i in 0..s.len {
+    if s[i] == 0 {
+      out.free()
+      return Err(22 as i32)  // EINVAL: embedded NUL byte
+    }
+    out.push(s[i])
+  }
+  out.push(0)
+  Ok(out)
+}
+
+fn fs_cstr_to_strbuf(ptr: u64) -> StrBuf with { Ffi, Alloc } {
+  let mut out = StrBuf::new()
+  if ptr == 0 {
+    return out
+  }
+  let mut i: u64 = 0
+  while true {
+    let b = Ffi.read_u8(ptr + i)
+    if b == 0 {
+      break
+    }
+    out.push_byte(b)
+    i = i + 1
+  }
+  out
+}
+
+fn fs_stat_raw(path: Slice<u8>, follow_links: bool) -> Result<Buf<u8>, i32> with { Fs, Ffi, Alloc } {
+  let cpath = fs_make_cstr(path)?
+  defer { cpath.free() }
+  let st = BufU8::zeros(160)
+  let rc = if follow_links {
+    fs_posix_stat(Ffi.buf_ptr(cpath), Ffi.buf_ptr(st))
+  } else {
+    fs_posix_lstat(Ffi.buf_ptr(cpath), Ffi.buf_ptr(st))
+  }
+  if rc < 0 {
+    let err = fs_last_errno()
+    st.free()
+    return Err(err)
+  }
+  Ok(st)
+}
+
+fn fs_stat_mode(st: Slice<u8>) -> u32 {
+  if Os.is_macos() {
+    // macOS ARM64 struct stat: st_mode is u16 at offset 4
+    let i4: usize = 4
+    let i5: usize = 5
+    if i4 < st.len && i5 < st.len {
+      let lo = st[i4] as u32
+      let hi = st[i5] as u32
+      return lo | (hi << 8)
+    }
+    return 0
+  }
+  // Linux x86-64 struct stat: st_mode is u32 at offset 24
+  let i24: usize = 24
+  if i24 + 4 <= st.len {
+    return st.load_u32_le(i24)
+  }
+  0
+}
+
+fn fs_stat_size(st: Slice<u8>) -> u64 {
+  if Os.is_macos() {
+    // macOS ARM64 struct stat: st_size is i64 at offset 96
+    let i96: usize = 96
+    if i96 + 8 <= st.len {
+      return st.load_u64_le(i96)
+    }
+    return 0
+  }
+  // Linux x86-64 struct stat: st_size is i64 at offset 48
+  let i48: usize = 48
+  if i48 + 8 <= st.len {
+    return st.load_u64_le(i48)
+  }
+  0
+}
+
+fn fs_stat_mtime_ns(st: Slice<u8>) -> u64 {
+  if Os.is_macos() {
+    // macOS ARM64 struct stat: st_mtimespec.tv_sec @ 48, tv_nsec @ 56
+    let i48: usize = 48
+    let i56: usize = 56
+    if i48 + 8 <= st.len && i56 + 8 <= st.len {
+      let sec = st.load_u64_le(i48)
+      let nsec = st.load_u64_le(i56)
+      return sec * 1000000000 + nsec
+    }
+    return 0
+  }
+  // Linux x86-64 struct stat: st_mtim.tv_sec @ 88, tv_nsec @ 96
+  let i88: usize = 88
+  let i96: usize = 96
+  if i88 + 8 <= st.len && i96 + 8 <= st.len {
+    let sec = st.load_u64_le(i88)
+    let nsec = st.load_u64_le(i96)
+    return sec * 1000000000 + nsec
+  }
+  0
+}
+
+// ---- Linear `File` handle ----
+
+pub linear struct File {
+  fd: i32,
+}
+
+impl File {
+  pub fn open_read(path: Slice<u8>) -> Result<File, i32> with { Fs, Ffi, Alloc } {
+    let cpath = fs_make_cstr(path)?
+    defer { cpath.free() }
+    let fd = fs_posix_open2(Ffi.buf_ptr(cpath), 0 as i32)
+    if fd < 0 {
+      return Err(fs_last_errno())
+    }
+    Ok(File { fd: fd })
+  }
+
+  pub fn open_write(path: Slice<u8>) -> Result<File, i32> with { Fs, Ffi, Alloc } {
+    let cpath = fs_make_cstr(path)?
+    defer { cpath.free() }
+    // POSIX `creat(path, 0644)` is non-variadic and equivalent to `O_WRONLY|O_CREAT|O_TRUNC`.
+    let fd = fs_posix_creat(Ffi.buf_ptr(cpath), 420 as u32)
+    if fd < 0 {
+      return Err(fs_last_errno())
+    }
+    Ok(File { fd: fd })
+  }
+
+  pub fn open_append(path: Slice<u8>) -> Result<File, i32> with { Fs, Ffi, Alloc } {
+    let cpath = fs_make_cstr(path)?
+    defer { cpath.free() }
+    // Non-variadic POSIX/C89 `fopen(path, "ab")` + `dup(fileno(fp))` + `fclose(fp)`
+    // avoids variadic `open(..., mode)` ABI issues on Apple Silicon ARM64 while never truncating.
+    let mode = fs_make_cstr("ab")?
+    defer { mode.free() }
+    let fp = fs_posix_fopen(Ffi.buf_ptr(cpath), Ffi.buf_ptr(mode))
+    if fp == 0 {
+      return Err(fs_last_errno())
+    }
+    let raw_fd = fs_posix_fileno(fp)
+    if raw_fd < 0 {
+      let err = fs_last_errno()
+      let _ = fs_posix_fclose(fp)
+      return Err(err)
+    }
+    let fd = fs_posix_dup(raw_fd)
+    let dup_err = if fd < 0 { fs_last_errno() } else { 0 as i32 }
+    let _ = fs_posix_fclose(fp)
+    if fd < 0 {
+      return Err(dup_err)
+    }
+    Ok(File { fd: fd })
+  }
+
+  pub fn fd(self) -> i32 {
+    self.fd
+  }
+
+  pub fn read(inout self, inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Fs, Ffi, Alloc } {
+    if max_bytes == 0 {
+      return Ok(0)
+    }
+    let tmp = BufU8::zeros(max_bytes)
+    defer { tmp.free() }
+    while true {
+      let n = fs_posix_read(self.fd, Ffi.buf_ptr(tmp), max_bytes)
+      if n < 0 {
+        let err = fs_last_errno()
+        if err == 4 {
+          continue  // EINTR
+        }
+        return Err(err)
+      }
+      let cnt = n as usize
+      if cnt > 0 && cnt <= tmp.len {
+        dst.extend_slice(tmp.slice(0, cnt))
+      }
+      return Ok(cnt)
+    }
+    Ok(0)
+  }
+
+  pub fn write(inout self, data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi } {
+    if data.len == 0 {
+      return Ok(0)
+    }
+    while true {
+      let n = fs_posix_write(self.fd, Ffi.slice_ptr(data), data.len)
+      if n < 0 {
+        let err = fs_last_errno()
+        if err == 4 {
+          continue  // EINTR
+        }
+        return Err(err)
+      }
+      return Ok(n as usize)
+    }
+    Ok(0)
+  }
+
+  pub fn write_all(inout self, data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi } {
+    let mut off: usize = 0
+    while off < data.len {
+      let rem = data[off..data.len]
+      let n = self.write(rem)?
+      if n == 0 {
+        return Err(5 as i32)  // EIO: zero-byte write
+      }
+      off = off + n
+    }
+    Ok(off)
+  }
+
+  pub fn pread(self, inout dst: Buf<u8>, max_bytes: usize, offset: u64) -> Result<usize, i32> with { Fs, Ffi, Alloc } {
+    if max_bytes == 0 {
+      return Ok(0)
+    }
+    let tmp = BufU8::zeros(max_bytes)
+    defer { tmp.free() }
+    while true {
+      let n = fs_posix_pread(self.fd, Ffi.buf_ptr(tmp), max_bytes, offset as i64)
+      if n < 0 {
+        let err = fs_last_errno()
+        if err == 4 {
+          continue  // EINTR
+        }
+        return Err(err)
+      }
+      let cnt = n as usize
+      if cnt > 0 && cnt <= tmp.len {
+        dst.extend_slice(tmp.slice(0, cnt))
+      }
+      return Ok(cnt)
+    }
+    Ok(0)
+  }
+
+  pub fn seek(inout self, offset: i64, whence: i32) -> Result<u64, i32> with { Fs, Ffi } {
+    let pos = fs_posix_lseek(self.fd, offset, whence)
+    if pos < 0 {
+      return Err(fs_last_errno())
+    }
+    Ok(pos as u64)
+  }
+
+  pub fn fsync(inout self) -> Result<bool, i32> with { Fs, Ffi } {
+    let rc = fs_posix_fsync(self.fd)
+    if rc < 0 {
+      return Err(fs_last_errno())
+    }
+    Ok(true)
+  }
+
+  pub fn flush(inout self) -> Result<bool, i32> with { Fs, Ffi } {
+    self.fsync()
+  }
+
+  pub fn close(move self) -> Result<bool, i32> with { Fs, Ffi } {
+    let fd = self.fd
+    consume(move self)
+    if fd < 0 {
+      return Ok(true)
+    }
+    let rc = fs_posix_close(fd)
+    if rc < 0 {
+      return Err(fs_last_errno())
+    }
+    Ok(true)
+  }
+
+  pub fn drop(move self) with { Fs } {
+    if self.fd >= 0 {
+      let _ = fs_posix_close(self.fd)
+    }
+  }
+}
+
+// ---- Directory entries ----
+
+pub linear struct DirEntry {
+  name: StrBuf,
+  is_dir: bool,
+  is_file: bool,
+}
+
+impl DirEntry {
+  pub fn drop(move self) with { Alloc } {
+    self.name.free()
+  }
+}
+
+// ---- High-level POSIX filesystem operations ----
+
+pub fn read_file(path: Slice<u8>) -> Result<Buf<u8>, i32> with { Fs, Ffi, Alloc } {
+  let mut f = File::open_read(path)?
+  let mut out = BufU8::with_cap(4096)
+  while true {
+    let n = match f.read(inout out, 8192) {
+      Ok(k) => k,
+      Err(e) => {
+        out.free()
+        return Err(e)
+      }
+    }
+    if n == 0 {
+      break
+    }
+  }
+  Ok(out)
+}
+
+pub fn read_to_string(path: Slice<u8>) -> Result<StrBuf, i32> with { Fs, Ffi, Alloc } {
+  let data = read_file(path)?
+  defer { data.free() }
+  Ok(StrBuf::from_slice(data.as_slice()))
+}
+
+pub fn write_file(path: Slice<u8>, data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi, Alloc } {
+  let mut f = File::open_write(path)?
+  let written = f.write_all(data)?
+  let _ = f.close()?
+  Ok(written)
+}
+
+pub fn append_file(path: Slice<u8>, data: Slice<u8>) -> Result<usize, i32> with { Fs, Ffi, Alloc } {
+  let mut f = File::open_append(path)?
+  let written = f.write_all(data)?
+  let _ = f.close()?
+  Ok(written)
+}
+
+pub fn exists(path: Slice<u8>) -> bool with { Fs, Ffi, Alloc } {
+  match fs_stat_raw(path, true) {
+    Ok(st) => {
+      st.free()
+      true
+    }
+    Err(_) => false,
+  }
+}
+
+pub fn is_file(path: Slice<u8>) -> bool with { Fs, Ffi, Alloc } {
+  match fs_stat_raw(path, true) {
+    Ok(st) => {
+      let mode = fs_stat_mode(st.as_slice())
+      st.free()
+      (mode & 0xF000) == 0x8000
+    }
+    Err(_) => false,
+  }
+}
+
+pub fn is_dir(path: Slice<u8>) -> bool with { Fs, Ffi, Alloc } {
+  match fs_stat_raw(path, true) {
+    Ok(st) => {
+      let mode = fs_stat_mode(st.as_slice())
+      st.free()
+      (mode & 0xF000) == 0x4000
+    }
+    Err(_) => false,
+  }
+}
+
+pub fn file_size(path: Slice<u8>) -> Result<u64, i32> with { Fs, Ffi, Alloc } {
+  let st = fs_stat_raw(path, true)?
+  let sz = fs_stat_size(st.as_slice())
+  st.free()
+  Ok(sz)
+}
+
+pub fn mtime_ns(path: Slice<u8>) -> Result<u64, i32> with { Fs, Ffi, Alloc } {
+  let st = fs_stat_raw(path, true)?
+  let ns = fs_stat_mtime_ns(st.as_slice())
+  st.free()
+  Ok(ns)
+}
+
+pub fn mkdir(path: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
+  let cpath = fs_make_cstr(path)?
+  defer { cpath.free() }
+  let rc = fs_posix_mkdir(Ffi.buf_ptr(cpath), 493 as u32)  // 0755
+  if rc < 0 {
+    return Err(fs_last_errno())
+  }
+  Ok(true)
+}
+
+pub fn mkdir_all(path: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
+  if path.len == 0 {
+    return Err(2 as i32)  // ENOENT
+  }
+  if is_dir(path) {
+    return Ok(true)
+  }
+  let mut i: usize = 0
+  if path[0] == b'/' {
+    i = 1
+  }
+  while i <= path.len {
+    let at_sep = if i < path.len { path[i] == b'/' } else { true }
+    if at_sep && i > 0 {
+      let prefix = path[0..i]
+      if !is_dir(prefix) {
+        match mkdir(prefix) {
+          Ok(_) => {}
+          Err(e) => {
+            if e == 17 && is_dir(prefix) {
+              // EEXIST race: another process created the directory
+            } else {
+              return Err(e)
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  Ok(true)
+}
+
+pub fn remove_file(path: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
+  let cpath = fs_make_cstr(path)?
+  defer { cpath.free() }
+  let rc = fs_posix_unlink(Ffi.buf_ptr(cpath))
+  if rc < 0 {
+    return Err(fs_last_errno())
+  }
+  Ok(true)
+}
+
+pub fn remove_dir(path: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
+  let cpath = fs_make_cstr(path)?
+  defer { cpath.free() }
+  let rc = fs_posix_rmdir(Ffi.buf_ptr(cpath))
+  if rc < 0 {
+    return Err(fs_last_errno())
+  }
+  Ok(true)
+}
+
+pub fn rename(from: Slice<u8>, to: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
+  let cfrom = fs_make_cstr(from)?
+  defer { cfrom.free() }
+  let cto = fs_make_cstr(to)?
+  defer { cto.free() }
+  let rc = fs_posix_rename(Ffi.buf_ptr(cfrom), Ffi.buf_ptr(cto))
+  if rc < 0 {
+    return Err(fs_last_errno())
+  }
+  Ok(true)
+}
+
+pub fn canonicalize(path: Slice<u8>) -> Result<StrBuf, i32> with { Fs, Ffi, Alloc } {
+  let cpath = fs_make_cstr(path)?
+  defer { cpath.free() }
+  let resolved = BufU8::zeros(4096)
+  defer { resolved.free() }
+  let p = fs_posix_realpath(Ffi.buf_ptr(cpath), Ffi.buf_ptr(resolved))
+  if p == 0 {
+    return Err(fs_last_errno())
+  }
+  Ok(fs_cstr_to_strbuf(p))
+}
+
+pub fn read_dir(path: Slice<u8>) -> Result<Buf<DirEntry>, i32> with { Fs, Ffi, Alloc } {
+  let cpath = fs_make_cstr(path)?
+  defer { cpath.free() }
+  let dirp = fs_posix_opendir(Ffi.buf_ptr(cpath))
+  if dirp == 0 {
+    return Err(fs_last_errno())
+  }
+
+  // Collect raw entries into parallel copyable buffers so we can sort deterministically
+  // without copying/moving linear `DirEntry` values.
+  let mut names_blob = BufU8::with_cap(256)
+  defer { names_blob.free() }
+  let mut name_offs = Buf<usize>::new()
+  defer { name_offs.free() }
+  let mut name_lens = Buf<usize>::new()
+  defer { name_lens.free() }
+  let mut flags = Buf<u8>::new()
+  defer { flags.free() }
+
+  let dtype_off: u64 = if Os.is_macos() { 20 } else { 18 }
+  let dname_off: u64 = if Os.is_macos() { 21 } else { 19 }
+
+  while true {
+    let ent = fs_posix_readdir(dirp)
+    if ent == 0 {
+      break
+    }
+    let name_sb = fs_cstr_to_strbuf(ent + dname_off)
+    let ns = name_sb.as_slice()
+    if str_eq(ns, ".") || str_eq(ns, "..") {
+      name_sb.free()
+      continue
+    }
+    let dtype = Ffi.read_u8(ent + dtype_off)
+    let mut entry_flag: u8 = 0
+    if dtype == 4 {
+      entry_flag = 1  // DT_DIR
+    } else if dtype == 8 {
+      entry_flag = 2  // DT_REG
+    } else {
+      // DT_UNKNOWN (0) or DT_LNK (10): fall back to stat on full child path
+      let full = path_join(path, ns)
+      if is_dir(full.as_slice()) {
+        entry_flag = 1
+      } else if is_file(full.as_slice()) {
+        entry_flag = 2
+      }
+      full.free()
+    }
+    name_offs.push(names_blob.len)
+    name_lens.push(ns.len)
+    names_blob.extend_slice(ns)
+    flags.push(entry_flag)
+    name_sb.free()
+  }
+  let _ = fs_posix_closedir(dirp)
+
+  // Deterministic lexicographic sort via index permutation `order`
+  let n = name_offs.len
+  let mut order = Buf<usize>::with_cap(n)
+  defer { order.free() }
+  for i in 0..n {
+    order.push(i)
+  }
+
+  // Insertion sort on `order` comparing slices in `names_blob`
+  let mut i: usize = 1
+  while i < order.len {
+    let key_idx = order[i]
+    let key_off = if key_idx < name_offs.len { name_offs[key_idx] } else { 0 }
+    let key_len = if key_idx < name_lens.len { name_lens[key_idx] } else { 0 }
+    let mut j: usize = i
+    while j > 0 {
+      let prev_pos = j - 1
+      if prev_pos >= order.len {
+        break
+      }
+      let prev_idx = order[prev_pos]
+      let prev_off = if prev_idx < name_offs.len { name_offs[prev_idx] } else { 0 }
+      let prev_len = if prev_idx < name_lens.len { name_lens[prev_idx] } else { 0 }
+      let mut cmp: i64 = 0
+      if prev_off + prev_len <= names_blob.len && key_off + key_len <= names_blob.len {
+        cmp = str_cmp(
+          names_blob.slice(prev_off, prev_off + prev_len),
+          names_blob.slice(key_off, key_off + key_len),
+        )
+      }
+      if cmp > 0 {
+        if j < order.len {
+          order[j] = prev_idx
+        }
+        j = prev_pos
+      } else {
+        break
+      }
+    }
+    if j < order.len {
+      order[j] = key_idx
+    }
+    i = i + 1
+  }
+
+  let mut out = Buf<DirEntry>::with_cap(n)
+  for k in 0..order.len {
+    let idx = order[k]
+    let off = if idx < name_offs.len { name_offs[idx] } else { 0 }
+    let ln = if idx < name_lens.len { name_lens[idx] } else { 0 }
+    let fl = if idx < flags.len { flags[idx] } else { 0 }
+    let mut nm = StrBuf::with_cap(ln)
+    if off + ln <= names_blob.len {
+      nm.push_str(names_blob.slice(off, off + ln))
+    }
+    let entry = DirEntry {
+      name: nm,
+      is_dir: fl == 1,
+      is_file: fl == 2,
+    }
+    out.push(move entry)
+  }
+  Ok(out)
+}
+
+pub fn remove_dir_all(path: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
+  // Check lstat first so symlinks to directories are unlinked, never traversed!
+  let st = fs_stat_raw(path, false)?
+  let mode = fs_stat_mode(st.as_slice())
+  st.free()
+  if (mode & 0xF000) != 0x4000 {
+    return remove_file(path)
+  }
+  let entries = read_dir(path)?
+  defer { entries.free() }
+  for i in 0..entries.len {
+    let child = path_join(path, entries[i].name.as_slice())
+    let res = remove_dir_all(child.as_slice())
+    child.free()
+    let _ = res?
+  }
+  remove_dir(path)
+}
+
+// ---- Pure Path Helpers (`0` effects except `Alloc` on `path_join`) ----
+
+pub fn path_is_abs(p: Slice<u8>) -> bool {
+  p.len > 0 && p[0] == b'/'
+}
+
+pub fn path_join(a: Slice<u8>, b: Slice<u8>) -> StrBuf with { Alloc } {
+  if path_is_abs(b) {
+    return StrBuf::from_slice(b)
+  }
+  if a.len == 0 {
+    return StrBuf::from_slice(b)
+  }
+  if b.len == 0 {
+    return StrBuf::from_slice(a)
+  }
+  let mut a_end: usize = a.len
+  while a_end > 1 {
+    let prev = a_end - 1
+    if prev < a.len && a[prev] == b'/' {
+      a_end = prev
+    } else {
+      break
+    }
+  }
+  let mut out = StrBuf::with_cap(a_end + 1 + b.len)
+  if a_end <= a.len {
+    out.push_str(a[0..a_end])
+  }
+  if a_end == 1 && a[0] == b'/' {
+    // Already ends with root `/`
+  } else {
+    out.push_byte(b'/')
+  }
+  out.push_str(b)
+  out
+}
+
+pub fn path_parent(p: Slice<u8>) -> Slice<u8> {
+  if p.len == 0 {
+    return ""
+  }
+  // Strip trailing slashes (except keep a single leading `/`)
+  let mut end: usize = p.len
+  while end > 1 {
+    let prev = end - 1
+    if prev < p.len && p[prev] == b'/' {
+      end = prev
+    } else {
+      break
+    }
+  }
+  if end == 1 && p[0] == b'/' {
+    return "/"
+  }
+  // Find last `/` before `end`
+  let mut i: usize = end
+  while i > 0 {
+    i = i - 1
+    if i < p.len && p[i] == b'/' {
+      if i == 0 {
+        return "/"
+      }
+      // Trim multiple slashes before parent
+      let mut pe: usize = i
+      while pe > 1 {
+        let pp = pe - 1
+        if pp < p.len && p[pp] == b'/' {
+          pe = pp
+        } else {
+          break
+        }
+      }
+      if pe <= p.len {
+        return p[0..pe]
+      }
+      return p[0..i]
+    }
+  }
+  ""
+}
+
+pub fn path_file_name(p: Slice<u8>) -> Slice<u8> {
+  if p.len == 0 {
+    return ""
+  }
+  let mut end: usize = p.len
+  while end > 0 {
+    let prev = end - 1
+    if prev < p.len && p[prev] == b'/' {
+      end = prev
+    } else {
+      break
+    }
+  }
+  if end == 0 {
+    return ""
+  }
+  let mut i: usize = end
+  while i > 0 {
+    i = i - 1
+    if i < p.len && p[i] == b'/' {
+      let start = i + 1
+      if start <= end && end <= p.len {
+        return p[start..end]
+      }
+      return ""
+    }
+  }
+  if end <= p.len {
+    return p[0..end]
+  }
+  ""
+}
+
+pub fn path_extension(p: Slice<u8>) -> Slice<u8> {
+  let fname = path_file_name(p)
+  if fname.len <= 1 {
+    return ""
+  }
+  // Scan backwards for `.` strictly after index 0 (so hidden dotfiles like `.bashrc` have no extension)
+  let mut i: usize = fname.len
+  while i > 1 {
+    i = i - 1
+    if i < fname.len && fname[i] == b'.' {
+      let ext_start = i + 1
+      if ext_start < fname.len {
+        return fname[ext_start..fname.len]
+      }
+      return ""
+    }
+  }
+  ""
+}
+
+pub fn path_strip_prefix(p: Slice<u8>, prefix: Slice<u8>) -> Option<Slice<u8>> {
+  if prefix.len == 0 {
+    return Some(p)
+  }
+  // Strip trailing slashes from prefix (preserving root `/`)
+  let mut pend: usize = prefix.len
+  while pend > 1 {
+    let prev = pend - 1
+    if prev < prefix.len && prefix[prev] == b'/' {
+      pend = prev
+    } else {
+      break
+    }
+  }
+  let norm_pre = if pend <= prefix.len { prefix[0..pend] } else { prefix }
+  if norm_pre.len == 1 && norm_pre[0] == b'/' {
+    if p.len > 0 && p[0] == b'/' {
+      let mut s: usize = 1
+      while s < p.len && p[s] == b'/' {
+        s = s + 1
+      }
+      return Some(p[s..p.len])
+    }
+    return None
+  }
+  if !str_starts_with(p, norm_pre) {
+    return None
+  }
+  if p.len == norm_pre.len {
+    return Some("")
+  }
+  let split_i: usize = norm_pre.len
+  if split_i < p.len {
+    if p[split_i] == b'/' {
+      let mut s: usize = split_i + 1
+      while s < p.len && p[s] == b'/' {
+        s = s + 1
+      }
+      return Some(p[s..p.len])
+    }
+  }
+  None
+}

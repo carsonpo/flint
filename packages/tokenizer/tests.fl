@@ -1,0 +1,863 @@
+// packages/tokenizer/tests.fl — Comprehensive test suite for Flint tokenizer package
+// (Tiktoken cl100k_base pre-tokenizer, general bytecode regex engine, and byte-level BPE).
+
+use "std/bytes.fl"
+use "std/vec.fl"
+use "std/base64.fl"
+use "regex.fl"
+use "bpe.fl"
+
+fn span_eq(text: Slice<u8>, spans: VecU32, idx: usize, expected: Slice<u8>) -> bool {
+  let s = vec32_get(spans, idx * 2)
+  let e = vec32_get(spans, idx * 2 + 1)
+  slice_eq(tok_slice_sub(text, s, e), expected)
+}
+
+// ============================================================================
+// 1. Tiktoken cl100k_base Pre-tokenizer Tests
+// ============================================================================
+
+test "pretokenize: contractions (case-insensitive) and non-contractions" {
+  provide { Alloc } {
+    let text = "I'm don't we're YOU'VE they'LL he'd IT'S"
+    let spans = pretokenize_cl100k(text)
+    check spans.len == 28  // 14 spans
+    check span_eq(text, spans, 0, "I")
+    check span_eq(text, spans, 1, "'m")
+    check span_eq(text, spans, 2, " don")
+    check span_eq(text, spans, 3, "'t")
+    check span_eq(text, spans, 4, " we")
+    check span_eq(text, spans, 5, "'re")
+    check span_eq(text, spans, 6, " YOU")
+    check span_eq(text, spans, 7, "'VE")
+    check span_eq(text, spans, 8, " they")
+    check span_eq(text, spans, 9, "'LL")
+    check span_eq(text, spans, 10, " he")
+    check span_eq(text, spans, 11, "'d")
+    check span_eq(text, spans, 12, " IT")
+    check span_eq(text, spans, 13, "'S")
+    vec32_free(move spans)
+
+    // Non-contraction apostrophe attaches as single prefix to letters
+    let t2 = "'hello"
+    let s2 = pretokenize_cl100k(t2)
+    check s2.len == 2
+    check span_eq(t2, s2, 0, "'hello")
+    vec32_free(move s2)
+  }
+}
+
+test "pretokenize: negative lookahead whitespace (?!\\S)" {
+  provide { Alloc } {
+    // "   foo" MUST split into "  " + " foo", NOT "   " + "foo"!
+    let t1 = "   foo"
+    let s1 = pretokenize_cl100k(t1)
+    check s1.len == 4
+    check span_eq(t1, s1, 0, "  ")
+    check span_eq(t1, s1, 1, " foo")
+    vec32_free(move s1)
+
+    // Leading spaces before digits: "  123" -> " ", " ", "123"
+    let t2 = "  123"
+    let s2 = pretokenize_cl100k(t2)
+    check s2.len == 6
+    check span_eq(t2, s2, 0, " ")
+    check span_eq(t2, s2, 1, " ")
+    check span_eq(t2, s2, 2, "123")
+    vec32_free(move s2)
+
+    // Trailing whitespace at EOF stays together
+    let t3 = "foo   "
+    let s3 = pretokenize_cl100k(t3)
+    check s3.len == 4
+    check span_eq(t3, s3, 0, "foo")
+    check span_eq(t3, s3, 1, "   ")
+    vec32_free(move s3)
+  }
+}
+
+test "pretokenize: 1-3 digit chunking" {
+  provide { Alloc } {
+    let t1 = "12345"
+    let s1 = pretokenize_cl100k(t1)
+    check s1.len == 4
+    check span_eq(t1, s1, 0, "123")
+    check span_eq(t1, s1, 1, "45")
+    vec32_free(move s1)
+
+    let t2 = "a1234567b"
+    let s2 = pretokenize_cl100k(t2)
+    check s2.len == 10
+    check span_eq(t2, s2, 0, "a")
+    check span_eq(t2, s2, 1, "123")
+    check span_eq(t2, s2, 2, "456")
+    check span_eq(t2, s2, 3, "7")
+    check span_eq(t2, s2, 4, "b")
+    vec32_free(move s2)
+  }
+}
+
+test "pretokenize: punctuation + newlines and whitespace ending in newlines" {
+  provide { Alloc } {
+    let t1 = "hello, world!\r\n"
+    let s1 = pretokenize_cl100k(t1)
+    check s1.len == 8
+    check span_eq(t1, s1, 0, "hello")
+    check span_eq(t1, s1, 1, ",")
+    check span_eq(t1, s1, 2, " world")
+    check span_eq(t1, s1, 3, "!\r\n")
+    vec32_free(move s1)
+
+    // Optional leading space before punctuation + trailing newline
+    let t2 = " !!\n"
+    let s2 = pretokenize_cl100k(t2)
+    check s2.len == 2
+    check span_eq(t2, s2, 0, " !!\n")
+    vec32_free(move s2)
+
+    // Whitespace run ending in newlines: "  \n\n  foo" -> "  \n\n", " ", " foo"
+    let t3 = "  \n\n  foo"
+    let s3 = pretokenize_cl100k(t3)
+    check s3.len == 6
+    check span_eq(t3, s3, 0, "  \n\n")
+    check span_eq(t3, s3, 1, " ")
+    check span_eq(t3, s3, 2, " foo")
+    vec32_free(move s3)
+  }
+}
+
+test "pretokenize: UTF-8 multibyte letters, CJK, and emoji symbols" {
+  provide { Alloc } {
+    // Build exact UTF-8 bytes for "héllo 日本語 🎉!":
+    //   'é' = C3 A9
+    //   '日' = E6 97 A5, '本' = E6 9C AC, '語' = E8 AA 9E
+    //   '🎉' = F0 9F 8E 89
+    let mut b = bytes_new()
+    bytes_push(inout b, b'h')
+    bytes_push(inout b, 0xC3)
+    bytes_push(inout b, 0xA9)
+    bytes_extend(inout b, "llo ")
+    // 日本語
+    bytes_push(inout b, 0xE6)
+    bytes_push(inout b, 0x97)
+    bytes_push(inout b, 0xA5)
+    bytes_push(inout b, 0xE6)
+    bytes_push(inout b, 0x9C)
+    bytes_push(inout b, 0xAC)
+    bytes_push(inout b, 0xE8)
+    bytes_push(inout b, 0xAA)
+    bytes_push(inout b, 0x9E)
+    bytes_push(inout b, b' ')
+    // 🎉!
+    bytes_push(inout b, 0xF0)
+    bytes_push(inout b, 0x9F)
+    bytes_push(inout b, 0x8E)
+    bytes_push(inout b, 0x89)
+    bytes_push(inout b, b'!')
+
+    let text = bytes_as_slice(b)
+    check utf8_is_valid(text)
+    let spans = pretokenize_cl100k(text)
+    check spans.len == 6
+    // Span 0: "héllo" (bytes 0..6)
+    check vec32_get(spans, 0) == 0 && vec32_get(spans, 1) == 6
+    // Span 1: " 日本語" (bytes 6..16)
+    check vec32_get(spans, 2) == 6 && vec32_get(spans, 3) == 16
+    // Span 2: " 🎉!" (bytes 16..22)
+    check vec32_get(spans, 4) == 16 && vec32_get(spans, 5) == 22
+    vec32_free(move spans)
+    bytes_free(move b)
+
+    // Greek + Cyrillic multibyte letters: "αβγ При"
+    //   'α'=CE B1, 'β'=CE B2, 'γ'=CE B3, ' '=20, 'П'=D0 9F, 'р'=D1 80, 'и'=D0 B8
+    let mut b2 = bytes_new()
+    bytes_push(inout b2, 0xCE)
+    bytes_push(inout b2, 0xB1)
+    bytes_push(inout b2, 0xCE)
+    bytes_push(inout b2, 0xB2)
+    bytes_push(inout b2, 0xCE)
+    bytes_push(inout b2, 0xB3)
+    bytes_push(inout b2, b' ')
+    bytes_push(inout b2, 0xD0)
+    bytes_push(inout b2, 0x9F)
+    bytes_push(inout b2, 0xD1)
+    bytes_push(inout b2, 0x80)
+    bytes_push(inout b2, 0xD0)
+    bytes_push(inout b2, 0xB8)
+    let t2 = bytes_as_slice(b2)
+    check utf8_is_valid(t2)
+    let s2 = pretokenize_cl100k(t2)
+    check s2.len == 4
+    check vec32_get(s2, 0) == 0 && vec32_get(s2, 1) == 6
+    check vec32_get(s2, 2) == 6 && vec32_get(s2, 3) == 13
+    vec32_free(move s2)
+    bytes_free(move b2)
+  }
+}
+
+// ============================================================================
+// 2. General Bytecode Regex Engine Tests
+// ============================================================================
+
+test "regex: literals, dot, alternation, and groups" {
+  provide { Alloc } {
+    let r1 = regex_compile("cat|dog|bird")
+    check r1.ok
+    let m1 = regex_find(r1, "my dog runs")
+    check m1.matched
+    check m1.start == 3
+    check m1.end == 6
+    check !regex_is_match(r1, "fish")
+    regex_free(move r1)
+
+    let r2 = regex_compile("a.c")
+    check r2.ok
+    check regex_is_match(r2, "axc")
+    check !regex_is_match(r2, "a\nc")
+    regex_free(move r2)
+
+    let r3 = regex_compile("(foo|bar)+")
+    check r3.ok
+    let m3 = regex_find(r3, "xxfoobarfooyy")
+    check m3.matched
+    check m3.start == 2
+    check m3.end == 11
+    regex_free(move r3)
+  }
+}
+
+test "regex: character classes [a-z] and negated [^...]" {
+  provide { Alloc } {
+    let r1 = regex_compile("[a-z]+[0-9]+")
+    check r1.ok
+    let m1 = regex_find(r1, "ABC foo42 BAR")
+    check m1.matched
+    check m1.start == 4
+    check m1.end == 9
+    regex_free(move r1)
+
+    let r2 = regex_compile("[^0-9\\s]+")
+    check r2.ok
+    let m2 = regex_find(r2, "123  hello! 456")
+    check m2.matched
+    check m2.start == 5
+    check m2.end == 11
+    regex_free(move r2)
+  }
+}
+
+test "regex: quantifiers *, +, ?, {m,n}, shorthand \\d \\w \\s, and anchors" {
+  provide { Alloc } {
+    let r1 = regex_compile("\\d{1,3}")
+    check r1.ok
+    let all = regex_find_all(r1, "12345 7")
+    check all.len == 6  // "123", "45", "7"
+    check vec32_get(all, 0) == 0 && vec32_get(all, 1) == 3
+    check vec32_get(all, 2) == 3 && vec32_get(all, 3) == 5
+    check vec32_get(all, 4) == 6 && vec32_get(all, 5) == 7
+    vec32_free(move all)
+    regex_free(move r1)
+
+    let r2 = regex_compile("^(ab){2,3}$")
+    check r2.ok
+    check !regex_is_match(r2, "ab")
+    check regex_is_match(r2, "abab")
+    check regex_is_match(r2, "ababab")
+    check !regex_is_match(r2, "abababab")
+    regex_free(move r2)
+
+    let r3 = regex_compile("\\w+\\s+\\w+")
+    check r3.ok
+    let m3 = regex_find(r3, "  key_1   val_2  ")
+    check m3.matched
+    check m3.start == 2
+    check m3.end == 15
+    regex_free(move r3)
+  }
+}
+
+test "regex: negative lookahead (?!...) and positive lookahead (?=...)" {
+  provide { Alloc } {
+    // Classic tiktoken negative lookahead: \s+(?!\S) on "   hello" matches ONLY "  " (0..2)!
+    let r1 = regex_compile("\\s+(?!\\S)")
+    check r1.ok
+    let m1 = regex_find(r1, "   hello")
+    check m1.matched
+    check m1.start == 0
+    check m1.end == 2
+    // Single space before non-space MUST NOT match \s+(?!\S)
+    let m1b = regex_match_at(r1, " hello", 0)
+    check !m1b.matched
+    regex_free(move r1)
+
+    // foo(?!bar) matches "foobaz" but not "foobar"
+    let r2 = regex_compile("foo(?!bar)")
+    check r2.ok
+    check !regex_is_match(r2, "foobar")
+    let m2 = regex_find(r2, "foobar foobaz")
+    check m2.matched
+    check m2.start == 7
+    check m2.end == 10
+    regex_free(move r2)
+
+    // Positive lookahead: \w+(?=:) matches key name without consuming ':'
+    let r3 = regex_compile("\\w+(?=:)")
+    check r3.ok
+    let m3 = regex_find(r3, "  name: flint")
+    check m3.matched
+    check m3.start == 2
+    check m3.end == 6
+    regex_free(move r3)
+  }
+}
+
+// ============================================================================
+// 3. Byte-Level BPE Tokenizer Tests (.tiktoken loader, merges, special, roundtrip)
+// ============================================================================
+
+test "bpe: merge priority (lowest rank first) and cascading multi-byte merges" {
+  provide { Alloc } {
+    let mut tok = tok_new()
+    tok_add_all_single_bytes(inout tok)
+    // Ranks: "bc"=300 (lowest!), "ab"=301, "abc"=302, "cd"=303
+    // On "abcd": "bc" merges BEFORE "ab" -> [a, bc, d] -> then "abc" merges -> [abc(302), d(100)]!
+    tok_add_merge(inout tok, "bc", 300)
+    tok_add_merge(inout tok, "ab", 301)
+    tok_add_merge(inout tok, "abc", 302)
+    tok_add_merge(inout tok, "cd", 303)
+
+    let ids = tok_encode(tok, "abcd")
+    check ids.len == 2
+    check vec32_get(ids, 0) == 302
+    check vec32_get(ids, 1) == b'd'
+
+    let dec = tok_decode(tok, ids)
+    check slice_eq(bytes_as_slice(dec), "abcd")
+    bytes_free(move dec)
+    vec32_free(move ids)
+
+    // Leftmost tie-breaking on "aaaa" with "aa"=400 -> [400, 400]
+    tok_add_merge(inout tok, "aa", 400)
+    let ids2 = tok_encode(tok, "aaaa")
+    check ids2.len == 2
+    check vec32_get(ids2, 0) == 400
+    check vec32_get(ids2, 1) == 400
+    vec32_free(move ids2)
+
+    tok_free(move tok)
+  }
+}
+
+test "bpe: .tiktoken base64 vocab loader and round-trip" {
+  provide { Alloc } {
+    let mut tok = tok_new()
+    tok_add_all_single_bytes(inout tok)
+
+    // Build a .tiktoken file dynamically using std/base64 + literal lines:
+    //   "aGVs" ("hel") -> 500
+    //   "bG8=" ("lo")  -> 501
+    //   "aGVsbG8=" ("hello") -> 502
+    //   "IHdvcmxk" (" world") -> 503
+    //   "J3M=" ("'s") -> 504
+    //   "MTIz" ("123") -> 505
+    //   "5pel5pys6Kqe" ("日本語") -> 506
+    let tiktoken_data = "aGVs 500\nbG8= 501\naGVsbG8= 502\r\nIHdvcmxk 503\nJ3M= 504\nMTIz 505\n"
+    let loaded = tok_load_tiktoken(inout tok, tiktoken_data)
+    check loaded == 6
+
+    // Encode "hello world's 12345"
+    // Pre-tokenized pieces: "hello", " world", "'s", " ", "123", "45"
+    let text = "hello world's 12345"
+    let ids = tok_encode(tok, text)
+    check ids.len == 7
+    check vec32_get(ids, 0) == 502  // "hello"
+    check vec32_get(ids, 1) == 503  // " world"
+    check vec32_get(ids, 2) == 504  // "'s"
+    check vec32_get(ids, 3) == b' '
+    check vec32_get(ids, 4) == 505  // "123"
+    check vec32_get(ids, 5) == b'4'
+    check vec32_get(ids, 6) == b'5'
+
+    let dec = tok_decode(tok, ids)
+    check slice_eq(bytes_as_slice(dec), text)
+    bytes_free(move dec)
+    vec32_free(move ids)
+
+    // Multi-byte UTF-8 + emoji + JSON exact lossless round-trip (with CJK merge token)
+    let loaded_cjk = tok_load_tiktoken(inout tok, "5pel5pys6Kqe 506\n")
+    check loaded_cjk == 1
+    let mut ub = bytes_new()
+    bytes_push(inout ub, b'h')
+    bytes_push(inout ub, 0xC3)
+    bytes_push(inout ub, 0xA9)
+    bytes_extend(inout ub, "llo ")
+    bytes_push(inout ub, 0xE6)
+    bytes_push(inout ub, 0x97)
+    bytes_push(inout ub, 0xA5)
+    bytes_push(inout ub, 0xE6)
+    bytes_push(inout ub, 0x9C)
+    bytes_push(inout ub, 0xAC)
+    bytes_push(inout ub, 0xE8)
+    bytes_push(inout ub, 0xAA)
+    bytes_push(inout ub, 0x9E)
+    bytes_push(inout ub, b' ')
+    bytes_push(inout ub, 0xF0)
+    bytes_push(inout ub, 0x9F)
+    bytes_push(inout ub, 0x8E)
+    bytes_push(inout ub, 0x89)
+    bytes_extend(inout ub, " {\"answer\": \"C\"}")
+    let utf8_text = bytes_as_slice(ub)
+    check utf8_is_valid(utf8_text)
+    let ids_u = tok_encode(tok, utf8_text)
+    let dec_u = tok_decode(tok, ids_u)
+    check slice_eq(bytes_as_slice(dec_u), utf8_text)
+    bytes_free(move dec_u)
+    vec32_free(move ids_u)
+    bytes_free(move ub)
+
+    tok_free(move tok)
+  }
+}
+
+test "bpe: special tokens (encode_with_special vs ordinary encode + decode)" {
+  provide { Alloc } {
+    let mut tok = tok_new()
+    tok_add_all_single_bytes(inout tok)
+    tok_add_merge(inout tok, "hi", 300)
+    tok_add_merge(inout tok, "ok", 301)
+
+    // Register special tokens (including prefix overlap <|end|> vs <|endoftext|>)
+    tok_add_special(inout tok, "<|bos|>", 100000)
+    tok_add_special(inout tok, "<|eos|>", 100001)
+    tok_add_special(inout tok, "</think>", 100003)
+    tok_add_special(inout tok, "<|end|>", 100010)
+    tok_add_special(inout tok, "<|endoftext|>", 100257)
+
+    let prompt = "<|bos|>hi</think>ok<|endoftext|><|end|><|eos|>"
+    let ids = tok_encode_with_special(tok, prompt)
+    check ids.len == 7
+    check vec32_get(ids, 0) == 100000  // <|bos|>
+    check vec32_get(ids, 1) == 300  // hi
+    check vec32_get(ids, 2) == 100003  // </think>
+    check vec32_get(ids, 3) == 301  // ok
+    check vec32_get(ids, 4) == 100257  // <|endoftext|> (longest match over <|end|>)
+    check vec32_get(ids, 5) == 100010  // <|end|>
+    check vec32_get(ids, 6) == 100001  // <|eos|>
+
+    let dec = tok_decode(tok, ids)
+    check slice_eq(bytes_as_slice(dec), prompt)
+    bytes_free(move dec)
+    vec32_free(move ids)
+
+    // Ordinary tok_encode MUST NOT emit special token IDs
+    let ord = tok_encode(tok, "<|eos|>")
+    check ord.len == 7  // raw bytes '<', '|', 'e', 'o', 's', '|', '>'
+    check vec32_get(ord, 0) != 100001
+    let dec_ord = tok_decode(tok, ord)
+    check slice_eq(bytes_as_slice(dec_ord), "<|eos|>")
+    bytes_free(move dec_ord)
+    vec32_free(move ord)
+
+    tok_free(move tok)
+  }
+}
+
+test "bpe: pre-tokenizer boundary prevents cross-word merges" {
+  provide { Alloc } {
+    let mut tok = tok_new()
+    tok_add_all_single_bytes(inout tok)
+    // Even if "ab" is a merge, "a" + "12345" splits "123" and "45" so "34" CANNOT merge!
+    tok_add_merge(inout tok, "34", 500)
+    tok_add_merge(inout tok, "12", 501)
+
+    let ids = tok_encode(tok, "12345")
+    // Pieces are "123" -> [501("12"), '3'] and "45" -> ['4', '5']
+    check ids.len == 4
+    check vec32_get(ids, 0) == 501
+    check vec32_get(ids, 1) == b'3'
+    check vec32_get(ids, 2) == b'4'
+    check vec32_get(ids, 3) == b'5'
+
+    let dec = tok_decode(tok, ids)
+    check slice_eq(bytes_as_slice(dec), "12345")
+    bytes_free(move dec)
+    vec32_free(move ids)
+
+    tok_free(move tok)
+  }
+}
+
+test "regex: greedy vs lazy quantifiers, alternation with lookahead, and invalid patterns" {
+  provide { Alloc } {
+    // Greedy .*foo vs lazy .*?foo
+    let rg = regex_compile(".*foo")
+    check rg.ok
+    let mg = regex_find(rg, "xxfooyyfoo")
+    check mg.matched && mg.start == 0 && mg.end == 10
+    regex_free(move rg)
+
+    let rl = regex_compile(".*?foo")
+    check rl.ok
+    let ml = regex_find(rl, "xxfooyyfoo")
+    check ml.matched && ml.start == 0 && ml.end == 5
+    regex_free(move rl)
+
+    // Alternation with negative lookahead: \s+(?!\S)|\s+
+    let rws = regex_compile("\\s+(?!\\S)|\\s+")
+    check rws.ok
+    let m_a = regex_match_at(rws, "   hello", 0)
+    check m_a.matched && m_a.start == 0 && m_a.end == 2
+    let m_b = regex_match_at(rws, " hello", 0)
+    check m_b.matched && m_b.start == 0 && m_b.end == 1
+    regex_free(move rws)
+
+    // Bounded/unbounded {m,} and {0,2}
+    let rb = regex_compile("^a{2,}b{0,2}$")
+    check rb.ok
+    check !regex_is_match(rb, "a")
+    check regex_is_match(rb, "aa")
+    check regex_is_match(rb, "aaaabb")
+    check !regex_is_match(rb, "aabbb")
+    regex_free(move rb)
+
+    // Invalid patterns set ok = false and safely fail to match
+    let rbad1 = regex_compile("[unclosed")
+    check !rbad1.ok
+    check !regex_is_match(rbad1, "unclosed")
+    regex_free(move rbad1)
+
+    let rbad2 = regex_compile("(unclosed")
+    check !rbad2.ok
+    regex_free(move rbad2)
+  }
+}
+
+test "bpe: cascading multibyte UTF-8 merges, empty input, and tok_token_to_id" {
+  provide { Alloc } {
+    let mut tok = tok_new()
+    tok_add_all_single_bytes(inout tok)
+    tok_add_special(inout tok, "<|bos|>", 0)
+    tok_add_special(inout tok, "</think>", 3)
+
+    // Register incremental UTF-8 merges via .tiktoken base64:
+    //   '日' (E6 97 A5): E6 97 -> 600, E6 97 A5 -> 601
+    //   '本' (E6 9C AC): E6 9C -> 602, E6 9C AC -> 603
+    //   '日本' -> 604
+    //   base64: E6 97 = "5pc=", E6 97 A5 = "5pel", E6 9C = "5pw=", E6 9C AC = "5pys", E6 97 A5 E6 9C AC = "5pel5pys"
+    let loaded = tok_load_tiktoken(inout tok, "5pc= 600\n5pel 601\n5pw= 602\n5pys 603\n5pel5pys 604\n")
+    check loaded == 5
+
+    // Verify tok_token_to_id for special & vocab tokens
+    check tok_token_to_id(tok, "<|bos|>") == 0
+    check tok_token_to_id(tok, "</think>") == 3
+    check tok_token_to_id(tok, "missing_tok") == 0xFFFFFFFFFFFFFFFF
+
+    // Build " 日本" -> pre-tokenized as single piece " 日本", merges to [' ', 604]!
+    let mut b = bytes_new()
+    bytes_push(inout b, b' ')
+    bytes_push(inout b, 0xE6)
+    bytes_push(inout b, 0x97)
+    bytes_push(inout b, 0xA5)
+    bytes_push(inout b, 0xE6)
+    bytes_push(inout b, 0x9C)
+    bytes_push(inout b, 0xAC)
+    let sl = bytes_as_slice(b)
+    let ids = tok_encode(tok, sl)
+    check ids.len == 2
+    check vec32_get(ids, 0) == b' '
+    check vec32_get(ids, 1) == 604
+
+    let dec = tok_decode(tok, ids)
+    check slice_eq(bytes_as_slice(dec), sl)
+    bytes_free(move dec)
+    vec32_free(move ids)
+    bytes_free(move b)
+
+    // Empty input roundtrip
+    let empty_ids = tok_encode_with_special(tok, "")
+    check empty_ids.len == 0
+    let empty_dec = tok_decode(tok, empty_ids)
+    check empty_dec.len == 0
+    bytes_free(move empty_dec)
+    vec32_free(move empty_ids)
+
+    tok_free(move tok)
+  }
+}
+
+// ============================================================================
+// 4. Official tiktoken `o200k_base` Pre-tokenizer Tests
+// ============================================================================
+
+test "pretokenize_o200k: contractions attached, camelCase, ALLCAPS, digits, and /\\r\\n" {
+  provide { Alloc } {
+    // Contractions attach to the preceding word in o200k_base!
+    let t1 = "I'm don't we're YOU'VE they'LL he'd IT'S"
+    let s1 = pretokenize_o200k(t1)
+    check s1.len == 14  // 7 spans (NOT 14 like cl100k_base!)
+    check span_eq(t1, s1, 0, "I'm")
+    check span_eq(t1, s1, 1, " don't")
+    check span_eq(t1, s1, 2, " we're")
+    check span_eq(t1, s1, 3, " YOU'VE")
+    check span_eq(t1, s1, 4, " they'LL")
+    check span_eq(t1, s1, 5, " he'd")
+    check span_eq(t1, s1, 6, " IT'S")
+    vec32_free(move s1)
+
+    // Case splitting: camelCase -> "camel" + "Case", fooBarBaz -> "foo" + "Bar" + "Baz"
+    // HTTPServer -> "HTTPServer" (Lu* + Ll+), HTML -> "HTML" (Lu+), fooBAR -> "foo" + "BAR"
+    let t2 = "camelCase fooBarBaz HTTPServer HTML fooBAR"
+    let s2 = pretokenize_o200k(t2)
+    check s2.len == 18  // 9 spans
+    check span_eq(t2, s2, 0, "camel")
+    check span_eq(t2, s2, 1, "Case")
+    check span_eq(t2, s2, 2, " foo")
+    check span_eq(t2, s2, 3, "Bar")
+    check span_eq(t2, s2, 4, "Baz")
+    check span_eq(t2, s2, 5, " HTTPServer")
+    check span_eq(t2, s2, 6, " HTML")
+    check span_eq(t2, s2, 7, " foo")
+    check span_eq(t2, s2, 8, "BAR")
+    vec32_free(move s2)
+
+    // Punctuation + [\r\n/]*, 1..=3 digits, and negative lookahead whitespace
+    let t3 = "   12345 !\n/  foo"
+    let s3b = pretokenize_o200k(t3)
+    check s3b.len == 14
+    check span_eq(t3, s3b, 0, "  ")
+    check span_eq(t3, s3b, 1, " ")
+    check span_eq(t3, s3b, 2, "123")
+    check span_eq(t3, s3b, 3, "45")
+    check span_eq(t3, s3b, 4, " !\n/")
+    check span_eq(t3, s3b, 5, " ")
+    check span_eq(t3, s3b, 6, " foo")
+    vec32_free(move s3b)
+  }
+}
+
+test "pretokenize_o200k: Unicode Lu/Ll/Lo case boundaries (Latin accented + CJK)" {
+  provide { Alloc } {
+    // "caféCafé 日本語ABC"
+    //   'é' = C3 A9 (Ll), 'É' = C3 89 (Lu), '日'=E6 97 A5, '本'=E6 9C AC, '語'=E8 AA 9E (Lo)
+    let mut b = bytes_new()
+    bytes_extend(inout b, "caf")
+    bytes_push(inout b, 0xC3)
+    bytes_push(inout b, 0xA9)
+    bytes_extend(inout b, "Caf")
+    bytes_push(inout b, 0xC3)
+    bytes_push(inout b, 0xA9)
+    bytes_push(inout b, b' ')
+    bytes_push(inout b, 0xE6)
+    bytes_push(inout b, 0x97)
+    bytes_push(inout b, 0xA5)
+    bytes_push(inout b, 0xE6)
+    bytes_push(inout b, 0x9C)
+    bytes_push(inout b, 0xAC)
+    bytes_push(inout b, 0xE8)
+    bytes_push(inout b, 0xAA)
+    bytes_push(inout b, 0x9E)
+    bytes_extend(inout b, "ABC")
+
+    let text = bytes_as_slice(b)
+    let spans = pretokenize_o200k(text)
+    check spans.len == 8  // 4 spans: "café", "Café", " 日本語", "ABC"
+    check vec32_get(spans, 0) == 0 && vec32_get(spans, 1) == 5
+    check vec32_get(spans, 2) == 5 && vec32_get(spans, 3) == 10
+    check vec32_get(spans, 4) == 10 && vec32_get(spans, 5) == 20
+    check vec32_get(spans, 6) == 20 && vec32_get(spans, 7) == 23
+    vec32_free(move spans)
+    bytes_free(move b)
+  }
+}
+
+// ============================================================================
+// 5. Official Rust `tiktoken` CoreBPE API Parity & Bulk Benchmark Path Tests
+// ============================================================================
+
+test "core_bpe: encode_single_token, encode_single_piece, byte_pair_split, decode_single_token_bytes" {
+  provide { Alloc } {
+    let mut bpe = core_bpe_new()
+    tok_add_all_single_bytes(inout bpe)
+    tok_add_merge(inout bpe, "bc", 300)
+    tok_add_merge(inout bpe, "ab", 301)
+    tok_add_merge(inout bpe, "abc", 302)
+    tok_add_merge(inout bpe, "cd", 303)
+    tok_add_merge(inout bpe, "don't", 304)
+    tok_add_special(inout bpe, "<|endoftext|>", 100257)
+
+    // encode_single_token (single byte, merged vocab, special token, missing -> -1)
+    check core_bpe_encode_single_token(bpe, "a") == 97
+    check core_bpe_encode_single_token(bpe, "abc") == 302
+    check core_bpe_encode_single_token(bpe, "<|endoftext|>") == 100257
+    check core_bpe_encode_single_token(bpe, "nonexistent") == (0 - 1)
+    check core_bpe_encode_single_token(bpe, "") == (0 - 1)
+
+    // decode_single_token_bytes (zero-copy slice)
+    check slice_eq(core_bpe_decode_single_token_bytes(bpe, 97), "a")
+    check slice_eq(core_bpe_decode_single_token_bytes(bpe, 302), "abc")
+    check slice_eq(core_bpe_decode_single_token_bytes(bpe, 100257), "<|endoftext|>")
+    let missing_tok = core_bpe_decode_single_token_bytes(bpe, 999999)
+    check missing_tok.len == 0
+
+    // encode_single_piece (no pre-tokenizer split: "don't" matches whole piece 304!)
+    let sp1 = core_bpe_encode_single_piece(bpe, "don't")
+    check sp1.len == 1 && vec32_get(sp1, 0) == 304
+    vec32_free(move sp1)
+
+    let sp2 = core_bpe_encode_single_piece(bpe, "abcd")
+    check sp2.len == 2 && vec32_get(sp2, 0) == 302 && vec32_get(sp2, 1) == b'd'
+    vec32_free(move sp2)
+
+    // byte_pair_split on "abcd" -> [(0, 3) "abc", (3, 4) "d"]
+    let bps = core_bpe_byte_pair_split(bpe, "abcd")
+    check bps.len == 4
+    check vec32_get(bps, 0) == 0 && vec32_get(bps, 1) == 3
+    check vec32_get(bps, 2) == 3 && vec32_get(bps, 3) == 4
+    vec32_free(move bps)
+
+    // byte_pair_split on 1-byte and empty pieces
+    let bps1 = core_bpe_byte_pair_split(bpe, "x")
+    check bps1.len == 2 && vec32_get(bps1, 0) == 0 && vec32_get(bps1, 1) == 1
+    vec32_free(move bps1)
+    let bps0 = core_bpe_byte_pair_split(bpe, "")
+    check bps0.len == 0
+    vec32_free(move bps0)
+
+    // cl100k mode splits "don't" into "don" + "'t", whereas o200k mode keeps "don't" whole -> [304]!
+    let ids_cl = core_bpe_encode_ordinary(bpe, "don't")
+    check ids_cl.len == 5  // 'd','o','n','\'','t'
+    vec32_free(move ids_cl)
+
+    core_bpe_set_mode(inout bpe, 1)  // o200k_base
+    let ids_o2 = core_bpe_encode_ordinary(bpe, "don't")
+    check ids_o2.len == 1 && vec32_get(ids_o2, 0) == 304
+    let dec_o2 = core_bpe_decode_bytes(bpe, ids_o2)
+    check slice_eq(bytes_as_slice(dec_o2), "don't")
+    bytes_free(move dec_o2)
+    vec32_free(move ids_o2)
+
+    core_bpe_free(move bpe)
+  }
+}
+
+test "core_bpe: bulk encode_ordinary_into, encode_count_and_fnv, and hash-table growth" {
+  provide { Alloc } {
+    let mut bpe = core_bpe_new_o200k()
+    tok_add_all_single_bytes(inout bpe)
+    tok_add_merge(inout bpe, "th", 256)
+    tok_add_merge(inout bpe, "the", 257)
+    tok_add_merge(inout bpe, " the", 258)
+    tok_add_merge(inout bpe, "in", 259)
+    tok_add_merge(inout bpe, "ing", 260)
+    tok_add_merge(inout bpe, "quick", 261)
+    tok_add_merge(inout bpe, " quick", 262)
+    tok_add_merge(inout bpe, "brown", 263)
+    tok_add_merge(inout bpe, " brown", 264)
+    tok_add_merge(inout bpe, "fox", 265)
+    tok_add_merge(inout bpe, " fox", 266)
+    // Add 400 extra synthetic tokens to force open-addressing hash-table & decode-table resizing
+    let mut synth = bytes_with_cap(16)
+    for k in 0..400 {
+      bytes_clear(inout synth)
+      bytes_push(inout synth, b'z')
+      bytes_push(inout synth, b'0' + (k / 100))
+      bytes_push(inout synth, b'0' + ((k / 10) % 10))
+      bytes_push(inout synth, b'0' + (k % 10))
+      tok_add_merge(inout bpe, bytes_as_slice(synth), 1000 + k)
+    }
+    bytes_free(move synth)
+
+    // Verify all 400 resized entries are retrievable
+    check core_bpe_encode_single_token(bpe, "z000") == 1000
+    check core_bpe_encode_single_token(bpe, "z399") == 1399
+    check slice_eq(core_bpe_decode_single_token_bytes(bpe, 1399), "z399")
+
+    // Build a multi-KB corpus and verify encode_ordinary_into == encode_count_and_fnv
+    let mut corpus = bytes_with_cap(8192)
+    for r in 0..100 {
+      bytes_extend(inout corpus, "the quick brown fox jumping over z123 and z399!\n")
+    }
+    let text = bytes_as_slice(corpus)
+    let mut out = vec32_with_cap(2048)
+    core_bpe_encode_ordinary_into(bpe, text, inout out)
+    check out.len > 1000
+
+    let summary = core_bpe_encode_count_and_fnv(bpe, text)
+    let got_count = summary >> 32
+    let got_fnv = summary & 0xFFFFFFFF
+    check got_count == out.len
+
+    let mut want_h: u64 = 0xcbf29ce484222325
+    for i in 0..out.len {
+      let v: u64 = vec32_get(out, i)
+      want_h = (want_h ^ v) * 0x100000001b3
+    }
+    check got_fnv == (want_h & 0xFFFFFFFF)
+
+    let dec = core_bpe_decode_bytes(bpe, out)
+    check slice_eq(bytes_as_slice(dec), text)
+    bytes_free(move dec)
+    vec32_free(move out)
+    bytes_free(move corpus)
+    core_bpe_free(move bpe)
+  }
+}
+
+// ============================================================================
+// 6. HuggingFace `ByteLevel` `tokenizer.json` loader
+// ============================================================================
+
+test "hf_json: added tokens are found inside text and survive a round trip" {
+  provide { Alloc } {
+    let mut tok = core_bpe_new()
+    check tok_load_hf_json(
+      inout tok,
+      "{\"added_tokens\":[{\"id\":0,\"content\":\"<end>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"use_regex\":false},\"model\":{\"type\":\"BPE\",\"vocab\":{\"x\":5,\"y\":6,\"xy\":7},\"merges\":[\"x y\"]}}",
+    )
+    let ids = core_bpe_encode_with_special(tok, "xyx<end>y")
+    check ids.len == 4
+    check vec32_get(ids, 0) == 7
+    check vec32_get(ids, 1) == 5
+    check vec32_get(ids, 2) == 0
+    check vec32_get(ids, 3) == 6
+    let text = core_bpe_decode_bytes(tok, ids)
+    check slice_eq(bytes_as_slice(text), "xyx<end>y")
+    bytes_free(move text)
+    vec32_free(move ids)
+    core_bpe_free(move tok)
+  }
+}
+
+test "hf_json: raw UTF-8 ByteLevel keys and array-format merges" {
+  provide { Alloc } {
+    // Build JSON with raw UTF-8 Ġ (C4 A0) and array merges [["Ġ", "a"], ["Ġa", "b"]]
+    let mut jb = bytes_new()
+    bytes_extend(inout jb, "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"use_regex\":false},\"model\":{\"type\":\"BPE\",\"vocab\":{\"")
+    bytes_push(inout jb, 0xC4)
+    bytes_push(inout jb, 0xA0)
+    bytes_extend(inout jb, "\":10,\"a\":11,\"b\":12,\"")
+    bytes_push(inout jb, 0xC4)
+    bytes_push(inout jb, 0xA0)
+    bytes_extend(inout jb, "a\":13,\"")
+    bytes_push(inout jb, 0xC4)
+    bytes_push(inout jb, 0xA0)
+    bytes_extend(inout jb, "ab\":14},\"merges\":[[\"")
+    bytes_push(inout jb, 0xC4)
+    bytes_push(inout jb, 0xA0)
+    bytes_extend(inout jb, "\",\"a\"],[\"")
+    bytes_push(inout jb, 0xC4)
+    bytes_push(inout jb, 0xA0)
+    bytes_extend(inout jb, "a\",\"b\"]]}}")
+
+    let mut tok = core_bpe_new()
+    check tok_load_hf_json(inout tok, bytes_as_slice(jb))
+    let ids = core_bpe_encode_ordinary(tok, " ab")
+    check ids.len == 1 && vec32_get(ids, 0) == 14
+    let dec = core_bpe_decode_bytes(tok, ids)
+    check slice_eq(bytes_as_slice(dec), " ab")
+    bytes_free(move dec)
+    vec32_free(move ids)
+    core_bpe_free(move tok)
+    bytes_free(move jb)
+  }
+}

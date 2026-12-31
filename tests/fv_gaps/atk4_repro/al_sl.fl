@@ -1,0 +1,19 @@
+fn f(inout a: Buf<u64>, b: Slice<u64>) -> u64
+  requires b.len == 0 || b[0] == 1
+  ensures result <= 1
+{
+  if a.len == 0 || b.len == 0 { return 0 }
+  a[0] = 7
+  b[0]
+} proof { omega }
+
+fn main() with { Fs } {
+  provide { Alloc } {
+  let mut a = BufU64::new()
+  a.push(1)
+  let s = a.as_slice()
+  let r = f(inout a, s)
+  Fs.print_u64(r)
+  a.free()
+  }
+}

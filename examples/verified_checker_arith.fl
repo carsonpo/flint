@@ -1,0 +1,1585 @@
+// verified_checker_arith.fl — Formally verified core integer arithmetic & Farkas / GCD-cut
+// checker kernel for `flint-check-proof` (`crates/flint-check-proof/src/main.rs`), written
+// and machine-checked in Flint with 0 `sorry`, 0 `Unsafe`, 0 `@trusted`, and 100% strict
+// source-bound verification via `flint-check-proof --source --strict-termination`.
+//
+// Verified Components Matching `crates/flint-check-proof/src/main.rs`:
+//   1. Multi-Limb Base-2^32 `BigInt` Magnitude Arithmetic (`u32` limbs, little-endian):
+//      - `val2` / `val3` / `val4`: exact mathematical values in `u128` (`0..=2^128 - 1`).
+//      - `bigint_norm_len`: canonical trailing-zero stripping (`BigInt::norm`).
+//      - `bigint_cmp_mag_slice` & `bigint_cmp_mag4`: arbitrary-length MSB-first magnitude
+//        comparison + 4-limb exact mathematical trichotomy (`0 <=> ==`, `1 <=> <`, `2 <=> >`).
+//      - `bigint_add_mag_slice` & `bigint_add_mag3`: carry-propagating multi-limb addition
+//        (`BigInt::add_mag`) proving per-limb carry recurrence & exact `val4(out) == val3(a) + val3(b)`.
+//      - `bigint_sub_mag_slice` & `bigint_sub_mag4`: borrow-propagating multi-limb subtraction
+//        (`BigInt::sub_mag`) proving per-limb borrow recurrence & exact `val4(out) == val4(a) - val4(b)`
+//        with zero underflow and canonical normalization.
+//      - `bigint_mul_by_limb_slice` & `bigint_mul_mag_2x2`: single-limb & 2x2 schoolbook
+//        base-2^32 multiplication (`BigInt::mul`) proving exact `val4(out) == val2(a) * val2(b)`.
+//   2. Exact Division, Ceiling/Floor Division & Euclidean GCD:
+//      - `checker_div_rem_u64` & `checker_div_rem_bit_step`: exact division/remainder
+//        `a == q * d + r && r < d` plus binary restoring long-division bit step (`BigInt::div_rem_pos`).
+//      - `checker_div_ceil_pos_i64` & `checker_div_floor_pos_i64`: exact signed ceiling & floor
+//        division for `d >= 1` (`BigInt::div_ceil_pos` used in `cut_step`).
+//      - `checker_gcd_u64`: recursive Euclidean GCD (`decreases b`) proving `result >= 1` and
+//        exact common divisibility `a % result == 0 && b % result == 0`.
+//   3. Signed `BigInt` Arithmetic (Sign + Magnitude matching `BigInt::{neg_val, cmp, add, sub, mul}`):
+//      - Canonical zero invariant `(mag == 0) => (neg == 0)` and exact signed `i128` semantics
+//        across `bigint_signed_neg`, `bigint_signed_cmp`, `bigint_signed_add`, `bigint_signed_sub`,
+//        and `bigint_signed_mul`.
+//   4. Verified Farkas & Chvatal-Gomory GCD-Cut Checker Kernel + Soundness Theorems:
+//      - `check_farkas_i64`: checks `lam[i] >= 0`, `col_sum(A, lam, m, j) == 0` for all columns `j`,
+//        and `rhs_sum(b, lam, m) < 0`.
+//      - `farkas_double_sum_swap` & `farkas_soundness`: full mathematical proof (nested induction)
+//        that any feasible integer assignment `x` forces `rhs_sum(b, lam, m) >= 0`, so
+//        `check_farkas_i64 == 1` is impossible whenever a solution exists!
+//      - `check_eq_gcd_i64` + `eq_gcd_soundness`: proves `g >= 2`, `a[j] % g == 0`, `b % g != 0`
+//        implies `dot(a, x, n) != b` for every integer vector `x`.
+//      - `check_cg_cut_i64` + `cg_cut_floor_soundness` + `cg_cut_ceil_soundness`: proves
+//        Chvatal-Gomory floor-cut `dot(a/g, x) <= floor(b/g)` and `flint-check-proof`'s
+//        ceiling-cut `g * S + c <= 0 => S + ceil(c/g) <= 0`.
+
+// ============================================================================
+// Part 1: Base-2^32 Multi-Limb `BigInt` Magnitude Arithmetic
+// ============================================================================
+
+spec fn val2(l0: u32, l1: u32) -> u128 {
+  (l0 as u128) + (l1 as u128) * 4294967296
+}
+
+spec fn val3(l0: u32, l1: u32, l2: u32) -> u128 {
+  (l0 as u128)
+    + (l1 as u128) * 4294967296
+    + (l2 as u128) * 18446744073709551616
+}
+
+spec fn val4(l0: u32, l1: u32, l2: u32, l3: u32) -> u128 {
+  (l0 as u128)
+    + (l1 as u128) * 4294967296
+    + (l2 as u128) * 18446744073709551616
+    + (l3 as u128) * 79228162514264337593543950336
+}
+
+lemma mul_u32_ub(x: u32, y: u32)
+  ensures (x as u64) * (y as u64) >= 0
+  ensures (x as u64) * (y as u64) <= 18446744065119617025
+{
+  omega
+}
+
+lemma u64_limb_split(x: u64)
+  ensures (x % 4294967296) <= 4294967295
+  ensures (x / 4294967296) <= 4294967295
+  ensures ((x % 4294967296) % 4294967296) == (x % 4294967296)
+  ensures ((x / 4294967296) % 4294967296) == (x / 4294967296)
+  ensures (x % 4294967296) + (x / 4294967296) * 4294967296 == x
+{
+  assert (x / 4294967296) < 4294967296
+  omega
+}
+
+// 1a. Canonical normalization (`BigInt::norm`: strip trailing zero limbs)
+fn bigint_norm_len(limbs: Slice<u32>, len: usize) -> usize
+  requires len <= limbs.len
+  ensures result <= len
+  ensures forall k in result..len: limbs[k] == 0
+  ensures (result > 0) => (limbs[result - 1] != 0)
+{
+  let mut cur: usize = len
+  while cur > 0 && limbs[cur - 1] == 0
+    invariant cur <= len && len <= limbs.len
+    invariant forall k in cur..len: limbs[k] == 0
+    decreases cur
+  {
+    cur = cur - 1
+  }
+  cur
+} proof {
+  omega
+}
+
+theorem norm_trailing_zeros_preserve_val4(l0: u32, l1: u32, l2: u32, l3: u32)
+  ensures (l3 == 0) => (val4(l0, l1, l2, l3) == val3(l0, l1, l2))
+  ensures (l2 == 0 && l3 == 0) => (val4(l0, l1, l2, l3) == val2(l0, l1))
+  ensures (l0 == 0 && l1 == 0 && l2 == 0 && l3 == 0) => (val4(l0, l1, l2, l3) == 0)
+{
+  omega
+}
+
+// 1b. Arbitrary-length canonical magnitude comparison (`BigInt::cmp_mag`)
+// Returns: 0 (Equal), 1 (Less), 2 (Greater).
+fn bigint_cmp_mag_slice(a: Slice<u32>, la: usize, b: Slice<u32>, lb: usize) -> u64
+  requires la <= a.len && lb <= b.len
+  ensures result == 0 || result == 1 || result == 2
+  ensures (result == 0) => (la == lb && (forall k in 0..la: a[k] == b[k]))
+  ensures (la == lb && (forall k in 0..la: a[k] == b[k])) => (result == 0)
+  ensures (la < lb) => (result == 1)
+  ensures (la > lb) => (result == 2)
+{
+  if la < lb {
+    return 1
+  }
+  if la > lb {
+    return 2
+  }
+  let mut i: usize = la
+  while i > 0
+    invariant i <= la && la == lb
+    invariant forall k in i..la: a[k] == b[k]
+    decreases i
+  {
+    let idx: usize = i - 1
+    if a[idx] < b[idx] {
+      return 1
+    }
+    if a[idx] > b[idx] {
+      return 2
+    }
+    i = idx
+  }
+  0
+} proof {
+  omega
+}
+
+// 4-limb exact mathematical magnitude trichotomy (`val4(a)` vs `val4(b)`).
+fn bigint_cmp_mag4(a: Slice<u32>, b: Slice<u32>) -> u64
+  requires a.len >= 4 && b.len >= 4
+  ensures result == 0 || result == 1 || result == 2
+  ensures (result == 0) => (val4(a[0], a[1], a[2], a[3]) == val4(b[0], b[1], b[2], b[3]))
+  ensures (val4(a[0], a[1], a[2], a[3]) == val4(b[0], b[1], b[2], b[3])) => (result == 0)
+  ensures (result == 1) => (val4(a[0], a[1], a[2], a[3]) < val4(b[0], b[1], b[2], b[3]))
+  ensures (val4(a[0], a[1], a[2], a[3]) < val4(b[0], b[1], b[2], b[3])) => (result == 1)
+  ensures (result == 2) => (val4(a[0], a[1], a[2], a[3]) > val4(b[0], b[1], b[2], b[3]))
+  ensures (val4(a[0], a[1], a[2], a[3]) > val4(b[0], b[1], b[2], b[3])) => (result == 2)
+{
+  if a[3] < b[3] { return 1 }
+  if a[3] > b[3] { return 2 }
+  if a[2] < b[2] { return 1 }
+  if a[2] > b[2] { return 2 }
+  if a[1] < b[1] { return 1 }
+  if a[1] > b[1] { return 2 }
+  if a[0] < b[0] { return 1 }
+  if a[0] > b[0] { return 2 }
+  0
+} proof {
+  omega
+}
+
+// 1c. Carry-propagating multi-limb unsigned addition (`BigInt::add_mag`)
+fn bigint_add_mag_slice(
+  a: Slice<u32>,
+  b: Slice<u32>,
+  n: usize,
+  inout out: [64]u32,
+  inout carries: [65]u64
+) -> u64
+  requires n <= 64 && n <= a.len && n <= b.len
+  ensures result == 0 || result == 1
+  ensures carries[0] == 0
+  ensures result == carries[n]
+  ensures forall i in 0..n: (
+    (out[i] as u64) + carries[i + 1] * 4294967296 == (a[i] as u64) + (b[i] as u64) + carries[i]
+    && carries[i + 1] <= 1
+  )
+{
+  let mut c: u64 = 0
+  carries[0] = 0
+  let mut i: usize = 0
+  while i < n
+    invariant i <= n && n <= 64
+    invariant c <= 1 && carries[0] == 0 && c == carries[i]
+    invariant forall k in 0..i: (
+      (out[k] as u64) + carries[k + 1] * 4294967296 == (a[k] as u64) + (b[k] as u64) + carries[k]
+      && carries[k + 1] <= 1
+    )
+    decreases n - i
+  {
+    let s: u64 = (a[i] as u64) + (b[i] as u64) + c
+    use_lemma u64_limb_split(s)
+    let lo: u32 = (s % 4294967296) as u32
+    let nc: u64 = s / 4294967296
+    out[i] = lo
+    carries[i + 1] = nc
+    c = nc
+    i = i + 1
+  }
+  c
+} proof {
+  omega
+}
+
+// Exact 4-limb canonical length helper (passes `out: [4]u32` directly — zero branch explosion!).
+fn bigint_norm_len4(a: [4]u32) -> usize
+  ensures result <= 4
+  ensures forall k in result..4: a[k] == 0
+  ensures (result > 0) => (a[result - 1] != 0)
+{
+  let mut cur: usize = 4
+  while cur > 0 && a[cur - 1] == 0
+    invariant cur <= 4
+    invariant forall k in cur..4: a[k] == 0
+    decreases cur
+  {
+    cur = cur - 1
+  }
+  cur
+} proof {
+  omega
+}
+
+// Single-limb carry step (`BigInt::add_mag` loop body): keeps multi-limb VCs linear and tiny.
+fn bigint_add_limb_step(av: u32, bv: u32, c: u64, inout out_c: [1]u64) -> u32
+  requires c == 0 || c == 1
+  ensures out_c[0] == 0 || out_c[0] == 1
+  ensures (result as u64) + out_c[0] * 4294967296 == (av as u64) + (bv as u64) + c
+{
+  let s: u64 = (av as u64) + (bv as u64) + c
+  use_lemma u64_limb_split(s)
+  out_c[0] = s / 4294967296
+  let r: u32 = (s % 4294967296) as u32
+  r
+} proof {
+  omega
+}
+
+// Exact 3-limb + 3-limb -> 4-limb addition proving `val4(out) == val3(a) + val3(b)` + canonical norm.
+fn bigint_add_mag3(a: Slice<u32>, b: Slice<u32>, inout out: [4]u32, inout c_slot: [1]u64) -> usize
+  requires a.len >= 3 && b.len >= 3
+  ensures result <= 4
+  ensures val4(out[0], out[1], out[2], out[3]) == val3(a[0], a[1], a[2]) + val3(b[0], b[1], b[2])
+  ensures forall k in result..4: out[k] == 0
+  ensures (result > 0) => (out[result - 1] != 0)
+{
+  let o0: u32 = bigint_add_limb_step(a[0], b[0], 0, inout c_slot)
+  let c1: u64 = c_slot[0]
+  let o1: u32 = bigint_add_limb_step(a[1], b[1], c1, inout c_slot)
+  let c2: u64 = c_slot[0]
+  let o2: u32 = bigint_add_limb_step(a[2], b[2], c2, inout c_slot)
+  let c3: u64 = c_slot[0]
+  let o3: u32 = if c3 == 1 { 1 } else { 0 }
+
+  out[0] = o0
+  out[1] = o1
+  out[2] = o2
+  out[3] = o3
+  bigint_norm_len4(out)
+} proof {
+  omega
+}
+
+// 1d. Borrow-propagating multi-limb unsigned subtraction (`BigInt::sub_mag`)
+fn bigint_sub_mag_slice(
+  a: Slice<u32>,
+  b: Slice<u32>,
+  n: usize,
+  inout out: [64]u32,
+  inout borrows: [65]u64
+) -> u64
+  requires n <= 64 && n <= a.len && n <= b.len
+  ensures result == 0 || result == 1
+  ensures borrows[0] == 0
+  ensures result == borrows[n]
+  ensures forall i in 0..n: (
+    (out[i] as u64) + (b[i] as u64) + borrows[i] == (a[i] as u64) + borrows[i + 1] * 4294967296
+    && borrows[i + 1] <= 1
+  )
+{
+  let mut br: u64 = 0
+  borrows[0] = 0
+  let mut i: usize = 0
+  while i < n
+    invariant i <= n && n <= 64
+    invariant br <= 1 && borrows[0] == 0 && br == borrows[i]
+    invariant forall k in 0..i: (
+      (out[k] as u64) + (b[k] as u64) + borrows[k] == (a[k] as u64) + borrows[k + 1] * 4294967296
+      && borrows[k + 1] <= 1
+    )
+    decreases n - i
+  {
+    let av: i64 = a[i] as i64
+    let bv: i64 = b[i] as i64
+    let brv: i64 = br as i64
+    let d: i64 = av - bv - brv
+    if d < 0 {
+      let adj: u64 = (d + 4294967296) as u64
+      use_lemma u64_limb_split(adj)
+      out[i] = (adj % 4294967296) as u32
+      borrows[i + 1] = 1
+      br = 1
+    } else {
+      let pos: u64 = d as u64
+      use_lemma u64_limb_split(pos)
+      out[i] = (pos % 4294967296) as u32
+      borrows[i + 1] = 0
+      br = 0
+    }
+    i = i + 1
+  }
+  br
+} proof {
+  omega
+}
+
+// Single-limb borrow step (`BigInt::sub_mag` loop body): zero branch explosion in multi-limb callers.
+fn bigint_sub_limb_step(av: u32, bv: u32, br: u64, inout out_br: [1]u64) -> u32
+  requires br == 0 || br == 1
+  ensures out_br[0] == 0 || out_br[0] == 1
+  ensures (result as u64) + (bv as u64) + br == (av as u64) + out_br[0] * 4294967296
+{
+  let d: i64 = (av as i64) - (bv as i64) - (br as i64)
+  if d < 0 {
+    let w: u64 = (d + 4294967296) as u64
+    use_lemma u64_limb_split(w)
+    out_br[0] = 1
+    let r: u32 = (w % 4294967296) as u32
+    return r
+  }
+  let w: u64 = d as u64
+  use_lemma u64_limb_split(w)
+  out_br[0] = 0
+  let r: u32 = (w % 4294967296) as u32
+  r
+} proof {
+  omega
+}
+
+// Exact 4-limb subtraction (`val4(a) >= val4(b)`) proving `val4(out) == val4(a) - val4(b)`
+// with zero underflow and canonical normalized length.
+fn bigint_sub_mag4(a: Slice<u32>, b: Slice<u32>, inout out: [4]u32, inout br_slot: [1]u64) -> usize
+  requires a.len >= 4 && b.len >= 4
+  requires val4(a[0], a[1], a[2], a[3]) >= val4(b[0], b[1], b[2], b[3])
+  ensures result <= 4
+  ensures br_slot[0] == 0
+  ensures val4(out[0], out[1], out[2], out[3]) == val4(a[0], a[1], a[2], a[3]) - val4(b[0], b[1], b[2], b[3])
+  ensures forall k in result..4: out[k] == 0
+  ensures (result > 0) => (out[result - 1] != 0)
+{
+  let o0: u32 = bigint_sub_limb_step(a[0], b[0], 0, inout br_slot)
+  let br1: u64 = br_slot[0]
+  let o1: u32 = bigint_sub_limb_step(a[1], b[1], br1, inout br_slot)
+  let br2: u64 = br_slot[0]
+  let o2: u32 = bigint_sub_limb_step(a[2], b[2], br2, inout br_slot)
+  let br3: u64 = br_slot[0]
+  let o3: u32 = bigint_sub_limb_step(a[3], b[3], br3, inout br_slot)
+
+  out[0] = o0
+  out[1] = o1
+  out[2] = o2
+  out[3] = o3
+  bigint_norm_len4(out)
+} proof {
+  omega
+}
+
+// Runtime-callable wrapper around `bigint_sub_mag4`: verifies `a >= b` via `bigint_cmp_mag4`
+// first, returning `5` on underflow or canonical length `0..=4` with exact `val4(a) - val4(b)`.
+fn bigint_sub_mag4_checked(a: Slice<u32>, b: Slice<u32>, inout out: [4]u32, inout br_slot: [1]u64) -> usize
+  requires a.len >= 4 && b.len >= 4
+  ensures result <= 5
+  ensures (result <= 4) => (
+    br_slot[0] == 0
+    && val4(a[0], a[1], a[2], a[3]) >= val4(b[0], b[1], b[2], b[3])
+    && val4(out[0], out[1], out[2], out[3]) == val4(a[0], a[1], a[2], a[3]) - val4(b[0], b[1], b[2], b[3])
+  )
+  ensures (result == 5) => (val4(a[0], a[1], a[2], a[3]) < val4(b[0], b[1], b[2], b[3]))
+{
+  if bigint_cmp_mag4(a, b) == 1 {
+    return 5
+  }
+  bigint_sub_mag4(a, b, inout out, inout br_slot)
+} proof {
+  omega
+}
+
+// 1e. Single-limb & 2x2 Schoolbook Multi-Limb Multiplication (`BigInt::mul`)
+fn bigint_mul_by_limb_slice(
+  a: Slice<u32>,
+  n: usize,
+  k: u32,
+  inout out: [64]u32,
+  inout carries: [65]u64
+) -> u32
+  requires n <= 64 && n <= a.len
+  ensures carries[0] == 0
+  ensures (result as u64) == carries[n]
+  ensures forall i in 0..n: (
+    (out[i] as u64) + carries[i + 1] * 4294967296 == (a[i] as u64) * (k as u64) + carries[i]
+    && carries[i + 1] <= 4294967295
+  )
+{
+  let mut c: u64 = 0
+  carries[0] = 0
+  let mut i: usize = 0
+  while i < n
+    invariant i <= n && n <= 64
+    invariant c <= 4294967295 && carries[0] == 0 && c == carries[i]
+    invariant forall j in 0..i: (
+      (out[j] as u64) + carries[j + 1] * 4294967296 == (a[j] as u64) * (k as u64) + carries[j]
+      && carries[j + 1] <= 4294967295
+    )
+    decreases n - i
+  {
+    let av: u32 = a[i]
+    use_lemma mul_u32_ub(av, k)
+    let p: u64 = (av as u64) * (k as u64) + c
+    use_lemma u64_limb_split(p)
+    let lo: u32 = (p % 4294967296) as u32
+    let nc: u64 = p / 4294967296
+    out[i] = lo
+    carries[i + 1] = nc
+    c = nc
+    i = i + 1
+  }
+  use_lemma u64_limb_split(c)
+  let top: u32 = (c % 4294967296) as u32
+  top
+} proof {
+  omega
+}
+
+// Single-limb multiply-accumulate step (`BigInt::mul` inner step): `a * b + add1 + add2 = lo + hi * 2^32`.
+fn bigint_mul_add_step(a: u32, b: u32, add1: u64, add2: u64, inout out_hi: [1]u64) -> u32
+  requires add1 <= 4294967295 && add2 <= 4294967295
+  ensures out_hi[0] <= 4294967295
+  ensures (result as u64) + out_hi[0] * 4294967296 == (a as u64) * (b as u64) + add1 + add2
+{
+  use_lemma mul_u32_ub(a, b)
+  let p: u64 = (a as u64) * (b as u64) + add1 + add2
+  use_lemma u64_limb_split(p)
+  out_hi[0] = p / 4294967296
+  let lo: u32 = (p % 4294967296) as u32
+  lo
+} proof {
+  omega
+}
+
+// Exact 2-limb x 2-limb -> 4-limb schoolbook multiplication (`val4(out) == val2(a) * val2(b)`).
+fn bigint_mul_mag_2x2(a0: u32, a1: u32, b0: u32, b1: u32, inout out: [4]u32, inout hi_slot: [1]u64) -> usize
+  ensures result <= 4
+  ensures val4(out[0], out[1], out[2], out[3]) == val2(a0, a1) * val2(b0, b1)
+  ensures forall k in result..4: out[k] == 0
+  ensures (result > 0) => (out[result - 1] != 0)
+{
+  let o0: u32 = bigint_mul_add_step(a0, b0, 0, 0, inout hi_slot)
+  let c01: u64 = hi_slot[0]
+
+  let t1_u32: u32 = bigint_mul_add_step(a0, b1, c01, 0, inout hi_slot)
+  let c02: u64 = hi_slot[0]
+
+  let o1: u32 = bigint_mul_add_step(a1, b0, t1_u32 as u64, 0, inout hi_slot)
+  let c12: u64 = hi_slot[0]
+
+  let o2: u32 = bigint_mul_add_step(a1, b1, c02, c12, inout hi_slot)
+  let o3_u64: u64 = hi_slot[0]
+  use_lemma u64_limb_split(o3_u64)
+  let o3: u32 = (o3_u64 % 4294967296) as u32
+
+  out[0] = o0
+  out[1] = o1
+  out[2] = o2
+  out[3] = o3
+  bigint_norm_len4(out)
+} proof {
+  omega
+}
+
+// ============================================================================
+// Part 2: Exact Division/Remainder, Ceiling/Floor Division & Euclidean GCD
+// ============================================================================
+
+// Exact unsigned division/remainder step (`a == q * d + r && r < d`).
+fn checker_div_rem_u64(a: u64, d: u64, inout qr: [2]u64) -> u64
+  requires d >= 1
+  ensures (qr[0] as u128) * (d as u128) + (qr[1] as u128) == (a as u128)
+  ensures qr[1] < d
+{
+  let q: u64 = a / d
+  let r: u64 = a % d
+  qr[0] = q
+  qr[1] = r
+  q
+} proof {
+  omega
+}
+
+// Binary restoring long-division bit step matching `BigInt::div_rem_pos`'s loop body:
+// shifts `(q, r)` left by 1 bringing in `bit in {0, 1}`, then subtracts `d` if `r' >= d`.
+fn checker_div_rem_bit_step(
+  q: u64,
+  r: u64,
+  d: u64,
+  bit: u64,
+  inout qr: [2]u64
+) -> u64
+  requires d >= 1 && d <= 4294967295
+  requires q <= 4294967295 && r < d && (bit == 0 || bit == 1)
+  ensures (qr[0] as u128) * (d as u128) + (qr[1] as u128)
+    == ((q as u128) * (d as u128) + (r as u128)) * 2 + (bit as u128)
+  ensures qr[1] < d
+{
+  let r_shift: u64 = r * 2 + bit
+  let q_shift: u64 = q * 2
+  if r_shift >= d {
+    qr[0] = q_shift + 1
+    qr[1] = r_shift - d
+  } else {
+    qr[0] = q_shift
+    qr[1] = r_shift
+  }
+  qr[0]
+} proof {
+  omega
+}
+
+// Signed ceiling division (`BigInt::div_ceil_pos` used in `flint-check-proof`'s `cut_step`).
+fn checker_div_ceil_pos_i64(a: i64, d: i64) -> i64
+  requires d >= 1 && d <= 1000000
+  requires a >= -1000000000 && a <= 1000000000
+  ensures (result - 1) * d < a && a <= result * d
+{
+  if a >= 0 {
+    let q: i64 = a / d
+    let r: i64 = a % d
+    if r == 0 {
+      return q
+    }
+    return q + 1
+  }
+  let pos_a: i64 = 0 - a
+  let q: i64 = pos_a / d
+  let r: i64 = pos_a % d
+  assert pos_a == q * d + r && r >= 0 && r < d
+  let res: i64 = 0 - q
+  res
+} proof {
+  omega
+}
+
+// Signed floor division (used in Chvatal-Gomory floor cut `sum_j (a_j / g) x_j <= floor(b / g)`).
+fn checker_div_floor_pos_i64(a: i64, d: i64) -> i64
+  requires d >= 1 && d <= 1000000
+  requires a >= -1000000000 && a <= 1000000000
+  ensures result * d <= a && a < (result + 1) * d
+{
+  if a >= 0 {
+    return a / d
+  }
+  let pos_a: i64 = 0 - a
+  let q: i64 = pos_a / d
+  let r: i64 = pos_a % d
+  assert pos_a == q * d + r && r >= 0 && r < d
+  if r == 0 {
+    return 0 - q
+  }
+  let res: i64 = 0 - q - 1
+  res
+} proof {
+  omega
+}
+
+lemma mod_add_mul_zero(a: u64, b: u64, q: u64, r: u64, g: u64)
+  requires g >= 1
+  requires a == q * b + r
+  requires b % g == 0 && r % g == 0
+  ensures a % g == 0
+{
+  assert b == (b / g) * g
+  assert r == (r / g) * g
+  assert q * b == q * ((b / g) * g)
+  assert q * ((b / g) * g) + (r / g) * g == (q * (b / g) + (r / g)) * g
+  assert a == (q * (b / g) + (r / g)) * g
+  assert ((q * (b / g) + (r / g)) * g) % g == 0
+  omega
+}
+
+// Recursive Euclidean GCD with strict termination (`decreases b`) and common-divisor proof.
+fn checker_gcd_u64(a: u64, b: u64) -> u64
+  requires a > 0 || b > 0
+  ensures result >= 1
+  ensures a % result == 0 && b % result == 0
+  decreases b
+{
+  if b == 0 {
+    return a
+  }
+  let r: u64 = a % b
+  let g: u64 = checker_gcd_u64(b, r)
+  let q: u64 = a / b
+  use_lemma mod_add_mul_zero(a, b, q, r, g)
+  g
+} proof {
+  omega
+}
+
+// ============================================================================
+// Part 3: Signed `BigInt` Arithmetic (Sign + Magnitude)
+// ============================================================================
+// Mirrors `BigInt { neg: bool, limbs: Vec<u32> }` with canonical zero (`mag == 0 => neg == 0`).
+
+spec fn signed_val(neg: u64, mag: u64) -> i128 {
+  if neg == 1 { 0 - (mag as i128) } else { mag as i128 }
+}
+
+fn bigint_signed_neg(neg: u64, mag: u64, inout out: [2]u64) -> i128
+  requires neg == 0 || neg == 1
+  requires mag != 0 || neg == 0
+  ensures out[0] == 0 || out[0] == 1
+  ensures (out[1] == 0) => (out[0] == 0)
+  ensures (out[0] == 0) => (result == (out[1] as i128))
+  ensures (out[0] == 1) => (result == 0 - (out[1] as i128))
+  ensures result == 0 - signed_val(neg, mag)
+{
+  if mag == 0 {
+    out[0] = 0
+    out[1] = 0
+    return 0
+  }
+  if neg == 0 {
+    out[0] = 1
+    out[1] = mag
+    return 0 - (mag as i128)
+  }
+  out[0] = 0
+  out[1] = mag
+  mag as i128
+} proof {
+  omega
+}
+
+// Exact signed comparison matching `Ord for BigInt` (`0 <=> ==`, `1 <=> <`, `2 <=> >`).
+fn bigint_signed_cmp(an: u64, am: u64, bn: u64, bm: u64) -> u64
+  requires (an == 0 || an == 1) && (bn == 0 || bn == 1)
+  requires am != 0 || an == 0
+  requires bm != 0 || bn == 0
+  ensures result == 0 || result == 1 || result == 2
+  ensures (result == 0) => (signed_val(an, am) == signed_val(bn, bm))
+  ensures (signed_val(an, am) == signed_val(bn, bm)) => (result == 0)
+  ensures (result == 1) => (signed_val(an, am) < signed_val(bn, bm))
+  ensures (signed_val(an, am) < signed_val(bn, bm)) => (result == 1)
+  ensures (result == 2) => (signed_val(an, am) > signed_val(bn, bm))
+  ensures (signed_val(an, am) > signed_val(bn, bm)) => (result == 2)
+{
+  if an == 1 && bn == 0 { return 1 }
+  if an == 0 && bn == 1 { return 2 }
+  if an == 0 {
+    if am < bm { return 1 }
+    if am > bm { return 2 }
+    return 0
+  }
+  // Both negative: larger magnitude means smaller signed value!
+  if bm < am { return 1 }
+  if bm > am { return 2 }
+  0
+} proof {
+  omega
+}
+
+// Exact signed addition matching `BigInt::add` sign-and-magnitude case split.
+fn bigint_signed_add(an: u64, am: u64, bn: u64, bm: u64, inout out: [2]u64) -> i128
+  requires (an == 0 || an == 1) && (bn == 0 || bn == 1)
+  requires am != 0 || an == 0
+  requires bm != 0 || bn == 0
+  requires am <= 9000000000000000000 && bm <= 9000000000000000000
+  ensures out[0] == 0 || out[0] == 1
+  ensures (out[1] == 0) => (out[0] == 0)
+  ensures (out[0] == 0) => (result == (out[1] as i128))
+  ensures (out[0] == 1) => (result == 0 - (out[1] as i128))
+  ensures result == signed_val(an, am) + signed_val(bn, bm)
+{
+  if an == bn {
+    let sm: u64 = am + bm
+    if sm == 0 {
+      out[0] = 0
+      out[1] = 0
+      return 0
+    }
+    out[0] = an
+    out[1] = sm
+    if an == 1 {
+      return 0 - (sm as i128)
+    }
+    return sm as i128
+  }
+  if am == bm {
+    out[0] = 0
+    out[1] = 0
+    return 0
+  }
+  if am > bm {
+    let dm: u64 = am - bm
+    out[0] = an
+    out[1] = dm
+    if an == 1 {
+      return 0 - (dm as i128)
+    }
+    return dm as i128
+  }
+  let dm: u64 = bm - am
+  out[0] = bn
+  out[1] = dm
+  if bn == 1 {
+    return 0 - (dm as i128)
+  }
+  dm as i128
+} proof {
+  omega
+}
+
+// Exact signed subtraction matching `BigInt::sub` (`self.add(&o.neg_val())`).
+fn bigint_signed_sub(an: u64, am: u64, bn: u64, bm: u64, inout out: [2]u64) -> i128
+  requires (an == 0 || an == 1) && (bn == 0 || bn == 1)
+  requires am != 0 || an == 0
+  requires bm != 0 || bn == 0
+  requires am <= 9000000000000000000 && bm <= 9000000000000000000
+  ensures out[0] == 0 || out[0] == 1
+  ensures (out[1] == 0) => (out[0] == 0)
+  ensures (out[0] == 0) => (result == (out[1] as i128))
+  ensures (out[0] == 1) => (result == 0 - (out[1] as i128))
+  ensures result == signed_val(an, am) - signed_val(bn, bm)
+{
+  let mut neg_b: u64 = 0
+  if bm > 0 {
+    if bn == 0 {
+      neg_b = 1
+    } else {
+      neg_b = 0
+    }
+  }
+  bigint_signed_add(an, am, neg_b, bm, inout out)
+} proof {
+  omega
+}
+
+lemma signed_mul_pos_nonzero(am: u64, bm: u64)
+  requires am >= 1 && am <= 4294967295 && bm >= 1 && bm <= 4294967295
+  ensures am * bm >= 1
+  ensures (0 - (am as i128)) * (bm as i128) == 0 - (am as i128) * (bm as i128)
+  ensures (am as i128) * (0 - (bm as i128)) == 0 - (am as i128) * (bm as i128)
+  ensures (0 - (am as i128)) * (0 - (bm as i128)) == (am as i128) * (bm as i128)
+{
+  assert (am - 1) * bm >= 0
+  omega
+}
+
+// Exact signed multiplication matching `BigInt::mul` (`neg = self.neg != o.neg`, canonical zero).
+fn bigint_signed_mul(an: u64, am: u64, bn: u64, bm: u64, inout out: [2]u64) -> i128
+  requires (an == 0 || an == 1) && (bn == 0 || bn == 1)
+  requires am != 0 || an == 0
+  requires bm != 0 || bn == 0
+  requires am <= 4294967295 && bm <= 4294967295
+  ensures out[0] == 0 || out[0] == 1
+  ensures (out[1] == 0) => (out[0] == 0)
+  ensures (out[0] == 0) => (result == (out[1] as i128))
+  ensures (out[0] == 1) => (result == 0 - (out[1] as i128))
+  ensures result == signed_val(an, am) * signed_val(bn, bm)
+{
+  if am == 0 || bm == 0 {
+    out[0] = 0
+    out[1] = 0
+    return 0
+  }
+  use_lemma signed_mul_pos_nonzero(am, bm)
+  let pm: u64 = am * bm
+  if an != bn {
+    out[0] = 1
+    out[1] = pm
+    return 0 - (pm as i128)
+  }
+  out[0] = 0
+  out[1] = pm
+  pm as i128
+} proof {
+  omega
+}
+
+// ============================================================================
+// Part 4: Verified Farkas & GCD-Cut Checker Kernel + Soundness Theorems
+// ============================================================================
+// Constraint system: `m` linear inequalities `sum_{j=0..n} A[r*64 + j] * x[j] <= b[r]`.
+
+spec fn row_dot(a: Slice<i64>, x: Slice<i64>, row: usize, k: usize) -> i64
+  requires row < 64 && k <= 64 && k <= x.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  ensures result >= -100000000 * k && result <= 100000000 * k
+  ensures result >= -6400000000 && result <= 6400000000
+  decreases k
+{
+  if k == 0 {
+    0
+  } else {
+    row_dot(a, x, row, k - 1) + a[row * 64 + (k - 1)] * x[k - 1]
+  }
+}
+
+spec fn col_sum(a: Slice<i64>, lam: Slice<i64>, rows: usize, j: usize) -> i64
+  requires rows <= 64 && j < 64 && rows <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  ensures result >= -100000000 * rows && result <= 100000000 * rows
+  ensures result >= -6400000000 && result <= 6400000000
+  decreases rows
+{
+  if rows == 0 {
+    0
+  } else {
+    col_sum(a, lam, rows - 1, j) + lam[rows - 1] * a[(rows - 1) * 64 + j]
+  }
+}
+
+spec fn rhs_sum(b: Slice<i64>, lam: Slice<i64>, rows: usize) -> i64
+  requires rows <= 64 && rows <= b.len && rows <= lam.len
+  requires forall r in 0..b.len: (b[r] >= -1000000000 && b[r] <= 1000000000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  ensures result >= -10000000000000 * rows && result <= 10000000000000 * rows
+  decreases rows
+{
+  if rows == 0 {
+    0
+  } else {
+    rhs_sum(b, lam, rows - 1) + lam[rows - 1] * b[rows - 1]
+  }
+}
+
+spec fn weighted_rows(a: Slice<i64>, x: Slice<i64>, lam: Slice<i64>, rows: usize, cols: usize) -> i64
+  requires rows <= 64 && cols <= 64 && cols <= x.len && rows <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  ensures result >= -64000000000000 * rows && result <= 64000000000000 * rows
+  decreases rows
+{
+  if rows == 0 {
+    0
+  } else {
+    weighted_rows(a, x, lam, rows - 1, cols) + lam[rows - 1] * row_dot(a, x, rows - 1, cols)
+  }
+}
+
+spec fn weighted_cols(a: Slice<i64>, x: Slice<i64>, lam: Slice<i64>, rows: usize, cols: usize) -> i64
+  requires rows <= 64 && cols <= 64 && cols <= x.len && rows <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  ensures result >= -64000000000000 * cols && result <= 64000000000000 * cols
+  decreases cols
+{
+  if cols == 0 {
+    0
+  } else {
+    weighted_cols(a, x, lam, rows, cols - 1) + col_sum(a, lam, rows, cols - 1) * x[cols - 1]
+  }
+}
+
+lemma weighted_cols_zero_rows(a: Slice<i64>, x: Slice<i64>, lam: Slice<i64>, cols: usize)
+  requires cols <= 64 && cols <= x.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  ensures weighted_cols(a, x, lam, 0, cols) == 0
+{
+  induction cols {
+    omega
+  } step {
+    assert col_sum(a, lam, 0, cols) == 0
+    omega
+  }
+}
+
+lemma weighted_cols_add_row(a: Slice<i64>, x: Slice<i64>, lam: Slice<i64>, rows: usize, cols: usize)
+  requires rows < 64 && cols <= 64 && cols <= x.len && rows + 1 <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  ensures weighted_cols(a, x, lam, rows + 1, cols)
+    == weighted_cols(a, x, lam, rows, cols) + lam[rows] * row_dot(a, x, rows, cols)
+{
+  induction cols {
+    omega
+  } step {
+    assert col_sum(a, lam, rows + 1, cols) == col_sum(a, lam, rows, cols) + lam[rows] * a[rows * 64 + cols]
+    assert row_dot(a, x, rows, cols + 1) == row_dot(a, x, rows, cols) + a[rows * 64 + cols] * x[cols]
+    assert (col_sum(a, lam, rows, cols) + lam[rows] * a[rows * 64 + cols]) * x[cols] - col_sum(a, lam, rows, cols) * x[cols]
+      == lam[rows] * (row_dot(a, x, rows, cols) + a[rows * 64 + cols] * x[cols]) - lam[rows] * row_dot(a, x, rows, cols)
+    omega
+  }
+}
+
+// Double-sum interchange: `sum_r lam[r] * (sum_j A[r,j]*x[j]) == sum_j (sum_r lam[r]*A[r,j]) * x[j]`.
+theorem farkas_double_sum_swap(a: Slice<i64>, x: Slice<i64>, lam: Slice<i64>, rows: usize, cols: usize)
+  requires rows <= 64 && cols <= 64 && cols <= x.len && rows <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  ensures weighted_rows(a, x, lam, rows, cols) == weighted_cols(a, x, lam, rows, cols)
+{
+  induction rows {
+    use_lemma weighted_cols_zero_rows(a, x, lam, cols)
+    omega
+  } step {
+    use_lemma weighted_cols_add_row(a, x, lam, rows, cols)
+    omega
+  }
+}
+
+lemma weighted_cols_all_zero(a: Slice<i64>, x: Slice<i64>, lam: Slice<i64>, rows: usize, cols: usize)
+  requires rows <= 64 && cols <= 64 && cols <= x.len && rows <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  requires forall j in 0..cols: (col_sum(a, lam, rows, j) == 0)
+  ensures weighted_cols(a, x, lam, rows, cols) == 0
+{
+  induction cols {
+    omega
+  } step {
+    assert col_sum(a, lam, rows, cols) == 0
+    omega
+  }
+}
+
+lemma weighted_rows_le_rhs(a: Slice<i64>, b: Slice<i64>, x: Slice<i64>, lam: Slice<i64>, rows: usize, cols: usize)
+  requires rows <= 64 && cols <= 64 && cols <= x.len && rows <= b.len && rows <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall r in 0..b.len: (b[r] >= -1000000000 && b[r] <= 1000000000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  requires forall r in 0..rows: (row_dot(a, x, r, cols) <= b[r])
+  ensures weighted_rows(a, x, lam, rows, cols) <= rhs_sum(b, lam, rows)
+{
+  induction rows {
+    omega
+  } step {
+    assert row_dot(a, x, rows, cols) <= b[rows]
+    assert lam[rows] >= 0
+    assert lam[rows] * row_dot(a, x, rows, cols) <= lam[rows] * b[rows]
+    omega
+  }
+}
+
+// FARKAS SOUNDNESS THEOREM:
+// For ANY integer assignment `x[0..n]` satisfying `forall r in 0..m: row_dot(a, x, r, n) <= b[r]`,
+// if `forall r: lam[r] >= 0` and `forall j in 0..n: col_sum(a, lam, m, j) == 0`, then
+// `rhs_sum(b, lam, m) >= 0`. Therefore `check_farkas_i64 == 1` (`rhs_sum < 0`) is IMPOSSIBLE
+// whenever any feasible integer solution `x` exists!
+theorem farkas_soundness(a: Slice<i64>, b: Slice<i64>, x: Slice<i64>, lam: Slice<i64>, m: usize, n: usize)
+  requires m <= 64 && n <= 64 && n <= x.len && m <= b.len && m <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall r in 0..b.len: (b[r] >= -1000000000 && b[r] <= 1000000000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  requires forall r in 0..m: (row_dot(a, x, r, n) <= b[r])
+  requires forall j in 0..n: (col_sum(a, lam, m, j) == 0)
+  ensures rhs_sum(b, lam, m) >= 0
+{
+  use_lemma farkas_double_sum_swap(a, x, lam, m, n)
+  use_lemma weighted_cols_all_zero(a, x, lam, m, n)
+  use_lemma weighted_rows_le_rhs(a, b, x, lam, m, n)
+  omega
+}
+
+// Modular helper: checks `col_sum(a, lam, m, j) == 0` for a single column `j`.
+fn check_farkas_col_zero(a: Slice<i64>, lam: Slice<i64>, m: usize, j: usize) -> u64
+  requires m <= 64 && j < 64 && m <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (col_sum(a, lam, m, j) == 0)
+{
+  let mut acc: i64 = 0
+  let mut r: usize = 0
+  while r < m
+    invariant r <= m && m <= 64 && j < 64
+    invariant acc == col_sum(a, lam, r, j)
+    decreases m - r
+  {
+    acc = acc + lam[r] * a[r * 64 + j]
+    r = r + 1
+  }
+  if acc != 0 { return 0 }
+  1
+} proof {
+  omega
+}
+
+// Modular helper: checks `rhs_sum(b, lam, m) < 0`.
+fn check_farkas_rhs_neg(b: Slice<i64>, lam: Slice<i64>, m: usize) -> u64
+  requires m <= 64 && m <= b.len && m <= lam.len
+  requires forall r in 0..b.len: (b[r] >= -1000000000 && b[r] <= 1000000000)
+  requires forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000)
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (rhs_sum(b, lam, m) < 0)
+{
+  let mut rsum: i64 = 0
+  let mut r: usize = 0
+  while r < m
+    invariant r <= m && m <= 64
+    invariant rsum == rhs_sum(b, lam, r)
+    decreases m - r
+  {
+    rsum = rsum + lam[r] * b[r]
+    r = r + 1
+  }
+  if rsum >= 0 { return 0 }
+  1
+} proof {
+  omega
+}
+
+fn check_farkas_bounds_a(a: Slice<i64>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000))
+{
+  let mut i: usize = 0
+  while i < a.len
+    invariant i <= a.len
+    invariant forall t in 0..i: (a[t] >= -10000 && a[t] <= 10000)
+    decreases a.len - i
+  {
+    if a[i] < -10000 || a[i] > 10000 { return 0 }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+fn check_farkas_bounds_b(b: Slice<i64>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall r in 0..b.len: (b[r] >= -1000000000 && b[r] <= 1000000000))
+{
+  let mut i: usize = 0
+  while i < b.len
+    invariant i <= b.len
+    invariant forall r in 0..i: (b[r] >= -1000000000 && b[r] <= 1000000000)
+    decreases b.len - i
+  {
+    if b[i] < -1000000000 || b[i] > 1000000000 { return 0 }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+fn check_farkas_bounds_lam(lam: Slice<i64>) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000))
+{
+  let mut i: usize = 0
+  while i < lam.len
+    invariant i <= lam.len
+    invariant forall r in 0..i: (lam[r] >= 0 && lam[r] <= 10000)
+    decreases lam.len - i
+  {
+    if lam[i] < 0 || lam[i] > 10000 { return 0 }
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified executable Farkas checker kernel (`check_farkas_i64`):
+// Checks all input bounds dynamically at runtime so unverified callers can invoke it directly!
+fn check_farkas_i64(a: Slice<i64>, b: Slice<i64>, lam: Slice<i64>, m: usize, n: usize) -> u64
+  requires m <= 64 && n <= 64 && m <= b.len && m <= lam.len && 4096 <= a.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    (forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000))
+    && (forall r in 0..b.len: (b[r] >= -1000000000 && b[r] <= 1000000000))
+    && (forall r in 0..lam.len: (lam[r] >= 0 && lam[r] <= 10000))
+    && (forall j in 0..n: (col_sum(a, lam, m, j) == 0))
+    && (rhs_sum(b, lam, m) < 0)
+  )
+{
+  if check_farkas_bounds_a(a) == 0 { return 0 }
+  if check_farkas_bounds_b(b) == 0 { return 0 }
+  if check_farkas_bounds_lam(lam) == 0 { return 0 }
+
+  let mut j: usize = 0
+  while j < n
+    invariant j <= n && n <= 64
+    invariant forall c in 0..j: (col_sum(a, lam, m, c) == 0)
+    decreases n - j
+  {
+    if check_farkas_col_zero(a, lam, m, j) == 0 { return 0 }
+    j = j + 1
+  }
+
+  check_farkas_rhs_neg(b, lam, m)
+} proof {
+  omega
+}
+
+// End-to-end corollary connecting `check_farkas_i64` directly to `farkas_soundness`!
+fn farkas_checker_refutes_feasible(
+  a: Slice<i64>,
+  b: Slice<i64>,
+  x: Slice<i64>,
+  lam: Slice<i64>,
+  m: usize,
+  n: usize
+) -> u64
+  requires m <= 64 && n <= 64 && n <= x.len && m <= b.len && m <= lam.len && 4096 <= a.len
+  requires forall t in 0..a.len: (a[t] >= -10000 && a[t] <= 10000)
+  requires forall r in 0..b.len: (b[r] >= -1000000000 && b[r] <= 1000000000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall r in 0..m: (row_dot(a, x, r, n) <= b[r])
+  ensures result == 0
+{
+  let ok: u64 = check_farkas_i64(a, b, lam, m, n)
+  if ok == 1 {
+    use_lemma farkas_soundness(a, b, x, lam, m, n)
+  }
+  ok
+} proof {
+  omega
+}
+
+// ============================================================================
+// Part 5: Verified `eq_gcd` & Chvatal-Gomory `cut_step` Checker + Soundness
+// ============================================================================
+
+spec fn vec_dot(a: Slice<i64>, x: Slice<i64>, k: usize) -> i64
+  requires k <= 64 && k <= a.len && k <= x.len
+  requires forall j in 0..a.len: (a[j] >= -10000 && a[j] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  ensures result >= -100000000 * k && result <= 100000000 * k
+  ensures result >= -6400000000 && result <= 6400000000
+  decreases k
+{
+  if k == 0 {
+    0
+  } else {
+    vec_dot(a, x, k - 1) + a[k - 1] * x[k - 1]
+  }
+}
+
+lemma signed_mul_div_exact(v: i64, q: i64, g: i64)
+  requires g >= 2 && g <= 10000
+  requires v >= -10000 && v <= 10000
+  requires q >= -10000 && q <= 10000
+  requires (v >= 0 && v % g == 0 && q == v / g) || (v < 0 && (0 - v) % g == 0 && q == 0 - ((0 - v) / g))
+  ensures q * g == v
+{
+  by_cases v >= 0 {
+    assert v == (v / g) * g + (v % g)
+    omega
+  } else {
+    assert (0 - v) == ((0 - v) / g) * g + ((0 - v) % g)
+    assert (0 - ((0 - v) / g)) * g == 0 - (((0 - v) / g) * g)
+    omega
+  }
+}
+
+lemma vec_dot_scaled(a: Slice<i64>, a_div: Slice<i64>, x: Slice<i64>, g: i64, k: usize)
+  requires g >= 2 && g <= 10000
+  requires k <= 64 && k <= a.len && k <= a_div.len && k <= x.len
+  requires forall j in 0..a.len: (a[j] >= -10000 && a[j] <= 10000)
+  requires forall j in 0..a_div.len: (a_div[j] >= -10000 && a_div[j] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall j in 0..k: (a[j] == a_div[j] * g)
+  ensures vec_dot(a, x, k) == vec_dot(a_div, x, k) * g
+{
+  induction k {
+    omega
+  } step {
+    assert a[k] == a_div[k] * g
+    assert a[k] * x[k] == (a_div[k] * g) * x[k]
+    assert (a_div[k] * g) * x[k] == (a_div[k] * x[k]) * g
+    assert vec_dot(a_div, x, k) * g + (a_div[k] * x[k]) * g == (vec_dot(a_div, x, k) + a_div[k] * x[k]) * g
+    omega
+  }
+}
+
+// `eq_gcd` SOUNDNESS THEOREM:
+// If `g >= 2`, `forall j in 0..n: a[j] == a_div[j] * g`, and `b` is not divisible by `g`,
+// then `sum_j a[j] * x[j] != b` for EVERY integer vector `x`!
+theorem eq_gcd_soundness(a: Slice<i64>, a_div: Slice<i64>, x: Slice<i64>, b: i64, g: i64, n: usize)
+  requires g >= 2 && g <= 10000
+  requires b >= -1000000000 && b <= 1000000000
+  requires n <= 64 && n <= a.len && n <= a_div.len && n <= x.len
+  requires forall j in 0..a.len: (a[j] >= -10000 && a[j] <= 10000)
+  requires forall j in 0..a_div.len: (a_div[j] >= -10000 && a_div[j] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall j in 0..n: (a[j] == a_div[j] * g)
+  requires (b >= 0 => b % g != 0) && (b < 0 => (0 - b) % g != 0)
+  ensures vec_dot(a, x, n) != b
+{
+  use_lemma vec_dot_scaled(a, a_div, x, g, n)
+  by_cases vec_dot(a_div, x, n) >= 0 {
+    assert vec_dot(a_div, x, n) * g >= 0
+    assert (vec_dot(a_div, x, n) * g) % g == 0
+    omega
+  } else {
+    assert (0 - vec_dot(a_div, x, n)) >= 0
+    assert (0 - vec_dot(a_div, x, n)) * g == 0 - (vec_dot(a_div, x, n) * g)
+    assert ((0 - vec_dot(a_div, x, n)) * g) % g == 0
+    omega
+  }
+}
+
+// CHVATAL-GOMORY FLOOR-CUT SOUNDNESS THEOREM:
+// If `a[j] == a_div[j] * g`, `b_floor == floor(b / g)`, and `dot(a, x, n) <= b`,
+// then `dot(a_div, x, n) <= b_floor` for EVERY integer vector `x`!
+theorem cg_cut_floor_soundness(
+  a: Slice<i64>,
+  a_div: Slice<i64>,
+  x: Slice<i64>,
+  b: i64,
+  g: i64,
+  b_floor: i64,
+  n: usize
+)
+  requires g >= 2 && g <= 10000
+  requires b >= -1000000000 && b <= 1000000000
+  requires b_floor >= -1000000000 && b_floor <= 1000000000
+  requires b_floor * g <= b && b < (b_floor + 1) * g
+  requires n <= 64 && n <= a.len && n <= a_div.len && n <= x.len
+  requires forall j in 0..a.len: (a[j] >= -10000 && a[j] <= 10000)
+  requires forall j in 0..a_div.len: (a_div[j] >= -10000 && a_div[j] <= 10000)
+  requires forall j in 0..x.len: (x[j] >= -10000 && x[j] <= 10000)
+  requires forall j in 0..n: (a[j] == a_div[j] * g)
+  requires vec_dot(a, x, n) <= b
+  ensures vec_dot(a_div, x, n) <= b_floor
+{
+  use_lemma vec_dot_scaled(a, a_div, x, g, n)
+  by_cases vec_dot(a_div, x, n) >= b_floor + 1 {
+    assert (vec_dot(a_div, x, n) - (b_floor + 1)) >= 0
+    assert (vec_dot(a_div, x, n) - (b_floor + 1)) * g >= 0
+    assert (vec_dot(a_div, x, n) - (b_floor + 1)) * g == vec_dot(a_div, x, n) * g - (b_floor + 1) * g
+    omega
+  } else {
+    omega
+  }
+}
+
+// CHVATAL-GOMORY CEILING-CUT SOUNDNESS THEOREM (exact `flint-check-proof` `cut_step` convention):
+// If `g * S + c <= 0` and `(c_ceil - 1) * g < c <= c_ceil * g`, then `S + c_ceil <= 0`!
+theorem cg_cut_ceil_soundness(s: i64, c: i64, g: i64, c_ceil: i64)
+  requires g >= 2 && g <= 1000000
+  requires s >= -1000000000 && s <= 1000000000
+  requires c >= -1000000000 && c <= 1000000000
+  requires (c_ceil - 1) * g < c && c <= c_ceil * g
+  requires g * s + c <= 0
+  ensures s + c_ceil <= 0
+{
+  by_cases s + c_ceil >= 1 {
+    assert (s + c_ceil - 1) >= 0
+    assert (s + c_ceil - 1) * g >= 0
+    assert (s + c_ceil - 1) * g == g * s + (c_ceil - 1) * g
+    omega
+  } else {
+    omega
+  }
+}
+
+// Verified executable `eq_gcd` checker: populates `a_div[j] = a[j] / g` and verifies `b % g != 0`.
+fn check_eq_gcd_i64(a: Slice<i64>, b: i64, g: i64, n: usize, inout a_div: [64]i64) -> u64
+  requires n <= 64 && n <= a.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    g >= 2 && g <= 10000
+    && b >= -1000000000 && b <= 1000000000
+    && ((b >= 0) => (b % g != 0))
+    && ((b < 0) => ((0 - b) % g != 0))
+    && (forall j in 0..n: (a[j] == a_div[j] * g && a_div[j] >= -10000 && a_div[j] <= 10000))
+  )
+{
+  if g < 2 || g > 10000 { return 0 }
+  if b < -1000000000 || b > 1000000000 { return 0 }
+  if b >= 0 {
+    if b % g == 0 { return 0 }
+  } else {
+    let pb: i64 = 0 - b
+    if pb % g == 0 { return 0 }
+  }
+
+  let mut j: usize = 0
+  while j < n
+    invariant j <= n && n <= 64
+    invariant forall k in 0..j: (a[k] == a_div[k] * g && a_div[k] >= -10000 && a_div[k] <= 10000)
+    decreases n - j
+  {
+    let v: i64 = a[j]
+    if v < -10000 || v > 10000 { return 0 }
+    if v >= 0 {
+      if v % g != 0 { return 0 }
+      let q: i64 = v / g
+      use_lemma signed_mul_div_exact(v, q, g)
+      a_div[j] = q
+    } else {
+      let pv: i64 = 0 - v
+      if pv % g != 0 { return 0 }
+      let q: i64 = 0 - (pv / g)
+      use_lemma signed_mul_div_exact(v, q, g)
+      a_div[j] = q
+    }
+    j = j + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Verified executable Chvatal-Gomory floor-cut checker: divides `a` by `g` and writes `floor(b / g)`.
+fn check_cg_cut_i64(
+  a: Slice<i64>,
+  b: i64,
+  g: i64,
+  n: usize,
+  inout a_div: [64]i64,
+  inout out_b_floor: [1]i64
+) -> u64
+  requires n <= 64 && n <= a.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    g >= 2 && g <= 10000
+    && b >= -1000000000 && b <= 1000000000
+    && out_b_floor[0] * g <= b && b < (out_b_floor[0] + 1) * g
+    && (forall j in 0..n: (a[j] == a_div[j] * g && a_div[j] >= -10000 && a_div[j] <= 10000))
+  )
+{
+  if g < 2 || g > 10000 { return 0 }
+  if b < -1000000000 || b > 1000000000 { return 0 }
+
+  let mut j: usize = 0
+  while j < n
+    invariant j <= n && n <= 64
+    invariant forall k in 0..j: (a[k] == a_div[k] * g && a_div[k] >= -10000 && a_div[k] <= 10000)
+    decreases n - j
+  {
+    let v: i64 = a[j]
+    if v < -10000 || v > 10000 { return 0 }
+    if v >= 0 {
+      if v % g != 0 { return 0 }
+      let q: i64 = v / g
+      use_lemma signed_mul_div_exact(v, q, g)
+      a_div[j] = q
+    } else {
+      let pv: i64 = 0 - v
+      if pv % g != 0 { return 0 }
+      let q: i64 = 0 - (pv / g)
+      use_lemma signed_mul_div_exact(v, q, g)
+      a_div[j] = q
+    }
+    j = j + 1
+  }
+  out_b_floor[0] = checker_div_floor_pos_i64(b, g)
+  1
+} proof {
+  omega
+}
+
+// ============================================================================
+// Live Executable Tests (Bit-Exact Parity Against `flint-check-proof::BigInt`)
+// ============================================================================
+
+test "verified base-2^32 BigInt magnitude arithmetic (norm, cmp, add, sub, mul)" {
+  provide { Alloc } {
+    // 1. Canonical normalization (`norm_len`)
+    let mut nl = BufU32::zeros(6)
+    if nl.len == 6 {
+      nl[0] = 42
+      nl[1] = 0
+      nl[2] = 7
+      nl[3] = 0
+      nl[4] = 0
+      nl[5] = 0
+      check (bigint_norm_len(nl.as_slice(), 6) == 3)
+      nl[2] = 0
+      check (bigint_norm_len(nl.as_slice(), 6) == 1)
+      nl[0] = 0
+      check (bigint_norm_len(nl.as_slice(), 6) == 0)
+    }
+    nl.free()
+
+    // 2. Carry-chain addition: (2^96 - 1) + 1 == 2^96
+    let mut a3 = BufU32::zeros(4)
+    let mut b3 = BufU32::zeros(4)
+    if a3.len == 4 && b3.len == 4 {
+      a3[0] = 4294967295
+      a3[1] = 4294967295
+      a3[2] = 4294967295
+      a3[3] = 0
+      b3[0] = 1
+      b3[1] = 0
+      b3[2] = 0
+      b3[3] = 0
+
+      let mut sum4: [4]u32 = [0, 0, 0, 0]
+      let mut c_slot: [1]u64 = [0]
+      let slen = bigint_add_mag3(a3.as_slice(), b3.as_slice(), inout sum4, inout c_slot)
+      check (slen == 4)
+      check (sum4[0] == 0 && sum4[1] == 0 && sum4[2] == 0 && sum4[3] == 1)
+
+      // 3. Borrow-chain subtraction: 2^96 - 1 == 2^96 - 1 (all 0xFFFF_FFFF in limbs 0..3)
+      let mut pow96 = BufU32::zeros(4)
+      if pow96.len == 4 {
+        pow96[3] = 1
+        check (bigint_cmp_mag4(pow96.as_slice(), a3.as_slice()) == 2)
+        check (bigint_cmp_mag4(a3.as_slice(), pow96.as_slice()) == 1)
+        check (bigint_cmp_mag4(a3.as_slice(), a3.as_slice()) == 0)
+
+        let mut diff4: [4]u32 = [0, 0, 0, 0]
+        let mut br_slot: [1]u64 = [0]
+        let dlen = bigint_sub_mag4_checked(pow96.as_slice(), b3.as_slice(), inout diff4, inout br_slot)
+        check (dlen == 3 && br_slot[0] == 0)
+        check (bigint_sub_mag4_checked(b3.as_slice(), pow96.as_slice(), inout diff4, inout br_slot) == 5)
+        check (diff4[0] == 4294967295 && diff4[1] == 4294967295 && diff4[2] == 4294967295 && diff4[3] == 0)
+      }
+      pow96.free()
+
+      // 4. Arbitrary-length slice add/sub/mul_by_limb
+      let mut out64: [64]u32 = [0; 64]
+      let mut carries: [65]u64 = [0; 65]
+      let c_out = bigint_add_mag_slice(a3.as_slice(), b3.as_slice(), 3, inout out64, inout carries)
+      check (c_out == 1 && out64[0] == 0 && out64[1] == 0 && out64[2] == 0)
+
+      let top_c = bigint_mul_by_limb_slice(a3.as_slice(), 3, 2, inout out64, inout carries)
+      check (top_c == 1 && out64[0] == 4294967294 && out64[1] == 4294967295 && out64[2] == 4294967295)
+    }
+    a3.free()
+    b3.free()
+
+    // 5. Schoolbook 2x2 multiplication: (2^64 - 1) * (2^64 - 1) == 2^128 - 2^65 + 1
+    //    Limbs: [1, 0, 0xFFFF_FFFE, 0xFFFF_FFFF]
+    let mut prod: [4]u32 = [0, 0, 0, 0]
+    let mut hi_slot: [1]u64 = [0]
+    let plen = bigint_mul_mag_2x2(4294967295, 4294967295, 4294967295, 4294967295, inout prod, inout hi_slot)
+    check (plen == 4)
+    check (prod[0] == 1)
+    check (prod[1] == 0)
+    check (prod[2] == 4294967294)
+    check (prod[3] == 4294967295)
+
+    // 6. Asymmetric 2x2 product: (0x12345678_9ABCDEF0) * (0xFEDCBA98_76543210)
+    let mut prod2: [4]u32 = [0, 0, 0, 0]
+    let plen2 = bigint_mul_mag_2x2(0x9ABCDEF0, 0x12345678, 0x76543210, 0xFEDCBA98, inout prod2, inout hi_slot)
+    check (plen2 == 4)
+    let lhs_u128: u128 = (0x9ABCDEF0 as u128) + (0x12345678 as u128) * 4294967296
+    let rhs_u128: u128 = (0x76543210 as u128) + (0xFEDCBA98 as u128) * 4294967296
+    let got_u128: u128 = (prod2[0] as u128)
+      + (prod2[1] as u128) * 4294967296
+      + (prod2[2] as u128) * 18446744073709551616
+      + (prod2[3] as u128) * 79228162514264337593543950336
+    check (got_u128 == lhs_u128 * rhs_u128)
+  }
+}
+
+test "verified division, ceil/floor, Euclidean GCD, and signed BigInt ops" {
+  // Division & binary long-division step
+  let mut qr: [2]u64 = [0, 0]
+  let _q = checker_div_rem_u64(1000000000000, 997, inout qr)
+  check (qr[0] * 997 + qr[1] == 1000000000000 && qr[1] < 997)
+  let _bs = checker_div_rem_bit_step(13, 5, 7, 1, inout qr)
+  check (qr[0] == 27 && qr[1] == 4)
+
+  // Signed ceil & floor division across positive, zero, and negative dividends
+  check (checker_div_ceil_pos_i64(7, 3) == 3)
+  check (checker_div_ceil_pos_i64(6, 3) == 2)
+  check (checker_div_ceil_pos_i64(-7, 3) == -2)
+  check (checker_div_ceil_pos_i64(-6, 3) == -2)
+  check (checker_div_floor_pos_i64(7, 3) == 2)
+  check (checker_div_floor_pos_i64(-7, 3) == -3)
+  check (checker_div_floor_pos_i64(-6, 3) == -2)
+
+  // Euclidean GCD
+  check (checker_gcd_u64(1071, 462) == 21)
+  check (checker_gcd_u64(0, 91) == 91)
+  check (checker_gcd_u64(97, 89) == 1)
+
+  // Signed BigInt operations (neg, cmp, add, sub, mul)
+  let mut s: [2]u64 = [0, 0]
+  let _n1 = bigint_signed_neg(0, 12345, inout s)
+  check (s[0] == 1 && s[1] == 12345)
+  let _n2 = bigint_signed_neg(0, 0, inout s)
+  check (s[0] == 0 && s[1] == 0)
+
+  check (bigint_signed_cmp(1, 10, 0, 5) == 1)
+  check (bigint_signed_cmp(1, 10, 1, 5) == 1)
+  check (bigint_signed_cmp(1, 5, 1, 10) == 2)
+  check (bigint_signed_cmp(0, 0, 0, 0) == 0)
+
+  // (-100) + (+40) == -60
+  let _a1 = bigint_signed_add(1, 100, 0, 40, inout s)
+  check (s[0] == 1 && s[1] == 60)
+  // (-100) + (+100) == 0 (canonical neg == 0)
+  let _a2 = bigint_signed_add(1, 100, 0, 100, inout s)
+  check (s[0] == 0 && s[1] == 0)
+  // (-30) - (-50) == +20
+  let _s1 = bigint_signed_sub(1, 30, 1, 50, inout s)
+  check (s[0] == 0 && s[1] == 20)
+  // (-7) * (-9) == +63, (-7) * 0 == 0
+  let _m1 = bigint_signed_mul(1, 7, 1, 9, inout s)
+  check (s[0] == 0 && s[1] == 63)
+  let _m2 = bigint_signed_mul(1, 7, 0, 0, inout s)
+  check (s[0] == 0 && s[1] == 0)
+}
+
+test "verified Farkas & GCD-cut checker accepts valid proofs and rejects invalid ones" {
+  provide { Alloc } {
+    // Infeasible system:
+    //   Row 0:  x0 +  x1 <= 3
+    //   Row 1: -x0 +  x1 <= 1
+    //   Row 2:      -2x1 <= -5   (i.e. x1 >= 2.5; adding rows 0+1 gives 2x1 <= 4, contradiction!)
+    // Valid Farkas certificate: lam = [1, 1, 1] -> col0 = 1-1 = 0, col1 = 1+1-2 = 0, rhs = 3+1-5 = -1 < 0!
+    let mut a = Buf<i64>::zeros(4096)
+    let mut b = Buf<i64>::zeros(3)
+    let mut lam = Buf<i64>::zeros(3)
+    if a.len == 4096 && b.len == 3 && lam.len == 3 {
+      a[0] = 1
+      a[1] = 1
+      a[64] = -1
+      a[65] = 1
+      a[128] = 0
+      a[129] = -2
+      b[0] = 3
+      b[1] = 1
+      b[2] = -5
+      lam[0] = 1
+      lam[1] = 1
+      lam[2] = 1
+      check (check_farkas_i64(a.as_slice(), b.as_slice(), lam.as_slice(), 3, 2) == 1)
+
+      // Reject negative multiplier
+      lam[0] = -1
+      check (check_farkas_i64(a.as_slice(), b.as_slice(), lam.as_slice(), 3, 2) == 0)
+      lam[0] = 1
+
+      // Reject uncanceled column
+      lam[2] = 2
+      check (check_farkas_i64(a.as_slice(), b.as_slice(), lam.as_slice(), 3, 2) == 0)
+      lam[2] = 1
+
+      // Reject non-negative RHS sum (b[2] = -4 => rhs = 0)
+      b[2] = -4
+      check (check_farkas_i64(a.as_slice(), b.as_slice(), lam.as_slice(), 3, 2) == 0)
+    }
+    a.free()
+    b.free()
+    lam.free()
+
+    // GCD cut tests: 6*x0 - 9*x1 == 7 (g = 3 divides 6 and -9, does not divide 7 -> UNSAT!)
+    let mut eq_a = Buf<i64>::zeros(2)
+    let mut a_div: [64]i64 = [0; 64]
+    let mut b_fl: [1]i64 = [0]
+    if eq_a.len == 2 {
+      eq_a[0] = 6
+      eq_a[1] = -9
+      check (check_eq_gcd_i64(eq_a.as_slice(), 7, 3, 2, inout a_div) == 1)
+      check (a_div[0] == 2 && a_div[1] == -3)
+      // Reject when b IS divisible by g (b = 9)
+      check (check_eq_gcd_i64(eq_a.as_slice(), 9, 3, 2, inout a_div) == 0)
+      // Reject when g does not divide a[1] (g = 2)
+      check (check_eq_gcd_i64(eq_a.as_slice(), 7, 2, 2, inout a_div) == 0)
+
+      // Chvatal-Gomory floor cut: 6*x0 - 9*x1 <= -7  ==>  2*x0 - 3*x1 <= floor(-7/3) = -3
+      check (check_cg_cut_i64(eq_a.as_slice(), -7, 3, 2, inout a_div, inout b_fl) == 1)
+      check (a_div[0] == 2 && a_div[1] == -3 && b_fl[0] == -3)
+    }
+    eq_a.free()
+  }
+}

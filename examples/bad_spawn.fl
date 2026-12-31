@@ -1,0 +1,12 @@
+// Negative control: non-disjoint concurrent write inside spawn MUST fail (F221)
+
+fn bad_spawn(threads: usize in 1..=64) with { Tasks } {
+  let mut partials: [64]usize = [0; 64]
+  scope {
+    for t in 0..threads {
+      spawn {
+        partials[0] = t
+      }
+    }
+  }
+}

@@ -1,0 +1,146 @@
+// std/map.fl — 100% memory-safe seeded open-addressing linear-probing hash table (`linear struct MapU64`).
+// Uses first-class `Buf<u64>` with Tier-1 bitmask bounds proof (`slot = h & (len - 1) < len`).
+// Zero `provide { Unsafe }` blocks!
+// Note: key 0 is reserved as the empty sentinel in legacy `MapU64`.
+// For generic DoS-resistant `HashMap<K, V>` / `StrHashMap<V>` (supporting key `0`, tombstones,
+// `Option<V>`, and POD/string keys), see `std/collections/hashmap.fl` (also re-exported below).
+// For high-speed non-DoS `FastHashMap<K, V>`, see `std/collections/fasthashmap.fl`.
+
+use "std/hash.fl"
+use "std/collections/hashmap.fl"
+
+linear struct MapU64 {
+  keys: Buf<u64>,
+  vals: Buf<u64>,
+  len: usize,
+  cap: usize,
+  seed0: u64,
+  seed1: u64,
+}
+
+fn map64_with_seed(cap_pow2: usize, seed0: u64, seed1: u64) -> MapU64 with { Alloc } {
+  let mut c: usize = 16
+  while c < cap_pow2 {
+    c = c * 2
+  }
+  let ks = BufU64::zeros(c)
+  let vs = BufU64::zeros(c)
+  MapU64 { keys: ks, vals: vs, len: 0, cap: c, seed0: seed0, seed1: seed1 }
+}
+
+fn map64_new() -> MapU64 with { Alloc } {
+  map64_with_seed(32, 0x243f6a8885a308d3, 0x13198a2e03707344)
+}
+
+fn map64_grow(inout m: MapU64) with { Alloc } {
+  let new_cap = m.cap * 2
+  let mut new_ks = BufU64::zeros(new_cap)
+  let mut new_vs = BufU64::zeros(new_cap)
+  if new_ks.len == 0 {
+    new_ks.free()
+    new_vs.free()
+    return
+  }
+  let mask = new_ks.len - 1
+  for i in 0..m.keys.len {
+    let k = m.keys[i]
+    if k != 0 {
+      let mut v: u64 = 0
+      if i < m.vals.len {
+        v = m.vals[i]
+      }
+      let mut slot: usize = siphash24_u64(m.seed0, m.seed1, k) & mask
+      while new_ks[slot] != 0 {
+        slot = (slot + 1) & mask
+      }
+      new_ks[slot] = k
+      if slot < new_vs.len {
+        new_vs[slot] = v
+      }
+    }
+  }
+  m.keys.free()
+  m.vals.free()
+  m.keys = new_ks
+  m.vals = new_vs
+  m.cap = new_cap
+}
+
+fn map64_put(inout m: MapU64, key: u64, val: u64) with { Alloc } {
+  if key == 0 {
+    return
+  }
+  if (m.len + 1) * 10 >= m.cap * 7 {
+    map64_grow(inout m)
+  }
+  if m.keys.len == 0 {
+    return
+  }
+  let mask = m.keys.len - 1
+  let mut slot: usize = siphash24_u64(m.seed0, m.seed1, key) & mask
+  while true {
+    let cur = m.keys[slot]
+    if cur == 0 {
+      m.keys[slot] = key
+      if slot < m.vals.len {
+        m.vals[slot] = val
+      }
+      m.len = m.len + 1
+      return
+    }
+    if cur == key {
+      if slot < m.vals.len {
+        m.vals[slot] = val
+      }
+      return
+    }
+    slot = (slot + 1) & mask
+  }
+}
+
+fn map64_contains(m: MapU64, key: u64) -> bool {
+  if key == 0 || m.keys.len == 0 {
+    return false
+  }
+  let mask = m.keys.len - 1
+  let mut slot: usize = siphash24_u64(m.seed0, m.seed1, key) & mask
+  while true {
+    let cur = m.keys[slot]
+    if cur == key {
+      return true
+    }
+    if cur == 0 {
+      return false
+    }
+    slot = (slot + 1) & mask
+  }
+  false
+}
+
+fn map64_get_or(m: MapU64, key: u64, default_val: u64) -> u64 {
+  if key == 0 || m.keys.len == 0 {
+    return default_val
+  }
+  let mask = m.keys.len - 1
+  let mut slot: usize = siphash24_u64(m.seed0, m.seed1, key) & mask
+  while true {
+    let cur = m.keys[slot]
+    if cur == key {
+      if slot < m.vals.len {
+        return m.vals[slot]
+      }
+      return default_val
+    }
+    if cur == 0 {
+      return default_val
+    }
+    slot = (slot + 1) & mask
+  }
+  default_val
+}
+
+fn map64_free(move m: MapU64) with { Alloc } {
+  m.keys.free()
+  m.vals.free()
+  consume(move m)
+}

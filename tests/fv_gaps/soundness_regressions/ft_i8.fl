@@ -1,0 +1,1 @@
+theorem t(x: u64) requires x == 200 ensures (x as i8) == 200 { omega }

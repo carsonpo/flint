@@ -1,0 +1,248 @@
+// verified_safetensors_validator.fl — Formally verified Safetensors slice-table validator.
+// Zero `Unsafe`, zero runtime bounds checks, zero `sorry`, zero external dependencies.
+//
+// Proves statically via Flint's Tier-1 bounds prover + Tier-2 WP VCG / `omega` / `forall` solver:
+//   1. Every accepted tensor `[starts[i], ends[i])` satisfies `starts[i] <= ends[i] <= payload_len`.
+//   2. Sorted spans are strictly non-overlapping (`forall i in 0..n-1: ends[i] <= starts[i+1]`).
+//   3. Pairwise disjointness theorem (`forall i < j < n: ends[i] <= starts[j]`) proved by induction!
+//   4. Overflow-free `elem_count * dtype_bytes == ends[i] - starts[i]` validation for all dtypes.
+//   5. Guaranteed loop termination (`decreases starts.len - i`).
+
+// Inductive proof that valid non-empty/zero-length spans with adjacent non-overlap
+// (`ends[k] <= starts[k+1]`) imply pairwise disjointness for any two indices `i < i + d + 1`.
+theorem adj_non_overlap_step(starts: Slice<u64>, ends: Slice<u64>, i: usize, d: usize)
+  requires starts.len == ends.len
+  requires i + d + 1 < starts.len
+  requires forall k in 0..starts.len: starts[k] <= ends[k]
+  requires forall k in 0..starts.len - 1: ends[k] <= starts[k + 1]
+  ensures ends[i] <= starts[i + d + 1]
+{
+  induction d {
+    omega
+  } step {
+    assert starts[i + d + 1] <= ends[i + d + 1]
+    assert ends[i + d + 1] <= starts[i + d + 2]
+    omega
+  }
+}
+
+// Top-level pairwise disjointness theorem for any accepted Safetensors span table.
+theorem safetensors_pairwise_disjoint(starts: Slice<u64>, ends: Slice<u64>)
+  requires starts.len == ends.len
+  requires forall k in 0..starts.len: starts[k] <= ends[k]
+  requires forall k in 0..starts.len - 1: ends[k] <= starts[k + 1]
+  ensures forall i in 0..starts.len: forall j in i + 1..starts.len: ends[i] <= starts[j]
+{
+  intro i
+  intro j
+  use_lemma adj_non_overlap_step(starts, ends, i, j - i - 1)
+  omega
+}
+
+// Overflow-free multiplication lemma: `elem_count <= limit / dtype_bytes` guarantees
+// `elem_count * dtype_bytes <= limit` without wrapping `u64`.
+lemma mul_div_bound_no_overflow(elem_count: u64, dtype_bytes: u64, limit: u64)
+  requires dtype_bytes >= 1
+  requires elem_count <= limit / dtype_bytes
+  ensures elem_count * dtype_bytes <= limit
+{
+  omega
+}
+
+// Computes payload length after the 8-byte little-endian header length prefix + JSON header.
+fn safetensors_payload_len(header_len: u64, file_len: u64) -> u64
+  requires file_len >= 8 && header_len <= file_len - 8
+  ensures 8 + header_len + result == file_len && result <= file_len
+{
+  file_len - 8 - header_len
+} proof {
+  omega
+}
+
+// Overflow-free element-count x dtype-bytes validation against a tensor's byte span.
+// Accepts standard Safetensors dtype byte widths: 1 (U8/I8/F8), 2 (F16/BF16/I16),
+// 4 (F32/I32/U32), and 8 (F64/I64/U64).
+fn validate_tensor_byte_size(elem_count: u64, dtype_bytes: u64, span_bytes: u64) -> u64
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    dtype_bytes >= 1
+    && dtype_bytes <= 8
+    && elem_count * dtype_bytes == span_bytes
+    && elem_count * dtype_bytes <= 18446744073709551615
+  )
+{
+  if dtype_bytes < 1 {
+    return 0
+  }
+  if dtype_bytes != 1 && dtype_bytes != 2 && dtype_bytes != 4 && dtype_bytes != 8 {
+    return 0
+  }
+  let max_elems = span_bytes / dtype_bytes
+  if elem_count > max_elems {
+    return 0
+  }
+  use_lemma mul_div_bound_no_overflow(elem_count, dtype_bytes, span_bytes)
+  let total_bytes = elem_count * dtype_bytes
+  if total_bytes != span_bytes {
+    return 0
+  }
+  1
+} proof {
+  omega
+}
+
+// Validates a sorted Safetensors tensor table in a single O(n) pass with 0 runtime bounds checks.
+// Returns 1 iff:
+//   - Every tensor span satisfies `starts[k] <= ends[k] <= payload_len`
+//   - Every tensor's `elem_counts[k] * dtype_bytes[k]` is overflow-free and equals `ends[k] - starts[k]`
+//   - Consecutive spans are strictly non-overlapping (`ends[k] <= starts[k + 1]`)
+fn validate_safetensors_table(
+  starts: Slice<u64>,
+  ends: Slice<u64>,
+  elem_counts: Slice<u64>,
+  dtype_bytes: Slice<u64>,
+  payload_len: u64
+) -> u64
+  requires starts.len == ends.len
+  requires starts.len == elem_counts.len
+  requires starts.len == dtype_bytes.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    (forall k in 0..starts.len:
+      starts[k] <= ends[k]
+      && ends[k] <= payload_len
+      && dtype_bytes[k] >= 1
+      && elem_counts[k] * dtype_bytes[k] == ends[k] - starts[k])
+    && (forall k in 0..starts.len - 1: ends[k] <= starts[k + 1])
+  )
+{
+  let mut prev_end: u64 = 0
+  let mut i: usize = 0
+  while i < starts.len
+    invariant i <= starts.len
+    invariant i == 0 || prev_end == ends[i - 1]
+    invariant forall k in 0..i:
+      starts[k] <= ends[k]
+      && ends[k] <= payload_len
+      && dtype_bytes[k] >= 1
+      && elem_counts[k] * dtype_bytes[k] == ends[k] - starts[k]
+    invariant forall k in 0..i - 1: ends[k] <= starts[k + 1]
+    decreases starts.len - i
+  {
+    let s = starts[i]
+    let e = ends[i]
+    let cnt = elem_counts[i]
+    let dsz = dtype_bytes[i]
+    if s > e || e > payload_len {
+      return 0
+    }
+    if i > 0 {
+      if prev_end > s {
+        return 0
+      }
+    }
+    let span = e - s
+    let ok = validate_tensor_byte_size(cnt, dsz, span)
+    if ok == 0 {
+      return 0
+    }
+    prev_end = e
+    i = i + 1
+  }
+  1
+} proof {
+  omega
+}
+
+// Validates AND invokes the pairwise disjointness theorem as a zero-cost ghost postcondition!
+fn validate_safetensors_disjoint(
+  starts: Slice<u64>,
+  ends: Slice<u64>,
+  elem_counts: Slice<u64>,
+  dtype_bytes: Slice<u64>,
+  payload_len: u64
+) -> u64
+  requires starts.len == ends.len
+  requires starts.len == elem_counts.len
+  requires starts.len == dtype_bytes.len
+  ensures result == 0 || result == 1
+  ensures (result == 1) => (
+    (forall k in 0..starts.len: starts[k] <= ends[k] && ends[k] <= payload_len)
+    && (forall i in 0..starts.len: forall j in i + 1..starts.len: ends[i] <= starts[j])
+  )
+{
+  let ok = validate_safetensors_table(starts, ends, elem_counts, dtype_bytes, payload_len)
+  if ok == 0 {
+    return 0
+  }
+  use_lemma safetensors_pairwise_disjoint(starts, ends)
+  1
+} proof {
+  omega
+}
+
+test "verified safetensors slice-table validator accepts valid and rejects all malformed tables" {
+  // 1. Payload length calculation
+  check (safetensors_payload_len(120, 1024) == 896)
+
+  // 2. Valid 4-tensor table: U8 [0..16), F16 [16..80), F32 [128..384), F64 [384..512)
+  provide { Alloc } {
+    let mut starts = BufU64::new()
+    let mut ends = BufU64::new()
+    let mut elems = BufU64::new()
+    let mut dtypes = BufU64::new()
+
+    starts.push(0); ends.push(16); elems.push(16); dtypes.push(1)
+    starts.push(16); ends.push(80); elems.push(32); dtypes.push(2)
+    starts.push(128); ends.push(384); elems.push(64); dtypes.push(4)
+    starts.push(384); ends.push(512); elems.push(16); dtypes.push(8)
+
+    check (validate_safetensors_table(starts.as_slice(), ends.as_slice(), elems.as_slice(), dtypes.as_slice(), 512) == 1)
+    check (validate_safetensors_disjoint(starts.as_slice(), ends.as_slice(), elems.as_slice(), dtypes.as_slice(), 512) == 1)
+
+    // 3. Reject out-of-bounds payload_len (511 < 512)
+    check (validate_safetensors_table(starts.as_slice(), ends.as_slice(), elems.as_slice(), dtypes.as_slice(), 511) == 0)
+
+    // 4. Reject overlapping tensors (`starts[2] = 79 < ends[1] = 80`)
+    let mut ov_s = BufU64::new()
+    let mut ov_e = BufU64::new()
+    ov_s.push(0); ov_e.push(16)
+    ov_s.push(16); ov_e.push(80)
+    ov_s.push(79); ov_e.push(335)
+    ov_s.push(384); ov_e.push(512)
+    check (validate_safetensors_table(ov_s.as_slice(), ov_e.as_slice(), elems.as_slice(), dtypes.as_slice(), 512) == 0)
+    ov_s.free()
+    ov_e.free()
+
+    // 5. Reject inverted span (`starts[1] > ends[1]`)
+    let mut inv_s = BufU64::new()
+    let mut inv_e = BufU64::new()
+    inv_s.push(0); inv_e.push(16)
+    inv_s.push(96); inv_e.push(80)
+    inv_s.push(128); inv_e.push(384)
+    inv_s.push(384); inv_e.push(512)
+    check (validate_safetensors_table(inv_s.as_slice(), inv_e.as_slice(), elems.as_slice(), dtypes.as_slice(), 512) == 0)
+    inv_s.free()
+    inv_e.free()
+
+    // 6. Reject dtype * elem_count mismatch (`elems[2] = 63` => 252 != 256)
+    let mut bad_elems = BufU64::new()
+    bad_elems.push(16)
+    bad_elems.push(32)
+    bad_elems.push(63)
+    bad_elems.push(16)
+    check (validate_safetensors_table(starts.as_slice(), ends.as_slice(), bad_elems.as_slice(), dtypes.as_slice(), 512) == 0)
+    bad_elems.free()
+
+    starts.free()
+    ends.free()
+    elems.free()
+    dtypes.free()
+  }
+
+  // 7. Reject u64 multiplication overflow attempt (`(u64::MAX / 4 + 1) * 4` would wrap!)
+  check (validate_tensor_byte_size(4611686018427387904, 4, 0) == 0)
+  check (validate_tensor_byte_size(18446744073709551615, 2, 18446744073709551614) == 0)
+  check (validate_tensor_byte_size(10, 0, 0) == 0)
+  check (validate_tensor_byte_size(10, 3, 30) == 0)
+}

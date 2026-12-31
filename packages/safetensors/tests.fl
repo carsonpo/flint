@@ -1,0 +1,528 @@
+// packages/safetensors/tests.fl
+// Comprehensive test suite for zero-copy `.safetensors` parser/validator and sharded index lookup.
+// Verified on BOTH `--target arm64` and `--target wasm32`.
+
+use "./safetensors.fl"
+use "std/bytes.fl"
+
+fn sl_at(xs: Slice<u8>, idx: usize) -> u8 {
+  if idx < xs.len {
+    return xs[idx]
+  }
+  0
+}
+
+// Helper: build a raw `.safetensors` buffer = LE64(header.len) || header || payload
+fn make_st_raw(header: Slice<u8>, payload: Slice<u8>) -> Bytes with { Alloc } {
+  let mut out = bytes_with_cap(8 + header.len + payload.len)
+  let hlen: u64 = header.len
+  let mut shift: u64 = 0
+  for _i in 0..8 {
+    bytes_push(inout out, (hlen >> shift) & 255)
+    shift = shift + 8
+  }
+  bytes_extend(inout out, header)
+  bytes_extend(inout out, payload)
+  out
+}
+
+// Helper: build a `.safetensors` buffer with explicit forged LE64 header_len
+fn make_st_forged_len(forged_len: u64, rest: Slice<u8>) -> Bytes with { Alloc } {
+  let mut out = bytes_with_cap(8 + rest.len)
+  let mut shift: u64 = 0
+  for _i in 0..8 {
+    bytes_push(inout out, (forged_len >> shift) & 255)
+    shift = shift + 8
+  }
+  bytes_extend(inout out, rest)
+  out
+}
+
+test "dtype codes, byte sizes, and roundtrip lookup" {
+  check DTYPE_BOOL() == 1
+  check DTYPE_U8() == 2
+  check DTYPE_I8() == 3
+  check DTYPE_F8_E5M2() == 4
+  check DTYPE_F8_E4M3() == 5
+  check DTYPE_I16() == 6
+  check DTYPE_U16() == 7
+  check DTYPE_F16() == 8
+  check DTYPE_BF16() == 9
+  check DTYPE_I32() == 10
+  check DTYPE_U32() == 11
+  check DTYPE_F32() == 12
+  check DTYPE_I64() == 13
+  check DTYPE_U64() == 14
+  check DTYPE_F64() == 15
+
+  check dtype_byte_size(DTYPE_BOOL()) == 1
+  check dtype_byte_size(DTYPE_U8()) == 1
+  check dtype_byte_size(DTYPE_I8()) == 1
+  check dtype_byte_size(DTYPE_F8_E5M2()) == 1
+  check dtype_byte_size(DTYPE_F8_E4M3()) == 1
+  check dtype_byte_size(DTYPE_I16()) == 2
+  check dtype_byte_size(DTYPE_U16()) == 2
+  check dtype_byte_size(DTYPE_F16()) == 2
+  check dtype_byte_size(DTYPE_BF16()) == 2
+  check dtype_byte_size(DTYPE_I32()) == 4
+  check dtype_byte_size(DTYPE_U32()) == 4
+  check dtype_byte_size(DTYPE_F32()) == 4
+  check dtype_byte_size(DTYPE_I64()) == 8
+  check dtype_byte_size(DTYPE_U64()) == 8
+  check dtype_byte_size(DTYPE_F64()) == 8
+  check dtype_byte_size(DTYPE_UNKNOWN()) == 0
+  check dtype_byte_size(99) == 0
+
+  check dtype_from_slice("BF16") == DTYPE_BF16()
+  check dtype_from_slice("F8_E4M3") == DTYPE_F8_E4M3()
+  check dtype_from_slice("F8_E5M2") == DTYPE_F8_E5M2()
+  check dtype_from_slice("F32") == DTYPE_F32()
+  check dtype_from_slice("I64") == DTYPE_I64()
+  check dtype_from_slice("F128") == DTYPE_UNKNOWN()
+  check slice_eq(dtype_name(DTYPE_BF16()), "BF16")
+  check slice_eq(dtype_name(DTYPE_F8_E4M3()), "F8_E4M3")
+}
+
+test "valid multi-tensor safetensors with __metadata__, BF16/F8_E4M3/F32/I64, 0D-5D shapes, zero-copy slice" {
+  provide { Alloc } {
+    // Total payload = 48 (F32 [3,4]) + 10 (BF16 [5]) + 30 (F8_E4M3 [2,3,5]) + 16 (I64 [2]) + 0 (I64 [0,7]) + 1 (U8 []) + 24 (U16 [1,2,1,3,2]) = 129 bytes
+    let mut payload = bytes_with_cap(129)
+    for i in 0..129 {
+      bytes_push(inout payload, ((i * 37) + 11) & 255)
+    }
+
+    // Header includes `__metadata__` with escaped quotes, backslashes, braces inside string values,
+    // and trailing alignment space padding (strict HuggingFace `HashMap<String, String>` spec).
+    let header = "{\"__metadata__\":{\"format\":\"pt\",\"note\":\"escaped \\\"quote\\\" and {braces} \\\\\"},\"b.weight\":{\"dtype\":\"F32\",\"shape\":[3,4],\"data_offsets\":[0,48]},\"a.scale\":{\"shape\":[5],\"data_offsets\":[48,58],\"dtype\":\"BF16\"},\"c.codes\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,3,5],\"data_offsets\":[58,88]},\"ids\":{\"dtype\":\"I64\",\"shape\":[2],\"data_offsets\":[88,104]},\"empty\":{\"dtype\":\"I64\",\"shape\":[0,7],\"data_offsets\":[104,104]},\"scalar\":{\"dtype\":\"U8\",\"shape\":[],\"data_offsets\":[104,105]},\"rank5\":{\"dtype\":\"U16\",\"shape\":[1,2,1,3,2],\"data_offsets\":[105,129]}}   "
+
+    let raw = make_st_raw(header, bytes_as_slice(payload))
+    let buf = bytes_as_slice(raw)
+    let st = st_parse(buf)
+
+    check st.valid
+    check st.count == 7
+    check st.header_len == header.len
+    check st.data_base == 8 + header.len
+    check st.data_len == 129
+
+    // 1. F32 2D [3, 4]
+    let t_f32 = st_find(st, "b.weight")
+    check t_f32.ok
+    check t_f32.dtype == DTYPE_F32()
+    check t_f32.ndim == 2
+    check t_f32.dim0 == 3
+    check t_f32.dim1 == 4
+    check t_f32.data_start == 0
+    check t_f32.data_end == 48
+    check st_tensor_nbytes(t_f32) == 48
+    check st_tensor_numel(st, t_f32) == 12
+    check slice_eq(st_tensor_name(st, t_f32), "b.weight")
+    let s_f32 = st_tensor_slice(st, buf, t_f32)
+    check s_f32.len == 48
+    check __slice_ptr(s_f32) == __slice_ptr(buf) + 8 + header.len + 0
+    for i in 0..s_f32.len {
+      check s_f32[i] == (((i * 37) + 11) & 255)
+    }
+
+    // 2. BF16 1D [5] (fields appeared out-of-order in JSON)
+    let t_bf16 = st_find(st, "a.scale")
+    check t_bf16.ok
+    check t_bf16.dtype == DTYPE_BF16()
+    check t_bf16.ndim == 1
+    check t_bf16.dim0 == 5
+    check t_bf16.data_start == 48
+    check t_bf16.data_end == 58
+    let s_bf16 = st_tensor_slice(st, buf, t_bf16)
+    check s_bf16.len == 10
+    check __slice_ptr(s_bf16) == __slice_ptr(buf) + 8 + header.len + 48
+    for i in 0..s_bf16.len {
+      check s_bf16[i] == ((((48 + i) * 37) + 11) & 255)
+    }
+
+    // 3. F8_E4M3 3D [2, 3, 5]
+    let t_fp8 = st_find(st, "c.codes")
+    check t_fp8.ok
+    check t_fp8.dtype == DTYPE_F8_E4M3()
+    check t_fp8.ndim == 3
+    check t_fp8.dim0 == 2
+    check t_fp8.dim1 == 3
+    check t_fp8.dim2 == 5
+    check t_fp8.data_start == 58
+    check t_fp8.data_end == 88
+    let s_fp8 = st_tensor_slice(st, buf, t_fp8)
+    check s_fp8.len == 30
+    check sl_at(s_fp8, 0) == (((58 * 37) + 11) & 255)
+    check sl_at(s_fp8, 29) == (((87 * 37) + 11) & 255)
+
+    // 4. I64 1D [2]
+    let t_i64 = st_find(st, "ids")
+    check t_i64.ok
+    check t_i64.dtype == DTYPE_I64()
+    check t_i64.ndim == 1
+    check t_i64.dim0 == 2
+    check st_tensor_nbytes(t_i64) == 16
+    let s_i64 = st_tensor_slice(st, buf, t_i64)
+    check s_i64.len == 16
+    check sl_at(s_i64, 0) == (((88 * 37) + 11) & 255)
+
+    // 5. Empty tensor I64 [0, 7] -> 0 bytes
+    let t_empty = st_find(st, "empty")
+    check t_empty.ok
+    check t_empty.dtype == DTYPE_I64()
+    check t_empty.ndim == 2
+    check t_empty.dim0 == 0
+    check t_empty.dim1 == 7
+    check st_tensor_nbytes(t_empty) == 0
+    check st_tensor_numel(st, t_empty) == 0
+    let s_empty = st_tensor_slice(st, buf, t_empty)
+    check s_empty.len == 0
+
+    // 6. 0D scalar U8 [] -> 1 byte
+    let t_scalar = st_find(st, "scalar")
+    check t_scalar.ok
+    check t_scalar.dtype == DTYPE_U8()
+    check t_scalar.ndim == 0
+    check st_tensor_numel(st, t_scalar) == 1
+    let s_scalar = st_tensor_slice(st, buf, t_scalar)
+    check s_scalar.len == 1
+    check sl_at(s_scalar, 0) == (((104 * 37) + 11) & 255)
+
+    // 7. Arbitrary-rank 5D U16 [1, 2, 1, 3, 2] -> 24 bytes
+    let t_r5 = st_find(st, "rank5")
+    check t_r5.ok
+    check t_r5.dtype == DTYPE_U16()
+    check t_r5.ndim == 5
+    check st_shape_dim(st, t_r5, 0) == 1
+    check st_shape_dim(st, t_r5, 1) == 2
+    check st_shape_dim(st, t_r5, 2) == 1
+    check st_shape_dim(st, t_r5, 3) == 3
+    check st_shape_dim(st, t_r5, 4) == 2
+    check st_shape_dim(st, t_r5, 5) == 0
+    check st_tensor_numel(st, t_r5) == 12
+    let s_r5 = st_tensor_slice(st, buf, t_r5)
+    check s_r5.len == 24
+    check sl_at(s_r5, 23) == (((128 * 37) + 11) & 255)
+
+    // 8. Missing tensor
+    let t_miss = st_find(st, "does.not.exist")
+    check !t_miss.ok
+    let s_miss = st_tensor_slice(st, buf, t_miss)
+    check s_miss.len == 0
+
+    // 9. Iterate all tensors via st_tensor_at and verify total payload bytes
+    let mut sum_bytes: u64 = 0
+    for idx in 0..st.count {
+      let ti = st_tensor_at(st, idx)
+      check ti.ok
+      sum_bytes = sum_bytes + st_tensor_nbytes(ti)
+    }
+    check sum_bytes == 129
+    let oob_ti = st_tensor_at(st, st.count)
+    check !oob_ti.ok
+
+    st_free(move st)
+    bytes_free(move raw)
+    bytes_free(move payload)
+  }
+}
+
+test "empty header and metadata-only safetensors" {
+  provide { Alloc } {
+    let b_empty = make_st_raw("{}      ", "")
+    let s_empty = st_parse(bytes_as_slice(b_empty))
+    check s_empty.valid
+    check s_empty.count == 0
+    st_free(move s_empty)
+    bytes_free(move b_empty)
+
+    let b_meta = make_st_raw("{\"__metadata__\":{\"format\":\"pt\"}}", "")
+    let s_meta = st_parse(bytes_as_slice(b_meta))
+    check s_meta.valid
+    check s_meta.count == 0
+    st_free(move s_meta)
+    bytes_free(move b_meta)
+  }
+}
+
+test "negative: truncated buffer (< 8 bytes) and header_len past EOF or > 100MB" {
+  provide { Alloc } {
+    // 0 bytes
+    let st0 = st_parse("")
+    check !st0.valid
+    st_free(move st0)
+
+    // 3 bytes (< 8)
+    let st3 = st_parse("abc")
+    check !st3.valid
+    st_free(move st3)
+
+    // header_len == 0
+    let b_zero = make_st_forged_len(0, "{}")
+    let st_z = st_parse(bytes_as_slice(b_zero))
+    check !st_z.valid
+    st_free(move st_z)
+    bytes_free(move b_zero)
+
+    // header_len = 1000 in an 8-byte buffer (past EOF)
+    let b_eof = make_st_forged_len(1000, "")
+    let st_eof = st_parse(bytes_as_slice(b_eof))
+    check !st_eof.valid
+    st_free(move st_eof)
+    bytes_free(move b_eof)
+
+    // header_len = 100_000_001 (> MAX_HEADER_BYTES)
+    let b_big = make_st_forged_len(100000001, "{}")
+    let st_big = st_parse(bytes_as_slice(b_big))
+    check !st_big.valid
+    st_free(move st_big)
+    bytes_free(move b_big)
+
+    // header_len = u64::MAX (overflow check on 8 + header_len)
+    let b_max = make_st_forged_len(18446744073709551615, "{}")
+    let st_max = st_parse(bytes_as_slice(b_max))
+    check !st_max.valid
+    st_free(move st_max)
+    bytes_free(move b_max)
+  }
+}
+
+test "negative: malformed JSON, OOB offsets, inverted offsets, byte-size mismatch, overflow, unknown dtype" {
+  provide { Alloc } {
+    // 1. Not a JSON object
+    let b1 = make_st_raw("[1, 2]", "")
+    let s1 = st_parse(bytes_as_slice(b1))
+    check !s1.valid
+    st_free(move s1)
+    bytes_free(move b1)
+
+    // 2. Truncated JSON
+    let b2 = make_st_raw("{\"t\":", "")
+    let s2 = st_parse(bytes_as_slice(b2))
+    check !s2.valid
+    st_free(move s2)
+    bytes_free(move b2)
+
+    // 3. Trailing garbage after `}`
+    let b3 = make_st_raw("{}junk", "")
+    let s3 = st_parse(bytes_as_slice(b3))
+    check !s3.valid
+    st_free(move s3)
+    bytes_free(move b3)
+
+    // 4. data_offsets out of bounds (end = 4 > data_len = 3)
+    let b4 = make_st_raw("{\"t\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}", "123")
+    let s4 = st_parse(bytes_as_slice(b4))
+    check !s4.valid
+    st_free(move s4)
+    bytes_free(move b4)
+
+    // 5. data_offsets inverted (start > end: [4, 0])
+    let b5 = make_st_raw("{\"t\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[4,0]}}", "12345678")
+    let s5 = st_parse(bytes_as_slice(b5))
+    check !s5.valid
+    st_free(move s5)
+    bytes_free(move b5)
+
+    // 6. data_offsets not a pair ([0, 4, 8])
+    let b6 = make_st_raw("{\"t\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4,8]}}", "12345678")
+    let s6 = st_parse(bytes_as_slice(b6))
+    check !s6.valid
+    st_free(move s6)
+    bytes_free(move b6)
+
+    // 7. Byte-size mismatch: F32 [3] needs 12 bytes, range is 8
+    let b7 = make_st_raw("{\"t\":{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[0,8]}}", "0123456789ab")
+    let s7 = st_parse(bytes_as_slice(b7))
+    check !s7.valid
+    st_free(move s7)
+    bytes_free(move b7)
+
+    // 8. Shape multiplication overflow: I64 [4294967296, 4294967296]
+    let b8 = make_st_raw("{\"t\":{\"dtype\":\"I64\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,8]}}", "01234567")
+    let s8 = st_parse(bytes_as_slice(b8))
+    check !s8.valid
+    st_free(move s8)
+    bytes_free(move b8)
+
+    // 9. Unknown dtype
+    let b9 = make_st_raw("{\"t\":{\"dtype\":\"F128\",\"shape\":[4],\"data_offsets\":[0,4]}}", "1234")
+    let s9 = st_parse(bytes_as_slice(b9))
+    check !s9.valid
+    st_free(move s9)
+    bytes_free(move b9)
+
+    // 10. Negative shape dimension
+    let b10 = make_st_raw("{\"t\":{\"dtype\":\"U8\",\"shape\":[-4],\"data_offsets\":[0,4]}}", "1234")
+    let s10 = st_parse(bytes_as_slice(b10))
+    check !s10.valid
+    st_free(move s10)
+    bytes_free(move b10)
+
+    // 11. Missing dtype
+    let b11 = make_st_raw("{\"t\":{\"shape\":[4],\"data_offsets\":[0,4]}}", "1234")
+    let s11 = st_parse(bytes_as_slice(b11))
+    check !s11.valid
+    st_free(move s11)
+    bytes_free(move b11)
+
+    // 12. Overlapping tensors ([0,6] and [5,11]) rejected
+    let b12 = make_st_raw("{\"a\":{\"dtype\":\"U8\",\"shape\":[6],\"data_offsets\":[0,6]},\"b\":{\"dtype\":\"U8\",\"shape\":[6],\"data_offsets\":[5,11]}}", "0123456789a")
+    let s12 = st_parse(bytes_as_slice(b12))
+    check !s12.valid
+    st_free(move s12)
+    bytes_free(move b12)
+
+    // 13. Non-overlapping gap ([0,6] and [8,14]) + trailing payload bytes ARE allowed
+    let b13 = make_st_raw("{\"a\":{\"dtype\":\"U8\",\"shape\":[6],\"data_offsets\":[0,6]},\"b\":{\"dtype\":\"U8\",\"shape\":[6],\"data_offsets\":[8,14]}}", "0123456789abcdefghij")
+    let s13 = st_parse(bytes_as_slice(b13))
+    check s13.valid
+    check s13.count == 2
+    st_free(move s13)
+    bytes_free(move b13)
+
+    // 14. Duplicate tensor name rejected
+    let b14 = make_st_raw("{\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[2,4]}}", "1234")
+    let s14 = st_parse(bytes_as_slice(b14))
+    check !s14.valid
+    st_free(move s14)
+    bytes_free(move b14)
+
+    // 15. u64::MAX and u64::MAX+1 in data_offsets rejected cleanly
+    let b15 = make_st_raw("{\"t\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,18446744073709551615]}}", "12345678")
+    let s15 = st_parse(bytes_as_slice(b15))
+    check !s15.valid
+    st_free(move s15)
+    bytes_free(move b15)
+
+    let b16 = make_st_raw("{\"t\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,18446744073709551616]}}", "12345678")
+    let s16 = st_parse(bytes_as_slice(b16))
+    check !s16.valid
+    st_free(move s16)
+    bytes_free(move b16)
+
+    // 16. Malformed / unterminated __metadata__ rejected
+    let b17 = make_st_raw("{\"__metadata__\":{\"a\":\"unterminated", "")
+    let s17 = st_parse(bytes_as_slice(b17))
+    check !s17.valid
+    st_free(move s17)
+    bytes_free(move b17)
+
+    let b18 = make_st_raw("{\"__metadata__\":[1,2]}", "")
+    let s18 = st_parse(bytes_as_slice(b18))
+    check !s18.valid
+    st_free(move s18)
+    bytes_free(move b18)
+  }
+}
+
+test "hash table and arena growth with 40 tensors" {
+  provide { Alloc } {
+    // Build a 40-tensor header dynamically to exercise entries/shapes/names/hash resizing
+    let mut hdr = bytes_with_cap(2048)
+    let mut payload = bytes_with_cap(40 * 4)
+    bytes_push(inout hdr, b'{')
+    for i in 0..40 {
+      if i > 0 {
+        bytes_push(inout hdr, b',')
+      }
+      // Name: "t_XY" where X='0'+i/10, Y='0'+i%10
+      bytes_extend(inout hdr, "\"t_")
+      bytes_push(inout hdr, b'0' + (i / 10))
+      bytes_push(inout hdr, b'0' + (i % 10))
+      bytes_extend(inout hdr, "\":{\"dtype\":\"U32\",\"shape\":[1],\"data_offsets\":[")
+      let off0 = i * 4
+      let off1 = off0 + 4
+      // Write off0 (0..156)
+      if off0 >= 100 { bytes_push(inout hdr, b'0' + (off0 / 100)) }
+      if off0 >= 10 { bytes_push(inout hdr, b'0' + ((off0 / 10) % 10)) }
+      bytes_push(inout hdr, b'0' + (off0 % 10))
+      bytes_push(inout hdr, b',')
+      // Write off1 (4..160)
+      if off1 >= 100 { bytes_push(inout hdr, b'0' + (off1 / 100)) }
+      if off1 >= 10 { bytes_push(inout hdr, b'0' + ((off1 / 10) % 10)) }
+      bytes_push(inout hdr, b'0' + (off1 % 10))
+      bytes_extend(inout hdr, "]}")
+
+      bytes_push(inout payload, i)
+      bytes_push(inout payload, i + 1)
+      bytes_push(inout payload, i + 2)
+      bytes_push(inout payload, i + 3)
+    }
+    bytes_push(inout hdr, b'}')
+
+    let raw = make_st_raw(bytes_as_slice(hdr), bytes_as_slice(payload))
+    let buf = bytes_as_slice(raw)
+    let st = st_parse(buf)
+
+    check st.valid
+    check st.count == 40
+
+    let t0 = st_find(st, "t_00")
+    check t0.ok
+    check t0.data_start == 0
+    let s0 = st_tensor_slice(st, buf, t0)
+    check s0.len == 4
+    check sl_at(s0, 0) == 0
+    check sl_at(s0, 3) == 3
+
+    let t27 = st_find(st, "t_27")
+    check t27.ok
+    check t27.dtype == DTYPE_U32()
+    check t27.data_start == 108
+    check t27.data_end == 112
+    let s27 = st_tensor_slice(st, buf, t27)
+    check s27.len == 4
+    check sl_at(s27, 0) == 27
+    check sl_at(s27, 1) == 28
+    check sl_at(s27, 2) == 29
+    check sl_at(s27, 3) == 30
+
+    let t39 = st_find(st, "t_39")
+    check t39.ok
+    check t39.data_start == 156
+    check t39.data_end == 160
+    let s39 = st_tensor_slice(st, buf, t39)
+    check sl_at(s39, 0) == 39
+
+    st_free(move st)
+    bytes_free(move raw)
+    bytes_free(move payload)
+    bytes_free(move hdr)
+  }
+}
+
+test "model.safetensors.index.json weight_map zero-copy shard lookup" {
+  let idx_json = "{\n  \"metadata\": {\n    \"total_size\": 14500000000,\n    \"decoy\": {\"weight_map\": {\"lm_head.weight\": \"WRONG.safetensors\"}}\n  },\n  \"weight_map\": {\n    \"model.embed_tokens.weight\": \"model-00001-of-00004.safetensors\",\n    \"model.layers.0.self_attn.q_proj.weight\": \"model-00001-of-00004.safetensors\",\n    \"model.layers.15.mlp.down_proj.weight\": \"model-00002-of-00004.safetensors\",\n    \"lm_head.weight\": \"model-00004-of-00004.safetensors\"\n  }\n}"
+
+  let sh1 = st_index_find_shard(idx_json, "model.embed_tokens.weight")
+  check slice_eq(sh1, "model-00001-of-00004.safetensors")
+  // Verify zero-copy: returned slice points inside `idx_json`
+  let base_ptr = __slice_ptr(idx_json)
+  let sh1_ptr = __slice_ptr(sh1)
+  check sh1_ptr >= base_ptr
+  check sh1_ptr + sh1.len <= base_ptr + idx_json.len
+
+  let sh2 = st_index_find_shard(idx_json, "model.layers.15.mlp.down_proj.weight")
+  check slice_eq(sh2, "model-00002-of-00004.safetensors")
+
+  // Must match the real `weight_map`, NOT the decoy nested inside `metadata`!
+  let sh4 = st_index_find_shard(idx_json, "lm_head.weight")
+  check slice_eq(sh4, "model-00004-of-00004.safetensors")
+
+  // Absent tensor returns empty slice
+  let miss = st_index_find_shard(idx_json, "model.layers.99.weight")
+  check miss.len == 0
+
+  // Malformed or missing weight_map returns empty slice
+  let m1 = st_index_find_shard("{\"metadata\":{\"total_size\":1}}", "lm_head.weight")
+  check m1.len == 0
+  let m2 = st_index_find_shard("not json", "lm_head.weight")
+  check m2.len == 0
+  let m3 = st_index_find_shard("{\"weight_map\":{}}", "lm_head.weight")
+  check m3.len == 0
+
+  // weight_map appearing before metadata works identically
+  let rev_idx = "{\"weight_map\":{\"a.w\":\"shard-01.safetensors\"},\"metadata\":{\"total_size\":42}}"
+  let sh_rev = st_index_find_shard(rev_idx, "a.w")
+  check slice_eq(sh_rev, "shard-01.safetensors")
+}

@@ -1,0 +1,1998 @@
+// examples/canary_compiler_frontend.fl
+// Multi-pass compiler frontend canary for TinyLang (lexer -> recursive-descent parser ->
+// type checker -> Box<FoldExpr> constant folder -> deterministic JavaScript emitter).
+//
+// Exercises Flint's compiler-authoring ergonomics with 0 `Unsafe` and 0 `@trusted`:
+//   - Multi-field `enum` AST with BOTH arena handles (`ExprId`/`StmtId`) AND recursive `Box<FoldExpr>`
+//   - `StrHashMap<Ty>` for lexical local scopes + `StrBTreeMap<u32>` for deterministic sorted symbol tables
+//   - Tuple + guard `match`, `if let`, `while let`, `Result<..., CompileErr>` + `?`, and `defer` cleanup
+//   - `StrBuf` + compile-time `fmt` / `fmt_ln` sugar emitting byte-identical JavaScript across
+//     macOS ARM64, WASM32 (Node.js), and Linux x86-64.
+
+use "std/string.fl"
+use "std/collections/hashmap.fl"
+use "std/collections/btree.fl"
+
+@cfg(not(wasm32))
+use "std/io.fl"
+
+@cfg(not(wasm32))
+extern "C" fn exit(code: i32) with { Ffi }
+
+// ============================================================================
+// 1. Spans, Types, Operators, and Structured Diagnostics
+// ============================================================================
+
+pub struct Span {
+  start: u32,
+  end: u32,
+  line: u32,
+  col: u32,
+}
+
+pub enum ErrKind {
+  LexUnexpectedChar,
+  LexUnterminatedStr,
+  LexIntOverflow,
+  ParseUnexpectedTok,
+  ParseExpectedExpr,
+  ParseExpectedType,
+  CheckDuplicateFn,
+  CheckUndefinedVar,
+  CheckUndefinedFn,
+  CheckTypeMismatch,
+  CheckArityMismatch,
+  CheckBadUnaryOp,
+  CheckBadBinOp,
+  CheckConditionNotBool,
+  CheckReturnMismatch,
+  CheckMissingReturn,
+}
+
+pub struct CompileErr {
+  kind: ErrKind,
+  span: Span,
+  detail: u32,
+}
+
+pub fn err_kind_code(k: ErrKind) -> i32 {
+  match k {
+    ErrKind::LexUnexpectedChar => 1,
+    ErrKind::LexUnterminatedStr => 2,
+    ErrKind::LexIntOverflow => 3,
+    ErrKind::ParseUnexpectedTok => 4,
+    ErrKind::ParseExpectedExpr => 5,
+    ErrKind::ParseExpectedType => 6,
+    ErrKind::CheckDuplicateFn => 7,
+    ErrKind::CheckUndefinedVar => 8,
+    ErrKind::CheckUndefinedFn => 9,
+    ErrKind::CheckTypeMismatch => 10,
+    ErrKind::CheckArityMismatch => 11,
+    ErrKind::CheckBadUnaryOp => 12,
+    ErrKind::CheckBadBinOp => 13,
+    ErrKind::CheckConditionNotBool => 14,
+    ErrKind::CheckReturnMismatch => 15,
+    ErrKind::CheckMissingReturn => 16,
+  }
+}
+
+pub enum Ty {
+  Int,
+  Bool,
+  Str,
+  Void,
+}
+
+const TY_NONE: u8 = 0
+const TY_INT: u8 = 1
+const TY_BOOL: u8 = 2
+const TY_STR: u8 = 3
+const TY_VOID: u8 = 4
+
+fn ty_to_u8(t: Ty) -> u8 {
+  match t {
+    Ty::Int => TY_INT,
+    Ty::Bool => TY_BOOL,
+    Ty::Str => TY_STR,
+    Ty::Void => TY_VOID,
+  }
+}
+
+fn u8_to_ty(v: u8) -> Ty {
+  if v == TY_INT {
+    return Ty::Int
+  }
+  if v == TY_BOOL {
+    return Ty::Bool
+  }
+  if v == TY_STR {
+    return Ty::Str
+  }
+  Ty::Void
+}
+
+fn ty_name(t: Ty) -> Slice<u8> {
+  match t {
+    Ty::Int => "int",
+    Ty::Bool => "bool",
+    Ty::Str => "str",
+    Ty::Void => "void",
+  }
+}
+
+fn ty_eq(a: Ty, b: Ty) -> bool {
+  ty_to_u8(a) == ty_to_u8(b)
+}
+
+// Binary & unary operator tags
+const OP_ADD: u8 = 1
+const OP_SUB: u8 = 2
+const OP_MUL: u8 = 3
+const OP_DIV: u8 = 4
+const OP_EQ: u8 = 5
+const OP_NE: u8 = 6
+const OP_LT: u8 = 7
+const OP_LE: u8 = 8
+const OP_GT: u8 = 9
+const OP_GE: u8 = 10
+const OP_AND: u8 = 11
+const OP_OR: u8 = 12
+
+const UOP_NEG: u8 = 1
+const UOP_NOT: u8 = 2
+
+fn is_arith_op(op: u8) -> bool {
+  op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV
+}
+
+fn is_cmp_op(op: u8) -> bool {
+  op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE
+}
+
+fn is_eq_op(op: u8) -> bool {
+  op == OP_EQ || op == OP_NE
+}
+
+fn is_logic_op(op: u8) -> bool {
+  op == OP_AND || op == OP_OR
+}
+
+fn op_js_str(op: u8) -> Slice<u8> {
+  if op == OP_ADD {
+    "+"
+  } else if op == OP_SUB {
+    "-"
+  } else if op == OP_MUL {
+    "*"
+  } else if op == OP_DIV {
+    "/"
+  } else if op == OP_EQ {
+    "==="
+  } else if op == OP_NE {
+    "!=="
+  } else if op == OP_LT {
+    "<"
+  } else if op == OP_LE {
+    "<="
+  } else if op == OP_GT {
+    ">"
+  } else if op == OP_GE {
+    ">="
+  } else if op == OP_AND {
+    "&&"
+  } else {
+    "||"
+  }
+}
+
+fn slice_span(src: Slice<u8>, off: u32, len: u32) -> Slice<u8> {
+  let start = off as usize
+  let count = len as usize
+  if start <= src.len && count <= src.len - start {
+    let end = start + count
+    if start <= end && end <= src.len {
+      return src[start..end]
+    }
+  }
+  ""
+}
+
+// ============================================================================
+// 2. Pass 1: Lexer (Keywords, Idents, Literals, Operators, Spans)
+// ============================================================================
+
+pub enum TokKind {
+  KwFn,
+  KwLet,
+  KwIf,
+  KwElse,
+  KwReturn,
+  KwInt,
+  KwBool,
+  KwStr,
+  KwTrue,
+  KwFalse,
+  Ident,
+  IntLit,
+  StrLit,
+  Plus,
+  Minus,
+  Star,
+  Slash,
+  EqEq,
+  BangEq,
+  Lt,
+  LtEq,
+  Gt,
+  GtEq,
+  AndAnd,
+  OrOr,
+  Bang,
+  Eq,
+  Arrow,
+  LParen,
+  RParen,
+  LBrace,
+  RBrace,
+  Comma,
+  Colon,
+  Semi,
+  Eof,
+}
+
+pub struct Token {
+  kind: TokKind,
+  off: u32,
+  len: u32,
+  int_val: i64,
+  span: Span,
+}
+
+fn is_ident_start(b: u8) -> bool {
+  (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+  is_ident_start(b) || (b >= b'0' && b <= b'9')
+}
+
+fn is_digit(b: u8) -> bool {
+  b >= b'0' && b <= b'9'
+}
+
+fn classify_keyword(word: Slice<u8>) -> TokKind {
+  if str_eq(word, "fn") { return TokKind::KwFn }
+  if str_eq(word, "let") { return TokKind::KwLet }
+  if str_eq(word, "if") { return TokKind::KwIf }
+  if str_eq(word, "else") { return TokKind::KwElse }
+  if str_eq(word, "return") { return TokKind::KwReturn }
+  if str_eq(word, "int") { return TokKind::KwInt }
+  if str_eq(word, "bool") { return TokKind::KwBool }
+  if str_eq(word, "str") { return TokKind::KwStr }
+  if str_eq(word, "true") { return TokKind::KwTrue }
+  if str_eq(word, "false") { return TokKind::KwFalse }
+  TokKind::Ident
+}
+
+fn tok_is(a: TokKind, b: TokKind) -> bool {
+  eq(a, b)
+}
+
+fn lex_into(src: Slice<u8>, inout out: Buf<Token>) -> Result<u32, CompileErr> with { Alloc } {
+  let n = src.len
+  let mut i: usize = 0
+  let mut line: u32 = 1
+  let mut col: u32 = 1
+
+  while i < n {
+    let b = src[i]
+    // Skip whitespace
+    if b == b' ' || b == b'\t' || b == b'\r' {
+      i = i + 1
+      col = col + 1
+      continue
+    }
+    if b == b'\n' {
+      i = i + 1
+      line = line + 1
+      col = 1
+      continue
+    }
+    // Skip `//` line comments
+    if b == b'/' && i + 1 < n && src[i + 1] == b'/' {
+      i = i + 2
+      col = col + 2
+      while i < n && src[i] != b'\n' {
+        i = i + 1
+        col = col + 1
+      }
+      continue
+    }
+
+    let start_i = i
+    let start_line = line
+    let start_col = col
+
+    // Identifiers & keywords
+    if is_ident_start(b) {
+      while i < n && is_ident_cont(src[i]) {
+        i = i + 1
+        col = col + 1
+      }
+      let word = src[start_i..i]
+      let kind = classify_keyword(word)
+      out.push(Token {
+        kind: kind,
+        off: start_i as u32,
+        len: (i - start_i) as u32,
+        int_val: 0,
+        span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col },
+      })
+      continue
+    }
+
+    // Integer literals
+    if is_digit(b) {
+      let mut acc: u64 = 0
+      while i < n && is_digit(src[i]) {
+        let d = (src[i] - b'0') as u64
+        if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+          return Err(CompileErr {
+            kind: ErrKind::LexIntOverflow,
+            span: Span { start: start_i as u32, end: (i + 1) as u32, line: start_line, col: start_col },
+            detail: 0,
+          })
+        }
+        acc = acc * 10 + d
+        i = i + 1
+        col = col + 1
+      }
+      out.push(Token {
+        kind: TokKind::IntLit,
+        off: start_i as u32,
+        len: (i - start_i) as u32,
+        int_val: acc as i64,
+        span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col },
+      })
+      continue
+    }
+
+    // String literals (raw slice inside quotes; validates closing quote & escapes)
+    if b == b'"' {
+      i = i + 1
+      col = col + 1
+      let content_start = i
+      let mut closed = false
+      while i < n {
+        let c = src[i]
+        if c == b'"' {
+          let content_end = i
+          i = i + 1
+          col = col + 1
+          out.push(Token {
+            kind: TokKind::StrLit,
+            off: content_start as u32,
+            len: (content_end - content_start) as u32,
+            int_val: 0,
+            span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col },
+          })
+          closed = true
+          break
+        }
+        if c == b'\\' {
+          if i + 1 >= n {
+            break
+          }
+          i = i + 2
+          col = col + 2
+          continue
+        }
+        if c == b'\n' {
+          break
+        }
+        i = i + 1
+        col = col + 1
+      }
+      if !closed {
+        return Err(CompileErr {
+          kind: ErrKind::LexUnterminatedStr,
+          span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col },
+          detail: 0,
+        })
+      }
+      continue
+    }
+
+    // Two-character operators
+    let next_b: u8 = if i + 1 < src.len { src[i + 1] } else { 0 }
+    if b == b'=' && next_b == b'=' {
+      i = i + 2
+      col = col + 2
+      out.push(Token { kind: TokKind::EqEq, off: start_i as u32, len: 2, int_val: 0, span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col } })
+      continue
+    }
+    if b == b'!' && next_b == b'=' {
+      i = i + 2
+      col = col + 2
+      out.push(Token { kind: TokKind::BangEq, off: start_i as u32, len: 2, int_val: 0, span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col } })
+      continue
+    }
+    if b == b'<' && next_b == b'=' {
+      i = i + 2
+      col = col + 2
+      out.push(Token { kind: TokKind::LtEq, off: start_i as u32, len: 2, int_val: 0, span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col } })
+      continue
+    }
+    if b == b'>' && next_b == b'=' {
+      i = i + 2
+      col = col + 2
+      out.push(Token { kind: TokKind::GtEq, off: start_i as u32, len: 2, int_val: 0, span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col } })
+      continue
+    }
+    if b == b'&' && next_b == b'&' {
+      i = i + 2
+      col = col + 2
+      out.push(Token { kind: TokKind::AndAnd, off: start_i as u32, len: 2, int_val: 0, span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col } })
+      continue
+    }
+    if b == b'|' && next_b == b'|' {
+      i = i + 2
+      col = col + 2
+      out.push(Token { kind: TokKind::OrOr, off: start_i as u32, len: 2, int_val: 0, span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col } })
+      continue
+    }
+    if b == b'-' && next_b == b'>' {
+      i = i + 2
+      col = col + 2
+      out.push(Token { kind: TokKind::Arrow, off: start_i as u32, len: 2, int_val: 0, span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col } })
+      continue
+    }
+
+    // Single-character operators and punctuation
+    let mut has_single = true
+    let mut single_kind = TokKind::Eof
+    if b == b'+' {
+      single_kind = TokKind::Plus
+    } else if b == b'-' {
+      single_kind = TokKind::Minus
+    } else if b == b'*' {
+      single_kind = TokKind::Star
+    } else if b == b'/' {
+      single_kind = TokKind::Slash
+    } else if b == b'<' {
+      single_kind = TokKind::Lt
+    } else if b == b'>' {
+      single_kind = TokKind::Gt
+    } else if b == b'!' {
+      single_kind = TokKind::Bang
+    } else if b == b'=' {
+      single_kind = TokKind::Eq
+    } else if b == b'(' {
+      single_kind = TokKind::LParen
+    } else if b == b')' {
+      single_kind = TokKind::RParen
+    } else if b == b'{' {
+      single_kind = TokKind::LBrace
+    } else if b == b'}' {
+      single_kind = TokKind::RBrace
+    } else if b == b',' {
+      single_kind = TokKind::Comma
+    } else if b == b':' {
+      single_kind = TokKind::Colon
+    } else if b == b';' {
+      single_kind = TokKind::Semi
+    } else {
+      has_single = false
+    }
+
+    if has_single {
+      i = i + 1
+      col = col + 1
+      out.push(Token {
+        kind: single_kind,
+        off: start_i as u32,
+        len: 1,
+        int_val: 0,
+        span: Span { start: start_i as u32, end: i as u32, line: start_line, col: start_col },
+      })
+      continue
+    }
+
+    return Err(CompileErr {
+      kind: ErrKind::LexUnexpectedChar,
+      span: Span { start: start_i as u32, end: (start_i + 1) as u32, line: start_line, col: start_col },
+      detail: b as u32,
+    })
+  }
+
+  out.push(Token {
+    kind: TokKind::Eof,
+    off: n as u32,
+    len: 0,
+    int_val: 0,
+    span: Span { start: n as u32, end: n as u32, line: line, col: col },
+  })
+  Ok(out.len as u32)
+}
+
+// ============================================================================
+// 3. Pass 2: Arena AST (`Expr`, `Stmt`, `FnDef`, `Module`) + Recursive-Descent Parser
+// ============================================================================
+
+pub enum Expr {
+  Int(i64),
+  Bool(bool),
+  Str(u32, u32),
+  Var(u32, u32),
+  Unary(u8, u32),
+  Bin(u8, u32, u32),
+  Call(u32, u32, u32, u32),
+}
+
+pub enum Stmt {
+  Let(u32, u32, u8, u32),
+  Assign(u32, u32, u32),
+  If(u32, u32, u32, u32),
+  Return(u8, u32),
+  Expr(u32),
+}
+
+pub struct Block {
+  start: u32,
+  len: u32,
+}
+
+pub struct Param {
+  name_off: u32,
+  name_len: u32,
+  ty: Ty,
+  span: Span,
+}
+
+pub struct FnDef {
+  name_off: u32,
+  name_len: u32,
+  params_start: u32,
+  params_len: u32,
+  ret_ty: Ty,
+  body: Block,
+  span: Span,
+}
+
+pub linear struct Module {
+  exprs: Buf<Expr>,
+  expr_spans: Buf<Span>,
+  arg_ids: Buf<u32>,
+  stmts: Buf<Stmt>,
+  stmt_spans: Buf<Span>,
+  blocks: Buf<Block>,
+  block_stmts: Buf<u32>,
+  params: Buf<Param>,
+  fns: Buf<FnDef>,
+}
+
+impl Module {
+  pub fn new() -> Module with { Alloc } {
+    Module {
+      exprs: Buf<Expr>::new(),
+      expr_spans: Buf<Span>::new(),
+      arg_ids: Buf<u32>::new(),
+      stmts: Buf<Stmt>::new(),
+      stmt_spans: Buf<Span>::new(),
+      blocks: Buf<Block>::new(),
+      block_stmts: Buf<u32>::new(),
+      params: Buf<Param>::new(),
+      fns: Buf<FnDef>::new(),
+    }
+  }
+
+  pub fn drop(move self) with { Alloc } {
+    self.exprs.free()
+    self.expr_spans.free()
+    self.arg_ids.free()
+    self.stmts.free()
+    self.stmt_spans.free()
+    self.blocks.free()
+    self.block_stmts.free()
+    self.params.free()
+    self.fns.free()
+  }
+
+  pub fn free(move self) with { Alloc } {
+    self.exprs.free()
+    self.expr_spans.free()
+    self.arg_ids.free()
+    self.stmts.free()
+    self.stmt_spans.free()
+    self.blocks.free()
+    self.block_stmts.free()
+    self.params.free()
+    self.fns.free()
+    consume(move self)
+  }
+
+  fn push_expr(inout self, e: Expr, sp: Span) -> u32 with { Alloc } {
+    let id = self.exprs.len as u32
+    self.exprs.push(e)
+    self.expr_spans.push(sp)
+    id
+  }
+
+  fn push_stmt(inout self, s: Stmt, sp: Span) -> u32 with { Alloc } {
+    let id = self.stmts.len as u32
+    self.stmts.push(s)
+    self.stmt_spans.push(sp)
+    id
+  }
+
+  fn push_block(inout self, b: Block) -> u32 with { Alloc } {
+    let id = self.blocks.len as u32
+    self.blocks.push(b)
+    id
+  }
+
+  fn get_expr(self, id: u32) -> Expr {
+    let idx = id as usize
+    if idx < self.exprs.len {
+      return self.exprs[idx]
+    }
+    Expr::Int(0)
+  }
+
+  fn get_expr_span(self, id: u32) -> Span {
+    let idx = id as usize
+    if idx < self.expr_spans.len {
+      return self.expr_spans[idx]
+    }
+    Span { start: 0, end: 0, line: 0, col: 0 }
+  }
+
+  fn set_expr(inout self, id: u32, e: Expr) {
+    let idx = id as usize
+    if idx < self.exprs.len {
+      self.exprs[idx] = e
+    }
+  }
+
+  fn get_stmt(self, id: u32) -> Stmt {
+    let idx = id as usize
+    if idx < self.stmts.len {
+      return self.stmts[idx]
+    }
+    Stmt::Return(0, 0)
+  }
+
+  fn get_stmt_span(self, id: u32) -> Span {
+    let idx = id as usize
+    if idx < self.stmt_spans.len {
+      return self.stmt_spans[idx]
+    }
+    Span { start: 0, end: 0, line: 0, col: 0 }
+  }
+
+  fn get_block(self, id: u32) -> Block {
+    let idx = id as usize
+    if idx < self.blocks.len {
+      return self.blocks[idx]
+    }
+    Block { start: 0, len: 0 }
+  }
+}
+
+struct Parser {
+  pos: usize,
+}
+
+impl Parser {
+  fn new() -> Parser {
+    Parser { pos: 0 }
+  }
+
+  fn peek(self, toks: Slice<Token>) -> Token {
+    let p = self.pos
+    if p < toks.len {
+      return toks[p]
+    }
+    if toks.len > 0 {
+      let last = toks.len - 1
+      if last < toks.len {
+        return toks[last]
+      }
+    }
+    Token { kind: TokKind::Eof, off: 0, len: 0, int_val: 0, span: Span { start: 0, end: 0, line: 0, col: 0 } }
+  }
+
+  fn peek_n(self, toks: Slice<Token>, delta: usize) -> Token {
+    let idx = self.pos + delta
+    if idx < toks.len {
+      return toks[idx]
+    }
+    self.peek(toks)
+  }
+
+  fn bump(inout self, toks: Slice<Token>) -> Token {
+    let t = self.peek(toks)
+    if self.pos < toks.len {
+      self.pos = self.pos + 1
+    }
+    t
+  }
+
+  fn at(self, toks: Slice<Token>, k: TokKind) -> bool {
+    let t = self.peek(toks)
+    tok_is(t.kind, k)
+  }
+
+  fn at_n(self, toks: Slice<Token>, delta: usize, k: TokKind) -> bool {
+    let t = self.peek_n(toks, delta)
+    tok_is(t.kind, k)
+  }
+
+  fn expect(inout self, toks: Slice<Token>, expected: TokKind) -> Result<Token, CompileErr> {
+    let t = self.peek(toks)
+    if tok_is(t.kind, expected) {
+      self.pos = self.pos + 1
+      return Ok(t)
+    }
+    Err(CompileErr { kind: ErrKind::ParseUnexpectedTok, span: t.span, detail: 0 })
+  }
+
+  fn parse_type(inout self, toks: Slice<Token>) -> Result<Ty, CompileErr> {
+    let t = self.peek(toks)
+    match t.kind {
+      TokKind::KwInt => {
+        self.pos = self.pos + 1
+        Ok(Ty::Int)
+      }
+      TokKind::KwBool => {
+        self.pos = self.pos + 1
+        Ok(Ty::Bool)
+      }
+      TokKind::KwStr => {
+        self.pos = self.pos + 1
+        Ok(Ty::Str)
+      }
+      _ => Err(CompileErr { kind: ErrKind::ParseExpectedType, span: t.span, detail: 0 }),
+    }
+  }
+
+  fn parse_primary(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let t = self.peek(toks)
+    match t.kind {
+      TokKind::IntLit => {
+        self.pos = self.pos + 1
+        Ok(m.push_expr(Expr::Int(t.int_val), t.span))
+      }
+      TokKind::KwTrue => {
+        self.pos = self.pos + 1
+        Ok(m.push_expr(Expr::Bool(true), t.span))
+      }
+      TokKind::KwFalse => {
+        self.pos = self.pos + 1
+        Ok(m.push_expr(Expr::Bool(false), t.span))
+      }
+      TokKind::StrLit => {
+        self.pos = self.pos + 1
+        Ok(m.push_expr(Expr::Str(t.off, t.len), t.span))
+      }
+      TokKind::Ident => {
+        self.pos = self.pos + 1
+        if self.at(toks, TokKind::LParen) {
+          self.pos = self.pos + 1
+          let mut tmp_args = Buf<u32>::new()
+          defer { tmp_args.free() }
+          if !self.at(toks, TokKind::RParen) {
+            while true {
+              let a = self.parse_expr(toks, inout m)?
+              tmp_args.push(a)
+              if self.at(toks, TokKind::Comma) {
+                self.pos = self.pos + 1
+              } else {
+                break
+              }
+            }
+          }
+          let close = self.expect(toks, TokKind::RParen)?
+          let args_start = m.arg_ids.len as u32
+          for ai in 0..tmp_args.len {
+            m.arg_ids.push(tmp_args[ai])
+          }
+          let sp = Span { start: t.span.start, end: close.span.end, line: t.span.line, col: t.span.col }
+          return Ok(m.push_expr(Expr::Call(t.off, t.len, args_start, tmp_args.len as u32), sp))
+        }
+        Ok(m.push_expr(Expr::Var(t.off, t.len), t.span))
+      }
+      TokKind::LParen => {
+        self.pos = self.pos + 1
+        let inner = self.parse_expr(toks, inout m)?
+        let _rp = self.expect(toks, TokKind::RParen)?
+        Ok(inner)
+      }
+      _ => Err(CompileErr { kind: ErrKind::ParseExpectedExpr, span: t.span, detail: 0 }),
+    }
+  }
+
+  fn parse_unary(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let t = self.peek(toks)
+    if tok_is(t.kind, TokKind::Minus) {
+      self.pos = self.pos + 1
+      let rhs = self.parse_unary(toks, inout m)?
+      let rsp = m.get_expr_span(rhs)
+      let sp = Span { start: t.span.start, end: rsp.end, line: t.span.line, col: t.span.col }
+      return Ok(m.push_expr(Expr::Unary(UOP_NEG, rhs), sp))
+    }
+    if tok_is(t.kind, TokKind::Bang) {
+      self.pos = self.pos + 1
+      let rhs = self.parse_unary(toks, inout m)?
+      let rsp = m.get_expr_span(rhs)
+      let sp = Span { start: t.span.start, end: rsp.end, line: t.span.line, col: t.span.col }
+      return Ok(m.push_expr(Expr::Unary(UOP_NOT, rhs), sp))
+    }
+    self.parse_primary(toks, inout m)
+  }
+
+  fn parse_mul(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let mut lhs = self.parse_unary(toks, inout m)?
+    while true {
+      let t = self.peek(toks)
+      let op: u8 = if tok_is(t.kind, TokKind::Star) {
+        OP_MUL
+      } else if tok_is(t.kind, TokKind::Slash) {
+        OP_DIV
+      } else {
+        break
+      }
+      self.pos = self.pos + 1
+      let rhs = self.parse_unary(toks, inout m)?
+      let lsp = m.get_expr_span(lhs)
+      let rsp = m.get_expr_span(rhs)
+      let sp = Span { start: lsp.start, end: rsp.end, line: lsp.line, col: lsp.col }
+      lhs = m.push_expr(Expr::Bin(op, lhs, rhs), sp)
+    }
+    Ok(lhs)
+  }
+
+  fn parse_add(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let mut lhs = self.parse_mul(toks, inout m)?
+    while true {
+      let t = self.peek(toks)
+      let op: u8 = if tok_is(t.kind, TokKind::Plus) {
+        OP_ADD
+      } else if tok_is(t.kind, TokKind::Minus) {
+        OP_SUB
+      } else {
+        break
+      }
+      self.pos = self.pos + 1
+      let rhs = self.parse_mul(toks, inout m)?
+      let lsp = m.get_expr_span(lhs)
+      let rsp = m.get_expr_span(rhs)
+      let sp = Span { start: lsp.start, end: rsp.end, line: lsp.line, col: lsp.col }
+      lhs = m.push_expr(Expr::Bin(op, lhs, rhs), sp)
+    }
+    Ok(lhs)
+  }
+
+  fn parse_cmp(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let mut lhs = self.parse_add(toks, inout m)?
+    while true {
+      let t = self.peek(toks)
+      let op: u8 = if tok_is(t.kind, TokKind::Lt) {
+        OP_LT
+      } else if tok_is(t.kind, TokKind::LtEq) {
+        OP_LE
+      } else if tok_is(t.kind, TokKind::Gt) {
+        OP_GT
+      } else if tok_is(t.kind, TokKind::GtEq) {
+        OP_GE
+      } else {
+        break
+      }
+      self.pos = self.pos + 1
+      let rhs = self.parse_add(toks, inout m)?
+      let lsp = m.get_expr_span(lhs)
+      let rsp = m.get_expr_span(rhs)
+      let sp = Span { start: lsp.start, end: rsp.end, line: lsp.line, col: lsp.col }
+      lhs = m.push_expr(Expr::Bin(op, lhs, rhs), sp)
+    }
+    Ok(lhs)
+  }
+
+  fn parse_eq(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let mut lhs = self.parse_cmp(toks, inout m)?
+    while true {
+      let t = self.peek(toks)
+      let op: u8 = if tok_is(t.kind, TokKind::EqEq) {
+        OP_EQ
+      } else if tok_is(t.kind, TokKind::BangEq) {
+        OP_NE
+      } else {
+        break
+      }
+      self.pos = self.pos + 1
+      let rhs = self.parse_cmp(toks, inout m)?
+      let lsp = m.get_expr_span(lhs)
+      let rsp = m.get_expr_span(rhs)
+      let sp = Span { start: lsp.start, end: rsp.end, line: lsp.line, col: lsp.col }
+      lhs = m.push_expr(Expr::Bin(op, lhs, rhs), sp)
+    }
+    Ok(lhs)
+  }
+
+  fn parse_and(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let mut lhs = self.parse_eq(toks, inout m)?
+    while self.at(toks, TokKind::AndAnd) {
+      self.pos = self.pos + 1
+      let rhs = self.parse_eq(toks, inout m)?
+      let lsp = m.get_expr_span(lhs)
+      let rsp = m.get_expr_span(rhs)
+      let sp = Span { start: lsp.start, end: rsp.end, line: lsp.line, col: lsp.col }
+      lhs = m.push_expr(Expr::Bin(OP_AND, lhs, rhs), sp)
+    }
+    Ok(lhs)
+  }
+
+  fn parse_or(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let mut lhs = self.parse_and(toks, inout m)?
+    while self.at(toks, TokKind::OrOr) {
+      self.pos = self.pos + 1
+      let rhs = self.parse_and(toks, inout m)?
+      let lsp = m.get_expr_span(lhs)
+      let rsp = m.get_expr_span(rhs)
+      let sp = Span { start: lsp.start, end: rsp.end, line: lsp.line, col: lsp.col }
+      lhs = m.push_expr(Expr::Bin(OP_OR, lhs, rhs), sp)
+    }
+    Ok(lhs)
+  }
+
+  fn parse_expr(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    self.parse_or(toks, inout m)
+  }
+
+  fn parse_block(inout self, toks: Slice<Token>, inout m: Module) -> Result<Block, CompileErr> with { Alloc } {
+    let _lb = self.expect(toks, TokKind::LBrace)?
+    let mut local_stmts = Buf<u32>::new()
+    defer { local_stmts.free() }
+    while !self.at(toks, TokKind::RBrace) && !self.at(toks, TokKind::Eof) {
+      let sid = self.parse_stmt(toks, inout m)?
+      local_stmts.push(sid)
+    }
+    let _rb = self.expect(toks, TokKind::RBrace)?
+    let start = m.block_stmts.len as u32
+    for i in 0..local_stmts.len {
+      m.block_stmts.push(local_stmts[i])
+    }
+    Ok(Block { start: start, len: local_stmts.len as u32 })
+  }
+
+  fn parse_stmt(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let t = self.peek(toks)
+    // `let x [: ty] = expr;`
+    if tok_is(t.kind, TokKind::KwLet) {
+      self.pos = self.pos + 1
+      let name = self.expect(toks, TokKind::Ident)?
+      let mut annot_tag: u8 = TY_NONE
+      if self.at(toks, TokKind::Colon) {
+        self.pos = self.pos + 1
+        let ty = self.parse_type(toks)?
+        annot_tag = ty_to_u8(ty)
+      }
+      let _eq = self.expect(toks, TokKind::Eq)?
+      let init = self.parse_expr(toks, inout m)?
+      let semi = self.expect(toks, TokKind::Semi)?
+      let sp = Span { start: t.span.start, end: semi.span.end, line: t.span.line, col: t.span.col }
+      return Ok(m.push_stmt(Stmt::Let(name.off, name.len, annot_tag, init), sp))
+    }
+
+    // `if cond { ... } [else (if ... | { ... })]`
+    if tok_is(t.kind, TokKind::KwIf) {
+      self.pos = self.pos + 1
+      let cond = self.parse_expr(toks, inout m)?
+      let then_blk = self.parse_block(toks, inout m)?
+      let then_id = m.push_block(then_blk)
+      let mut has_else: u32 = 0
+      let mut else_id: u32 = 0
+      if self.at(toks, TokKind::KwElse) {
+        self.pos = self.pos + 1
+        has_else = 1
+        if self.at(toks, TokKind::KwIf) {
+          let nested_if = self.parse_stmt(toks, inout m)?
+          let eb_start = m.block_stmts.len as u32
+          m.block_stmts.push(nested_if)
+          else_id = m.push_block(Block { start: eb_start, len: 1 })
+        } else {
+          let else_blk = self.parse_block(toks, inout m)?
+          else_id = m.push_block(else_blk)
+        }
+      }
+      return Ok(m.push_stmt(Stmt::If(cond, then_id, has_else, else_id), t.span))
+    }
+
+    // `return [expr];`
+    if tok_is(t.kind, TokKind::KwReturn) {
+      self.pos = self.pos + 1
+      if self.at(toks, TokKind::Semi) {
+        let semi = self.bump(toks)
+        let sp = Span { start: t.span.start, end: semi.span.end, line: t.span.line, col: t.span.col }
+        return Ok(m.push_stmt(Stmt::Return(0, 0), sp))
+      }
+      let val = self.parse_expr(toks, inout m)?
+      let semi = self.expect(toks, TokKind::Semi)?
+      let sp = Span { start: t.span.start, end: semi.span.end, line: t.span.line, col: t.span.col }
+      return Ok(m.push_stmt(Stmt::Return(1, val), sp))
+    }
+
+    // `ident = expr;`
+    if tok_is(t.kind, TokKind::Ident) && self.at_n(toks, 1, TokKind::Eq) {
+      self.pos = self.pos + 2
+      let val = self.parse_expr(toks, inout m)?
+      let semi = self.expect(toks, TokKind::Semi)?
+      let sp = Span { start: t.span.start, end: semi.span.end, line: t.span.line, col: t.span.col }
+      return Ok(m.push_stmt(Stmt::Assign(t.off, t.len, val), sp))
+    }
+
+    // Expression statement `expr;`
+    let e = self.parse_expr(toks, inout m)?
+    let semi = self.expect(toks, TokKind::Semi)?
+    let sp = Span { start: t.span.start, end: semi.span.end, line: t.span.line, col: t.span.col }
+    Ok(m.push_stmt(Stmt::Expr(e), sp))
+  }
+
+  fn parse_fn(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    let kw = self.expect(toks, TokKind::KwFn)?
+    let name = self.expect(toks, TokKind::Ident)?
+    let _lp = self.expect(toks, TokKind::LParen)?
+    let params_start = m.params.len as u32
+    let mut params_len: u32 = 0
+    if !self.at(toks, TokKind::RParen) {
+      while true {
+        let pname = self.expect(toks, TokKind::Ident)?
+        let _col = self.expect(toks, TokKind::Colon)?
+        let pty = self.parse_type(toks)?
+        m.params.push(Param { name_off: pname.off, name_len: pname.len, ty: pty, span: pname.span })
+        params_len = params_len + 1
+        if self.at(toks, TokKind::Comma) {
+          self.pos = self.pos + 1
+        } else {
+          break
+        }
+      }
+    }
+    let _rp = self.expect(toks, TokKind::RParen)?
+    let mut ret_ty = Ty::Void
+    if self.at(toks, TokKind::Arrow) {
+      self.pos = self.pos + 1
+      ret_ty = self.parse_type(toks)?
+    }
+    let body = self.parse_block(toks, inout m)?
+    let fn_id = m.fns.len as u32
+    m.fns.push(FnDef {
+      name_off: name.off,
+      name_len: name.len,
+      params_start: params_start,
+      params_len: params_len,
+      ret_ty: ret_ty,
+      body: body,
+      span: kw.span,
+    })
+    Ok(fn_id)
+  }
+
+  fn parse_module(inout self, toks: Slice<Token>, inout m: Module) -> Result<u32, CompileErr> with { Alloc } {
+    while !self.at(toks, TokKind::Eof) {
+      let _fid = self.parse_fn(toks, inout m)?
+    }
+    Ok(m.fns.len as u32)
+  }
+}
+
+// ============================================================================
+// 4. Pass 3: Type Checker (`StrBTreeMap` top-level symbols + `StrHashMap` scopes)
+// ============================================================================
+
+struct ScopeUndo {
+  name_off: u32,
+  name_len: u32,
+  had_prev: bool,
+  prev_ty: Ty,
+}
+
+fn check_expr(
+  src: Slice<u8>,
+  m: Module,
+  fn_table: StrBTreeMap<u32>,
+  locals: StrHashMap<Ty>,
+  eid: u32,
+) -> Result<Ty, CompileErr> {
+  let sp = m.get_expr_span(eid)
+  match m.get_expr(eid) {
+    Expr::Int(_v) => Ok(Ty::Int),
+    Expr::Bool(_b) => Ok(Ty::Bool),
+    Expr::Str(_off, _len) => Ok(Ty::Str),
+    Expr::Var(off, len) => {
+      let name = slice_span(src, off, len)
+      if let Some(ty) = locals.get(name) {
+        return Ok(ty)
+      }
+      Err(CompileErr { kind: ErrKind::CheckUndefinedVar, span: sp, detail: off })
+    }
+    Expr::Unary(op, inner) => {
+      let ity = check_expr(src, m, fn_table, locals, inner)?
+      match (op, ity) {
+        (o, Ty::Int) if o == UOP_NEG => Ok(Ty::Int),
+        (o, Ty::Bool) if o == UOP_NOT => Ok(Ty::Bool),
+        _ => Err(CompileErr { kind: ErrKind::CheckBadUnaryOp, span: sp, detail: op as u32 }),
+      }
+    }
+    Expr::Bin(op, lhs, rhs) => {
+      let lty = check_expr(src, m, fn_table, locals, lhs)?
+      let rty = check_expr(src, m, fn_table, locals, rhs)?
+      match (lty, rty) {
+        (Ty::Int, Ty::Int) if is_arith_op(op) => Ok(Ty::Int),
+        (Ty::Str, Ty::Str) if op == OP_ADD => Ok(Ty::Str),
+        (Ty::Int, Ty::Int) if is_cmp_op(op) => Ok(Ty::Bool),
+        (Ty::Int, Ty::Int) if is_eq_op(op) => Ok(Ty::Bool),
+        (Ty::Bool, Ty::Bool) if is_eq_op(op) || is_logic_op(op) => Ok(Ty::Bool),
+        (Ty::Str, Ty::Str) if is_eq_op(op) => Ok(Ty::Bool),
+        _ => Err(CompileErr { kind: ErrKind::CheckBadBinOp, span: sp, detail: op as u32 }),
+      }
+    }
+    Expr::Call(off, len, args_start, args_len) => {
+      let cname = slice_span(src, off, len)
+      let fid: u32 = if let Some(id) = fn_table.get(cname) {
+        id
+      } else {
+        return Err(CompileErr { kind: ErrKind::CheckUndefinedFn, span: sp, detail: off })
+      }
+      let fidx = fid as usize
+      if fidx >= m.fns.len {
+        return Err(CompileErr { kind: ErrKind::CheckUndefinedFn, span: sp, detail: off })
+      }
+      let fdef = m.fns[fidx]
+      if fdef.params_len != args_len {
+        return Err(CompileErr { kind: ErrKind::CheckArityMismatch, span: sp, detail: args_len })
+      }
+      let mut ai: u32 = 0
+      while ai < args_len {
+        let arg_slot = (args_start + ai) as usize
+        let param_slot = (fdef.params_start + ai) as usize
+        if arg_slot < m.arg_ids.len && param_slot < m.params.len {
+          let arg_ty = check_expr(src, m, fn_table, locals, m.arg_ids[arg_slot])?
+          let param = m.params[param_slot]
+          let want_ty = param.ty
+          if !ty_eq(arg_ty, want_ty) {
+            return Err(CompileErr {
+              kind: ErrKind::CheckTypeMismatch,
+              span: m.get_expr_span(m.arg_ids[arg_slot]),
+              detail: ai,
+            })
+          }
+        }
+        ai = ai + 1
+      }
+      Ok(fdef.ret_ty)
+    }
+  }
+}
+
+fn restore_scope_undo(src: Slice<u8>, inout locals: StrHashMap<Ty>, inout undo: Buf<ScopeUndo>) with { Alloc } {
+  while undo.len > 0 {
+    let u = undo.pop()
+    let nm = slice_span(src, u.name_off, u.name_len)
+    if u.had_prev {
+      locals.put(nm, u.prev_ty)
+    } else {
+      let _removed = locals.remove(nm)
+    }
+  }
+}
+
+fn check_block(
+  src: Slice<u8>,
+  m: Module,
+  fn_table: StrBTreeMap<u32>,
+  inout locals: StrHashMap<Ty>,
+  blk: Block,
+  ret_ty: Ty,
+) -> Result<bool, CompileErr> with { Alloc } {
+  let mut undo = Buf<ScopeUndo>::new()
+  defer {
+    restore_scope_undo(src, inout locals, inout undo)
+    undo.free()
+  }
+
+  let mut definitely_returns = false
+  let mut i: u32 = 0
+  while i < blk.len {
+    let slot = (blk.start + i) as usize
+    if slot < m.block_stmts.len {
+      let sid = m.block_stmts[slot]
+      let sp = m.get_stmt_span(sid)
+      match m.get_stmt(sid) {
+        Stmt::Let(off, len, annot_tag, init_id) => {
+          let init_ty = check_expr(src, m, fn_table, locals, init_id)?
+          let mut bind_ty = init_ty
+          if annot_tag != TY_NONE {
+            let want = u8_to_ty(annot_tag)
+            if !ty_eq(init_ty, want) {
+              return Err(CompileErr { kind: ErrKind::CheckTypeMismatch, span: sp, detail: annot_tag as u32 })
+            }
+            bind_ty = want
+          } else {
+            if ty_eq(init_ty, Ty::Void) {
+              return Err(CompileErr { kind: ErrKind::CheckTypeMismatch, span: sp, detail: 0 })
+            }
+          }
+          let nm = slice_span(src, off, len)
+          if let Some(prev) = locals.get(nm) {
+            undo.push(ScopeUndo { name_off: off, name_len: len, had_prev: true, prev_ty: prev })
+          } else {
+            undo.push(ScopeUndo { name_off: off, name_len: len, had_prev: false, prev_ty: Ty::Void })
+          }
+          locals.put(nm, bind_ty)
+        }
+        Stmt::Assign(off, len, val_id) => {
+          let nm = slice_span(src, off, len)
+          let mut var_ty = Ty::Void
+          if let Some(vt) = locals.get(nm) {
+            var_ty = vt
+          } else {
+            return Err(CompileErr { kind: ErrKind::CheckUndefinedVar, span: sp, detail: off })
+          }
+          let val_ty = check_expr(src, m, fn_table, locals, val_id)?
+          if !ty_eq(var_ty, val_ty) {
+            return Err(CompileErr { kind: ErrKind::CheckTypeMismatch, span: sp, detail: off })
+          }
+        }
+        Stmt::If(cond_id, then_bid, has_else, else_bid) => {
+          let cty = check_expr(src, m, fn_table, locals, cond_id)?
+          if !ty_eq(cty, Ty::Bool) {
+            return Err(CompileErr { kind: ErrKind::CheckConditionNotBool, span: m.get_expr_span(cond_id), detail: 0 })
+          }
+          let then_ret = check_block(src, m, fn_table, inout locals, m.get_block(then_bid), ret_ty)?
+          if has_else != 0 {
+            let else_ret = check_block(src, m, fn_table, inout locals, m.get_block(else_bid), ret_ty)?
+            if then_ret && else_ret {
+              definitely_returns = true
+            }
+          }
+        }
+        Stmt::Return(has_val, expr_id) => {
+          if has_val == 0 {
+            if !ty_eq(ret_ty, Ty::Void) {
+              return Err(CompileErr { kind: ErrKind::CheckReturnMismatch, span: sp, detail: 0 })
+            }
+          } else {
+            let vty = check_expr(src, m, fn_table, locals, expr_id)?
+            if !ty_eq(vty, ret_ty) {
+              return Err(CompileErr { kind: ErrKind::CheckReturnMismatch, span: sp, detail: 1 })
+            }
+          }
+          definitely_returns = true
+        }
+        Stmt::Expr(expr_id) => {
+          let _ety = check_expr(src, m, fn_table, locals, expr_id)?
+        }
+      }
+    }
+    i = i + 1
+  }
+  Ok(definitely_returns)
+}
+
+fn typecheck_module(
+  src: Slice<u8>,
+  m: Module,
+  inout fn_table: StrBTreeMap<u32>,
+) -> Result<u32, CompileErr> with { Alloc } {
+  // Pass 3a: Register all top-level functions into deterministic `StrBTreeMap<u32>`
+  for i in 0..m.fns.len {
+    let f = m.fns[i]
+    let nm = slice_span(src, f.name_off, f.name_len)
+    if fn_table.contains(nm) {
+      return Err(CompileErr { kind: ErrKind::CheckDuplicateFn, span: f.span, detail: i as u32 })
+    }
+    let _prev = fn_table.put(nm, i as u32)
+  }
+
+  // Pass 3b: Type-check every function body using `StrHashMap<Ty>` for local scopes
+  for i in 0..m.fns.len {
+    let f = m.fns[i]
+    let mut locals = StrHashMap::<Ty>::new()
+    defer { locals.free() }
+    let mut pi: u32 = 0
+    while pi < f.params_len {
+      let pidx = (f.params_start + pi) as usize
+      if pidx < m.params.len {
+        let p = m.params[pidx]
+        let pnm = slice_span(src, p.name_off, p.name_len)
+        locals.put(pnm, p.ty)
+      }
+      pi = pi + 1
+    }
+    let did_ret = check_block(src, m, fn_table, inout locals, f.body, f.ret_ty)?
+    if !ty_eq(f.ret_ty, Ty::Void) && !did_ret {
+      return Err(CompileErr { kind: ErrKind::CheckMissingReturn, span: f.span, detail: i as u32 })
+    }
+  }
+  Ok(m.fns.len as u32)
+}
+
+// ============================================================================
+// 5. Pass 3.5: Recursive `Box<FoldExpr>` Constant Folder
+// ============================================================================
+
+enum FoldExpr {
+  Int(i64),
+  Bool(bool),
+  Unary(u8, Box<FoldExpr>),
+  Bin(u8, Box<FoldExpr>, Box<FoldExpr>),
+}
+
+enum ConstVal {
+  Int(i64),
+  Bool(bool),
+}
+
+fn try_build_fold_expr(m: Module, eid: u32) -> Option<Box<FoldExpr>> with { Alloc } {
+  match m.get_expr(eid) {
+    Expr::Int(v) => Some(Box::new(FoldExpr::Int(v))),
+    Expr::Bool(b) => Some(Box::new(FoldExpr::Bool(b))),
+    Expr::Unary(op, inner) => {
+      let child = try_build_fold_expr(m, inner)?
+      Some(Box::new(FoldExpr::Unary(op, child)))
+    }
+    Expr::Bin(op, lhs, rhs) => {
+      let lbox = try_build_fold_expr(m, lhs)?
+      if let Some(rbox) = try_build_fold_expr(m, rhs) {
+        return Some(Box::new(FoldExpr::Bin(op, lbox, rbox)))
+      }
+      lbox.free()
+      None
+    }
+    _ => None,
+  }
+}
+
+fn eval_fold_expr(move e: FoldExpr) -> Option<ConstVal> with { Alloc } {
+  match e {
+    FoldExpr::Int(v) => Some(ConstVal::Int(v)),
+    FoldExpr::Bool(b) => Some(ConstVal::Bool(b)),
+    FoldExpr::Unary(op, inner) => {
+      let cv = eval_fold_expr(move inner.unbox())?
+      match (op, cv) {
+        (o, ConstVal::Int(v)) if o == UOP_NEG => Some(ConstVal::Int(-v)),
+        (o, ConstVal::Bool(b)) if o == UOP_NOT => Some(ConstVal::Bool(!b)),
+        _ => None,
+      }
+    }
+    FoldExpr::Bin(op, lbox, rbox) => {
+      let lv_opt = eval_fold_expr(move lbox.unbox())
+      let rv_opt = eval_fold_expr(move rbox.unbox())
+      let lv = lv_opt?
+      let rv = rv_opt?
+      match (lv, rv) {
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_ADD => Some(ConstVal::Int(a + b)),
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_SUB => Some(ConstVal::Int(a - b)),
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_MUL => Some(ConstVal::Int(a * b)),
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_DIV => {
+          if b != 0 {
+            Some(ConstVal::Int(a / b))
+          } else {
+            None
+          }
+        }
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_EQ => Some(ConstVal::Bool(a == b)),
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_NE => Some(ConstVal::Bool(a != b)),
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_LT => Some(ConstVal::Bool(a < b)),
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_LE => Some(ConstVal::Bool(a <= b)),
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_GT => Some(ConstVal::Bool(a > b)),
+        (ConstVal::Int(a), ConstVal::Int(b)) if op == OP_GE => Some(ConstVal::Bool(a >= b)),
+        (ConstVal::Bool(a), ConstVal::Bool(b)) if op == OP_EQ => Some(ConstVal::Bool(a == b)),
+        (ConstVal::Bool(a), ConstVal::Bool(b)) if op == OP_NE => Some(ConstVal::Bool(a != b)),
+        (ConstVal::Bool(a), ConstVal::Bool(b)) if op == OP_AND => Some(ConstVal::Bool(a && b)),
+        (ConstVal::Bool(a), ConstVal::Bool(b)) if op == OP_OR => Some(ConstVal::Bool(a || b)),
+        _ => None,
+      }
+    }
+  }
+}
+
+fn fold_module_constants(inout m: Module) -> u32 with { Alloc } {
+  let mut folded: u32 = 0
+  let total = m.exprs.len
+  let mut i: usize = 0
+  while i < total {
+    let eid = i as u32
+    let is_compound = match m.get_expr(eid) {
+      Expr::Unary(_, _) => true,
+      Expr::Bin(_, _, _) => true,
+      _ => false,
+    }
+    if is_compound {
+      if let Some(tree) = try_build_fold_expr(m, eid) {
+        if let Some(cv) = eval_fold_expr(move tree.unbox()) {
+          match cv {
+            ConstVal::Int(v) => {
+              m.set_expr(eid, Expr::Int(v))
+              folded = folded + 1
+            }
+            ConstVal::Bool(b) => {
+              m.set_expr(eid, Expr::Bool(b))
+              folded = folded + 1
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  folded
+}
+
+// ============================================================================
+// 6. Pass 4: Deterministic JavaScript Emitter (`StrBuf` + `fmt` / `fmt_ln`)
+// ============================================================================
+
+fn emit_indent(inout out: StrBuf, depth: u32) with { Alloc } {
+  let mut i: u32 = 0
+  while i < depth {
+    out.push_str("  ")
+    i = i + 1
+  }
+}
+
+fn emit_expr(src: Slice<u8>, m: Module, eid: u32, inout out: StrBuf) with { Alloc } {
+  match m.get_expr(eid) {
+    Expr::Int(v) => {
+      fmt(inout out, "{v}")
+    }
+    Expr::Bool(b) => {
+      fmt(inout out, "{b}")
+    }
+    Expr::Str(off, len) => {
+      let raw = slice_span(src, off, len)
+      out.push_byte(b'"')
+      out.push_str(raw)
+      out.push_byte(b'"')
+    }
+    Expr::Var(off, len) => {
+      let nm = slice_span(src, off, len)
+      fmt(inout out, "{nm}")
+    }
+    Expr::Unary(op, inner) => {
+      let sym = if op == UOP_NEG { "-" } else { "!" }
+      fmt(inout out, "({sym}")
+      emit_expr(src, m, inner, inout out)
+      out.push_byte(b')')
+    }
+    Expr::Bin(op, lhs, rhs) => {
+      if op == OP_DIV {
+        out.push_str("Math.trunc((")
+        emit_expr(src, m, lhs, inout out)
+        out.push_str(") / (")
+        emit_expr(src, m, rhs, inout out)
+        out.push_str("))")
+      } else {
+        let sym = op_js_str(op)
+        out.push_byte(b'(')
+        emit_expr(src, m, lhs, inout out)
+        fmt(inout out, " {sym} ")
+        emit_expr(src, m, rhs, inout out)
+        out.push_byte(b')')
+      }
+    }
+    Expr::Call(off, len, args_start, args_len) => {
+      let cname = slice_span(src, off, len)
+      fmt(inout out, "{cname}(")
+      let mut ai: u32 = 0
+      while ai < args_len {
+        if ai > 0 {
+          out.push_str(", ")
+        }
+        let slot = (args_start + ai) as usize
+        if slot < m.arg_ids.len {
+          emit_expr(src, m, m.arg_ids[slot], inout out)
+        }
+        ai = ai + 1
+      }
+      out.push_byte(b')')
+    }
+  }
+}
+
+fn emit_block(src: Slice<u8>, m: Module, blk: Block, depth: u32, inout out: StrBuf) with { Alloc } {
+  let mut i: u32 = 0
+  while i < blk.len {
+    let slot = (blk.start + i) as usize
+    if slot < m.block_stmts.len {
+      let sid = m.block_stmts[slot]
+      match m.get_stmt(sid) {
+        Stmt::Let(off, len, _annot, init_id) => {
+          emit_indent(inout out, depth)
+          let nm = slice_span(src, off, len)
+          fmt(inout out, "let {nm} = ")
+          emit_expr(src, m, init_id, inout out)
+          fmt_ln(inout out, ";")
+        }
+        Stmt::Assign(off, len, val_id) => {
+          emit_indent(inout out, depth)
+          let nm = slice_span(src, off, len)
+          fmt(inout out, "{nm} = ")
+          emit_expr(src, m, val_id, inout out)
+          fmt_ln(inout out, ";")
+        }
+        Stmt::If(cond_id, then_bid, has_else, else_bid) => {
+          emit_indent(inout out, depth)
+          out.push_str("if (")
+          emit_expr(src, m, cond_id, inout out)
+          fmt_ln(inout out, ") {{")
+          emit_block(src, m, m.get_block(then_bid), depth + 1, inout out)
+          emit_indent(inout out, depth)
+          if has_else != 0 {
+            fmt_ln(inout out, "}} else {{")
+            emit_block(src, m, m.get_block(else_bid), depth + 1, inout out)
+            emit_indent(inout out, depth)
+          }
+          fmt_ln(inout out, "}}")
+        }
+        Stmt::Return(has_val, expr_id) => {
+          emit_indent(inout out, depth)
+          if has_val == 0 {
+            fmt_ln(inout out, "return;")
+          } else {
+            out.push_str("return ")
+            emit_expr(src, m, expr_id, inout out)
+            fmt_ln(inout out, ";")
+          }
+        }
+        Stmt::Expr(expr_id) => {
+          emit_indent(inout out, depth)
+          emit_expr(src, m, expr_id, inout out)
+          fmt_ln(inout out, ";")
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn emit_module_js(
+  src: Slice<u8>,
+  m: Module,
+  fn_table: StrBTreeMap<u32>,
+  folded_count: u32,
+) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::with_cap(1024)
+
+  // Collect function IDs in deterministic ascending lexicographical order from `StrBTreeMap`.
+  let mut sorted_names = fn_table.keys_sorted()
+  let mut rev_fids = Buf<u32>::with_cap(fn_table.len())
+  defer {
+    sorted_names.free()
+    rev_fids.free()
+  }
+  while let Some(name_buf) = sorted_names.pop() {
+    if let Some(fid) = fn_table.get(name_buf.as_slice()) {
+      rev_fids.push(fid)
+    }
+  }
+
+  let fn_count = rev_fids.len
+  fmt_ln(inout out, "// Generated by Flint Compiler Frontend Canary (deterministic JS)")
+  fmt(inout out, "// Symbols ({fn_count} fns, {folded_count} consts folded): ")
+  let mut si: usize = rev_fids.len
+  let mut first_sym = true
+  while si > 0 {
+    si = si - 1
+    if si < rev_fids.len {
+      let fid = rev_fids[si] as usize
+      if fid < m.fns.len {
+        let f = m.fns[fid]
+        let nm = slice_span(src, f.name_off, f.name_len)
+        let rt = ty_name(f.ret_ty)
+        if !first_sym {
+          out.push_str(", ")
+        }
+        fmt(inout out, "{nm}->{rt}")
+        first_sym = false
+      }
+    }
+  }
+  fmt_ln(inout out, "")
+  fmt_ln(inout out, "\"use strict\";")
+  fmt_ln(inout out, "")
+
+  // Emit every function in deterministic B-tree sorted order
+  let mut fi: usize = rev_fids.len
+  while fi > 0 {
+    fi = fi - 1
+    if fi < rev_fids.len {
+      let fid = rev_fids[fi] as usize
+      if fid < m.fns.len {
+        let f = m.fns[fid]
+        let nm = slice_span(src, f.name_off, f.name_len)
+        fmt(inout out, "function {nm}(")
+        let mut pi: u32 = 0
+        while pi < f.params_len {
+          if pi > 0 {
+            out.push_str(", ")
+          }
+          let pidx = (f.params_start + pi) as usize
+          if pidx < m.params.len {
+            let p = m.params[pidx]
+            let pnm = slice_span(src, p.name_off, p.name_len)
+            fmt(inout out, "{pnm}")
+          }
+          pi = pi + 1
+        }
+        fmt_ln(inout out, ") {{")
+        emit_block(src, m, f.body, 1, inout out)
+        fmt_ln(inout out, "}}")
+        fmt_ln(inout out, "")
+      }
+    }
+  }
+
+  if fn_table.contains("main_summary") {
+    fmt_ln(inout out, "console.log(main_summary());")
+  }
+  out
+}
+
+// ============================================================================
+// 7. Full Multi-Pass Driver (`compile_tinylang`)
+// ============================================================================
+
+pub fn compile_tinylang(src: Slice<u8>) -> Result<StrBuf, CompileErr> with { Alloc } {
+  let mut tokens = Buf<Token>::with_cap(128)
+  defer { tokens.free() }
+  let _ntoks = lex_into(src, inout tokens)?
+
+  let mut module = Module::new()
+  defer { module.free() }
+  let mut parser = Parser::new()
+  let _nfns = parser.parse_module(tokens.as_slice(), inout module)?
+
+  let mut fn_table = StrBTreeMap::<u32>::new()
+  defer { fn_table.free() }
+  let _checked = typecheck_module(src, module, inout fn_table)?
+
+  let folded = fold_module_constants(inout module)
+  let js = emit_module_js(src, module, fn_table, folded)
+  Ok(js)
+}
+
+// ============================================================================
+// 8. Built-in Demo Program & Negative Diagnostic Verification Suite
+// ============================================================================
+
+const DEMO_PROGRAM: str = r#"
+// Functions intentionally declared out of alphabetical order to prove
+// deterministic StrBTreeMap symbol ordering in the emitted JavaScript.
+
+fn main_summary() -> str {
+  let f10: int = fib(10);
+  let calc: int = arith_bench(7);
+  let tag: str = classify(calc);
+  let msg: str = greet("flint", 3);
+  if f10 == 55 && calc == 97 && tag == "high" {
+    return msg + "|fib10=55|calc=97|tag=" + tag;
+  } else {
+    return "unexpected";
+  }
+}
+
+fn greet(who: str, count: int) -> str {
+  let active: bool = (count >= 1 && count != 0) && !(false || 3 > 5);
+  if active {
+    return "hello " + who;
+  } else {
+    return "bye";
+  }
+}
+
+fn classify(score: int) -> str {
+  if score >= 80 {
+    return "high";
+  } else if score >= 40 {
+    return "mid";
+  } else {
+    return "low";
+  }
+}
+
+fn arith_bench(x: int) -> int {
+  // Pure constant subtrees folded via recursive `Box<FoldExpr>` pass:
+  // (2 + 3) * (10 - 4) => 30; (100 / 4) - (3 * 5) => 10; -(-3) => 3
+  let base: int = (2 + 3) * (10 - 4);
+  let offset = (100 / 4) - (3 * 5);
+  let bias: int = -(-3);
+  let mut_val: int = base + offset + bias;
+  if x > 5 || x < 0 {
+    let bonus: int = x * 8 - 2;
+    let half: int = bonus / 2;
+    let neg_adj: int = -half;
+    mut_val = mut_val + bonus + (half + neg_adj);
+  } else {
+    mut_val = mut_val + x;
+  }
+  return mut_val;
+}
+
+fn fib(n: int) -> int {
+  if n <= 1 {
+    return n;
+  }
+  return fib(n - 1) + fib(n - 2);
+}
+"#
+
+const NEG_TYPE_MISMATCH: str = r#"
+fn bad(x: int) -> int {
+  let y: int = true;
+  return x + y;
+}
+"#
+
+const NEG_BINOP_MISMATCH: str = r#"
+fn bad(x: int) -> int {
+  return x + "oops";
+}
+"#
+
+const NEG_UNDEF_VAR: str = r#"
+fn bad(x: int) -> int {
+  return x + missing_var;
+}
+"#
+
+const NEG_SYNTAX_ERR: str = r#"
+fn broken(x: int -> int {
+  return x;
+}
+"#
+
+const NEG_UNTERMINATED_STR: str = r#"
+fn bad() -> str {
+  return "unterminated
+}
+"#
+
+const NEG_ARITY_MISMATCH: str = r#"
+fn add(a: int, b: int) -> int { return a + b; }
+fn bad() -> int { return add(1); }
+"#
+
+const NEG_COND_NOT_BOOL: str = r#"
+fn bad(x: int) -> int {
+  if x { return 1; }
+  return 0;
+}
+"#
+
+const NEG_DUP_FN: str = r#"
+fn dup() -> int { return 1; }
+fn dup() -> int { return 2; }
+"#
+
+const NEG_SCOPED_VAR_ESCAPE: str = r#"
+fn bad(c: bool) -> int {
+  if c {
+    let inner: int = 42;
+  }
+  return inner;
+}
+"#
+
+const NEG_RETURN_MISMATCH: str = r#"
+fn bad() -> int {
+  return "not_an_int";
+}
+"#
+
+const NEG_MISSING_RETURN: str = r#"
+fn bad(c: bool) -> int {
+  if c {
+    return 1;
+  }
+}
+"#
+
+fn expect_compile_err(src: Slice<u8>, expected: ErrKind) -> bool with { Alloc } {
+  match compile_tinylang(src) {
+    Ok(js) => {
+      js.free()
+      false
+    }
+    Err(e) => err_kind_code(e.kind) == err_kind_code(expected) && e.span.line >= 1,
+  }
+}
+
+pub fn run_negative_suite() -> i32 with { Alloc } {
+  if !expect_compile_err(NEG_TYPE_MISMATCH.as_bytes(), ErrKind::CheckTypeMismatch) { return 1 }
+  if !expect_compile_err(NEG_BINOP_MISMATCH.as_bytes(), ErrKind::CheckBadBinOp) { return 2 }
+  if !expect_compile_err(NEG_UNDEF_VAR.as_bytes(), ErrKind::CheckUndefinedVar) { return 3 }
+  if !expect_compile_err(NEG_SYNTAX_ERR.as_bytes(), ErrKind::ParseUnexpectedTok) { return 4 }
+  if !expect_compile_err(NEG_UNTERMINATED_STR.as_bytes(), ErrKind::LexUnterminatedStr) { return 5 }
+  if !expect_compile_err(NEG_ARITY_MISMATCH.as_bytes(), ErrKind::CheckArityMismatch) { return 6 }
+  if !expect_compile_err(NEG_COND_NOT_BOOL.as_bytes(), ErrKind::CheckConditionNotBool) { return 7 }
+  if !expect_compile_err(NEG_DUP_FN.as_bytes(), ErrKind::CheckDuplicateFn) { return 8 }
+  if !expect_compile_err(NEG_SCOPED_VAR_ESCAPE.as_bytes(), ErrKind::CheckUndefinedVar) { return 9 }
+  if !expect_compile_err(NEG_RETURN_MISMATCH.as_bytes(), ErrKind::CheckReturnMismatch) { return 10 }
+  if !expect_compile_err(NEG_MISSING_RETURN.as_bytes(), ErrKind::CheckMissingReturn) { return 11 }
+  0
+}
+
+// ============================================================================
+// 9. Native CLI Entrypoint (`@cfg(not(wasm32))`) & WASM32 ABI Exports (`@cfg(wasm32)`)
+// ============================================================================
+
+@cfg(not(wasm32))
+fn main() with { Alloc, Fs, Ffi } {
+  // 1. Verify all negative error cases return clean Err(CompileErr) with 0 leaks
+  let neg_rc = run_negative_suite()
+  if neg_rc != 0 {
+    let mut err_msg = StrBuf::new()
+    defer { err_msg.free() }
+    fmt_ln(inout err_msg, "NEGATIVE_SUITE_FAILED:{neg_rc}")
+    let _w = stderr_write_all(err_msg.as_slice())
+    exit(10 + neg_rc)
+  }
+
+  // 2. Compile DEMO_PROGRAM twice and assert byte-identical deterministic output
+  let r1 = compile_tinylang(DEMO_PROGRAM.as_bytes())
+  let r2 = compile_tinylang(DEMO_PROGRAM.as_bytes())
+  match r1 {
+    Ok(js1) => {
+      defer { js1.free() }
+      match r2 {
+        Ok(js2) => {
+          defer { js2.free() }
+          if !str_eq(js1.as_slice(), js2.as_slice()) {
+            let _w = stderr_write_all("NON_DETERMINISTIC_OUTPUT\n")
+            exit(20)
+          }
+          let _ok = stdout_write_all(js1.as_slice())
+        }
+        Err(e2) => {
+          let code = err_kind_code(e2.kind)
+          let mut em = StrBuf::new()
+          defer { em.free() }
+          fmt_ln(inout em, "COMPILE_ERR_2:{code}")
+          let _w = stderr_write_all(em.as_slice())
+          exit(21)
+        }
+      }
+    }
+    Err(e1) => {
+      match r2 {
+        Ok(js2) => { js2.free() }
+        Err(_) => {}
+      }
+      let code = err_kind_code(e1.kind)
+      let mut em = StrBuf::new()
+      defer { em.free() }
+      fmt_ln(inout em, "COMPILE_ERR_1:{code}")
+      let _w = stderr_write_all(em.as_slice())
+      exit(22)
+    }
+  }
+}
+
+@cfg(wasm32)
+@export
+fn flint_alloc(size: usize) -> usize with { Alloc } {
+  __mem_alloc(size)
+}
+
+@cfg(wasm32)
+@export
+fn flint_free(ptr: usize) with { Alloc } {
+  __mem_free(ptr)
+}
+
+@cfg(wasm32)
+fn copy_bytes_into(src: Slice<u8>, inout dst: Slice<u8>) -> i32 with { Ffi } {
+  if src.len > dst.len {
+    return -999 as i32
+  }
+  let dp = Ffi.slice_ptr(dst)
+  for i in 0..src.len {
+    Ffi.write_u8(dp + (i as u64), src[i])
+  }
+  src.len as i32
+}
+
+@cfg(wasm32)
+@export
+fn compile_demo_into(inout dst: Slice<u8>) -> i32 with { Alloc, Ffi } {
+  let r1 = compile_tinylang(DEMO_PROGRAM.as_bytes())
+  let r2 = compile_tinylang(DEMO_PROGRAM.as_bytes())
+  match r1 {
+    Ok(js1) => {
+      defer { js1.free() }
+      match r2 {
+        Ok(js2) => {
+          defer { js2.free() }
+          if !str_eq(js1.as_slice(), js2.as_slice()) {
+            return -998 as i32
+          }
+          copy_bytes_into(js1.as_slice(), inout dst)
+        }
+        Err(e2) => -err_kind_code(e2.kind),
+      }
+    }
+    Err(e1) => {
+      let code = -err_kind_code(e1.kind)
+      match r2 {
+        Ok(js2) => { js2.free() }
+        Err(_) => {}
+      }
+      code
+    }
+  }
+}
+
+@cfg(wasm32)
+@export
+fn compile_source_into(src: Slice<u8>, inout dst: Slice<u8>) -> i32 with { Alloc, Ffi } {
+  match compile_tinylang(src) {
+    Ok(js) => {
+      defer { js.free() }
+      copy_bytes_into(js.as_slice(), inout dst)
+    }
+    Err(e) => -err_kind_code(e.kind),
+  }
+}
+
+@cfg(wasm32)
+@export
+fn verify_negative_cases() -> i32 with { Alloc } {
+  run_negative_suite()
+}
+
+// ============================================================================
+// 10. Built-in `flint test` Verification Blocks
+// ============================================================================
+
+test "canary compiler frontend: deterministic multi-pass JS emission and constant folding" {
+  provide { Alloc } {
+    let r1 = compile_tinylang(DEMO_PROGRAM.as_bytes())
+    let r2 = compile_tinylang(DEMO_PROGRAM.as_bytes())
+    match r1 {
+      Ok(js1) => {
+        defer { js1.free() }
+        match r2 {
+          Ok(js2) => {
+            defer { js2.free() }
+            check str_eq(js1.as_slice(), js2.as_slice())
+            let s = js1.as_slice()
+            // Verify deterministic B-tree sorted symbol table order
+            check str_contains(s, "arith_bench->int, classify->str, fib->int, greet->str, main_summary->str")
+            // Verify recursive Box<FoldExpr> constant folding happened
+            check str_contains(s, "let base = 30;")
+            check str_contains(s, "let offset = 10;")
+            check str_contains(s, "let bias = 3;")
+            check str_contains(s, "Math.trunc(")
+            check str_contains(s, "console.log(main_summary());")
+          }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => {
+        match r2 {
+          Ok(js2) => { js2.free() }
+          Err(_) => {}
+        }
+        check false
+      }
+    }
+  }
+}
+
+test "canary compiler frontend: negative diagnostics return structured CompileErr cleanly" {
+  provide { Alloc } {
+    check run_negative_suite() == 0
+  }
+}

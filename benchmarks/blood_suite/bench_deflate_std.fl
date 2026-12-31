@@ -1,0 +1,249 @@
+// benchmarks/blood_suite/bench_deflate_std.fl — Zero-`Unsafe` benchmark & verification driver
+// for `std/compress/deflate.fl` and `std/compress/zip.fl`.
+//
+// Build modes via `--cfg`:
+//   (default)          : Zlib decompress benchmark (matches `c_zlib zd` & `blood_zlib zd`)
+//   --cfg enc_l6       : Zlib compress level 6 benchmark (matches `c_zlib zc ... 6`)
+//   --cfg enc_l1       : Zlib compress level 1 benchmark (matches `c_zlib zc ... 1`)
+//   --cfg zip_verify   : Open & extract + CRC32-verify every entry of a `.zip` archive
+//   --cfg dump_zlib6   : Compress input with zlib L6 and dump exact bytes as LE u64 lines
+//   --cfg dump_zlib1   : Compress input with zlib L1 and dump exact bytes as LE u64 lines
+//   --cfg dump_gzip6   : Compress input with gzip L6 and dump exact bytes as LE u64 lines
+//   --cfg dump_zip     : Build a multi-entry ZIP archive containing input + metadata and dump bytes
+
+use "std/compress/deflate.fl"
+use "std/compress/zip.fl"
+
+fn fnv1a_update(h0: u64, xs: Slice<u8>) -> u64 {
+  let mut h: u64 = h0
+  let prime: u64 = 0x100000001b3
+  let xs_len = xs.len
+  let mut i: usize = 0
+  if Target.is_x86_64() {
+    while i + 8 <= xs_len {
+      h = (h ^ xs[i]) * prime
+      h = (h ^ xs[i + 1]) * prime
+      h = (h ^ xs[i + 2]) * prime
+      h = (h ^ xs[i + 3]) * prime
+      h = (h ^ xs[i + 4]) * prime
+      h = (h ^ xs[i + 5]) * prime
+      h = (h ^ xs[i + 6]) * prime
+      h = (h ^ xs[i + 7]) * prime
+      i = i + 8
+    }
+  } else {
+    while i + 8 <= xs_len {
+      let w = xs.load_u64_le(i)
+      h = (h ^ (w & 255)) * prime
+      h = (h ^ ((w >> 8) & 255)) * prime
+      h = (h ^ ((w >> 16) & 255)) * prime
+      h = (h ^ ((w >> 24) & 255)) * prime
+      h = (h ^ ((w >> 32) & 255)) * prime
+      h = (h ^ ((w >> 40) & 255)) * prime
+      h = (h ^ ((w >> 48) & 255)) * prime
+      h = (h ^ (w >> 56)) * prime
+      i = i + 8
+    }
+  }
+  while i < xs_len {
+    h = (h ^ xs[i]) * prime
+    i = i + 1
+  }
+  h
+}
+
+fn fnv1a_prefix(xs: Slice<u8>) -> u64 {
+  fnv1a_update(0xcbf29ce484222325, xs)
+}
+
+fn dump_bytes_u64(xs: Slice<u8>) with { Fs } {
+  Fs.print_u64(xs.len)
+  let mut i: usize = 0
+  while i + 8 <= xs.len {
+    Fs.print_u64(xs.load_u64_le(i))
+    i = i + 8
+  }
+  if i < xs.len {
+    let mut tail: u64 = 0
+    let mut sh: u64 = 0
+    while i < xs.len {
+      let b: u64 = xs[i]
+      tail = tail | (b << sh)
+      sh = sh + 8
+      i = i + 1
+    }
+    Fs.print_u64(tail)
+  }
+}
+
+@cfg("!enc_l6", "!enc_l1", "!zip_verify", "!dump_zlib6", "!dump_zlib1", "!dump_gzip6", "!dump_zip")
+fn bench_mode() -> u32 { 0 }
+
+@cfg(enc_l6)
+fn bench_mode() -> u32 { 6 }
+
+@cfg(enc_l1)
+fn bench_mode() -> u32 { 1 }
+
+@cfg(zip_verify)
+fn bench_mode() -> u32 { 99 }
+
+@cfg(dump_zlib6)
+fn bench_mode() -> u32 { 106 }
+
+@cfg(dump_zlib1)
+fn bench_mode() -> u32 { 101 }
+
+@cfg(dump_gzip6)
+fn bench_mode() -> u32 { 116 }
+
+@cfg(dump_zip)
+fn bench_mode() -> u32 { 120 }
+
+fn main() with { Alloc, Clock, Fs, Env } {
+  let path = Args.file_path()
+  let iters = Args.threads()
+  let src = Fs.mmap(path)
+  let mode = bench_mode()
+
+  if mode == 0 {
+    // Zlib decompress benchmark (sizes buffer proportionally + auto-grows for high-ratio inputs like nci/ptt5)
+    let mut cap = src.len * 6
+    if cap < 4194304 { cap = 4194304 }
+    if cap > 67108864 { cap = 67108864 }
+    let mut dst = BufU8::zeros(cap)
+    let mut sc = inflate_scratch_new()
+    let t0 = Clock.now_ns()
+    let mut out_len: usize = 0
+    let mut digest: u64 = 0
+    let mut ok_flag: u64 = 1
+    for it in 0..iters {
+      let st = zlib_decompress_into(src, inout dst, inout sc, true)
+      if !st.ok {
+        ok_flag = 0
+      }
+      out_len = st.written
+      if it == 0 {
+        let dst_s = dst.as_slice()
+        if out_len <= dst_s.len {
+          digest = fnv1a_prefix(dst_s[0..out_len])
+        }
+      }
+    }
+    let t1 = Clock.now_ns()
+    inflate_scratch_free(move sc)
+    dst.free()
+    Fs.print_u64(out_len * ok_flag)
+    Fs.print_u64(digest)
+    Fs.print_u64(t1 - t0)
+    return
+  }
+
+  if mode == 1 || mode == 6 {
+    // Zlib compress benchmark (level 1 or 6, buffer sized to input + framing headroom)
+    let mut cap = src.len + (src.len >> 3) + 65536
+    if cap < 262144 { cap = 262144 }
+    let mut dst = BufU8::zeros(cap)
+    let mut sc = compress_scratch_new()
+    let t0 = Clock.now_ns()
+    let mut comp_len: usize = 0
+    let mut ok_flag: u64 = 1
+    for _it in 0..iters {
+      let st = zlib_compress_into(src, mode, inout dst, inout sc)
+      if !st.ok {
+        ok_flag = 0
+      }
+      comp_len = st.written
+    }
+    let t1 = Clock.now_ns()
+    compress_scratch_free(move sc)
+    // Verify round-trip parity outside timed loop
+    let mut isc = inflate_scratch_new()
+    let mut rt = BufU8::zeros(src.len + 1024)
+    let mut rt_digest: u64 = 0
+    let mut rt_len: usize = 0
+    let dsl = dst.as_slice()
+    if comp_len <= dsl.len {
+      let rst = zlib_decompress_into(dsl[0..comp_len], inout rt, inout isc, true)
+      if rst.ok && rst.written == src.len {
+        let rsl = rt.as_slice()
+        let rlen = rst.written
+        if rlen <= rsl.len {
+          rt_digest = fnv1a_prefix(rsl[0..rlen])
+          rt_len = rlen
+        }
+      }
+    }
+    inflate_scratch_free(move isc)
+    rt.free()
+    dst.free()
+    Fs.print_u64(rt_len * ok_flag)
+    Fs.print_u64(comp_len)
+    Fs.print_u64(rt_digest)
+    Fs.print_u64(t1 - t0)
+    return
+  }
+
+  if mode == 99 {
+    // Verify every entry of a `.zip` archive
+    let t0 = Clock.now_ns()
+    let za = zip_open(src)
+    let mut total_bytes: usize = 0
+    let mut ok_count: usize = 0
+    let mut digest: u64 = 0xcbf29ce484222325
+    if za.ok {
+      let n = zip_count(za)
+      for i in 0..n {
+        let e = zip_entry_at(za, i)
+        let ex = zip_extract(src, e)
+        if ex.ok {
+          ok_count = ok_count + 1
+          total_bytes = total_bytes + ex.buf.len
+          digest = fnv1a_update(digest, ex.buf.as_slice())
+        }
+        deflate_buf_free(move ex)
+      }
+    }
+    let t1 = Clock.now_ns()
+    zip_archive_free(move za)
+    Fs.print_u64(ok_count)
+    Fs.print_u64(total_bytes)
+    Fs.print_u64(digest)
+    Fs.print_u64(t1 - t0)
+    return
+  }
+
+  if mode == 106 || mode == 101 {
+    let lvl: u32 = select(mode == 106, 6, 1)
+    let out = zlib_compress(src, lvl)
+    if out.ok {
+      dump_bytes_u64(out.buf.as_slice())
+    } else {
+      Fs.print_u64(0)
+    }
+    deflate_buf_free(move out)
+    return
+  }
+
+  if mode == 116 {
+    let out = gzip_compress(src, 6)
+    if out.ok {
+      dump_bytes_u64(out.buf.as_slice())
+    } else {
+      Fs.print_u64(0)
+    }
+    deflate_buf_free(move out)
+    return
+  }
+
+  if mode == 120 {
+    let mut zw = zip_writer_new(6)
+    let _ = zip_writer_add(inout zw, "payload.bin", src)
+    let _ = zip_writer_add(inout zw, "hello.txt", "Hello from Flint std/compress/zip.fl!\n")
+    let _ = zip_writer_add_stored(inout zw, "stored.txt", "Stored uncompressed entry.")
+    let _ = zip_writer_finish(inout zw)
+    dump_bytes_u64(zip_writer_as_slice(zw))
+    zip_writer_free(move zw)
+    return
+  }
+}

@@ -1,0 +1,11 @@
+fn g(inout b: Buf<u64>) { if b.len > 0 { b[0] = 9 } }
+fn f(inout b: Buf<u64>) -> u64
+  ensures result <= 1
+{ if b.len == 0 { return 0 }
+  b[0] = 1
+  g(inout b)
+  if b.len == 0 { return 0 }
+  b[0] } proof { omega }
+fn main() with { Fs, Alloc } { let mut b = BufU64::zeros(1)
+  Fs.print_u64(f(inout b))
+  b.free() }

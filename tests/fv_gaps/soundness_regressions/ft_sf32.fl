@@ -1,0 +1,1 @@
+theorem t(xs: Slice<f32>) requires xs.len == 1 && xs[0] > 0 && xs[0] < 1 ensures 1 == 2 { omega }

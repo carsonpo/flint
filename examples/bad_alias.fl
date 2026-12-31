@@ -1,0 +1,12 @@
+// Negative control: double inout aliasing MUST fail MVS ownership check (F220)
+
+fn swap(inout a: usize, inout b: usize) {
+  let tmp = a
+  a = b
+  b = tmp
+}
+
+fn bad_alias() {
+  let mut x: usize = 1
+  swap(inout x, inout x)
+}

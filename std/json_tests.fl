@@ -1,0 +1,426 @@
+// std/json_tests.fl — Comprehensive RFC 8259 DOM/Tape (`JsonDoc`), `JsonWriter`,
+// SSE framing, and SIMD scanner test suite for `std/json.fl`.
+
+use "std/json.fl"
+
+fn is_parse_err(input: Slice<u8>) -> bool with { Alloc } {
+  match JsonDoc::parse(input) {
+    Ok(doc) => {
+      doc.free()
+      false
+    },
+    Err(_) => true,
+  }
+}
+
+fn opt_str_eq(o: Option<Slice<u8>>, expected: Slice<u8>) -> bool {
+  match o {
+    Some(s) => str_eq(s, expected),
+    None => false,
+  }
+}
+
+fn opt_i64_eq(o: Option<i64>, expected: i64) -> bool {
+  match o {
+    Some(v) => v == expected,
+    None => false,
+  }
+}
+
+fn opt_bool_eq(o: Option<bool>, expected: bool) -> bool {
+  match o {
+    Some(v) => v == expected,
+    None => false,
+  }
+}
+
+fn opt_f64_near(o: Option<f64>, expected: f64, eps: f64) -> bool {
+  match o {
+    Some(v) => abs(v - expected) < eps,
+    None => false,
+  }
+}
+
+fn opt_u32_is_none(o: Option<u32>) -> bool {
+  match o {
+    None => true,
+    Some(_) => false,
+  }
+}
+
+fn kind_is(k: JsonKind, expected: u8) -> bool {
+  match k {
+    JsonKind::Null => expected == 0,
+    JsonKind::Bool => expected == 1,
+    JsonKind::Int => expected == 2,
+    JsonKind::Float => expected == 3,
+    JsonKind::Str => expected == 4,
+    JsonKind::Array => expected == 5,
+    JsonKind::Object => expected == 6,
+  }
+}
+
+test "json: complex nested DOM/tape parsing and full query API" {
+  provide { Alloc } {
+    let payload = " { \"model\": \"test-model\", \"max_tokens\": 4096, \"temp\": 0.75, \"stream\": true, \"stop\": null, \"neg\": -9223372036854775808, \"sci\": -2.5e-3, \"empty_arr\": [], \"empty_obj\": {}, \"nested\": { \"matrix\": [[1, 2], [3, { \"ok\": false, \"tag\": \"deep\" }]] } } "
+    let res = JsonDoc::parse(payload)
+    match res {
+      Err(_) => { check false },
+      Ok(doc) => {
+        let r = doc.root()
+        check kind_is(doc.kind(r), 6)
+        check !doc.is_null(r)
+        check doc.obj_len(r) == 10
+
+        // Convenience getters
+        check opt_str_eq(doc.get_str(r, "model"), "test-model")
+        check opt_i64_eq(doc.get_i64(r, "max_tokens"), 4096)
+        check opt_f64_near(doc.get_f64(r, "max_tokens"), 4096.0, 1.0e-12)
+        check opt_f64_near(doc.get_f64(r, "temp"), 0.75, 1.0e-12)
+        check opt_bool_eq(doc.get_bool(r, "stream"), true)
+        let i64_min: i64 = (-1 as i64) - 9223372036854775807
+        check opt_i64_eq(doc.get_i64(r, "neg"), i64_min)
+        check opt_f64_near(doc.get_f64(r, "sci"), -0.0025, 1.0e-15)
+
+        // Null field check
+        match doc.obj_get(r, "stop") {
+          Some(sid) => {
+            check doc.is_null(sid)
+            check kind_is(doc.kind(sid), 0)
+          },
+          None => { check false },
+        }
+
+        // Key/value indexed iteration
+        check opt_str_eq(doc.obj_key(r, 0), "model")
+        check opt_str_eq(doc.obj_key(r, 1), "max_tokens")
+        match doc.obj_val(r, 1) {
+          Some(vid) => { check opt_i64_eq(doc.as_i64(vid), 4096) },
+          None => { check false },
+        }
+        check opt_u32_is_none(doc.obj_val(r, 99))
+        check opt_u32_is_none(doc.obj_get(r, "nonexistent"))
+
+        // Empty array and empty object
+        match doc.obj_get(r, "empty_arr") {
+          Some(eid) => {
+            check kind_is(doc.kind(eid), 5)
+            check doc.arr_len(eid) == 0
+            check opt_u32_is_none(doc.arr_get(eid, 0))
+          },
+          None => { check false },
+        }
+        match doc.obj_get(r, "empty_obj") {
+          Some(oid) => {
+            check kind_is(doc.kind(oid), 6)
+            check doc.obj_len(oid) == 0
+          },
+          None => { check false },
+        }
+
+        // Deeply nested matrix: nested.matrix[1][1].tag == "deep" and .ok == false
+        match doc.obj_get(r, "nested") {
+          Some(nid) => {
+            match doc.obj_get(nid, "matrix") {
+              Some(mid) => {
+                check doc.arr_len(mid) == 2
+                match doc.arr_get(mid, 0) {
+                  Some(row0) => {
+                    check doc.arr_len(row0) == 2
+                    match doc.arr_get(row0, 0) {
+                      Some(v0) => { check opt_i64_eq(doc.as_i64(v0), 1) },
+                      None => { check false },
+                    }
+                    match doc.arr_get(row0, 1) {
+                      Some(v1) => { check opt_i64_eq(doc.as_i64(v1), 2) },
+                      None => { check false },
+                    }
+                  },
+                  None => { check false },
+                }
+                match doc.arr_get(mid, 1) {
+                  Some(row1) => {
+                    check doc.arr_len(row1) == 2
+                    match doc.arr_get(row1, 0) {
+                      Some(v2) => { check opt_i64_eq(doc.as_i64(v2), 3) },
+                      None => { check false },
+                    }
+                    match doc.arr_get(row1, 1) {
+                      Some(inner) => {
+                        check opt_bool_eq(doc.get_bool(inner, "ok"), false)
+                        check opt_str_eq(doc.get_str(inner, "tag"), "deep")
+                      },
+                      None => { check false },
+                    }
+                  },
+                  None => { check false },
+                }
+              },
+              None => { check false },
+            }
+          },
+          None => { check false },
+        }
+
+        doc.free()
+      },
+    }
+  }
+}
+
+test "json: string unescaping including \\uXXXX and UTF-16 surrogate pairs" {
+  provide { Alloc } {
+    // Standard escapes: \" \\ \/ \b \f \n \r \t
+    let s1 = "\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\""
+    match JsonDoc::parse(s1) {
+      Err(_) => { check false },
+      Ok(doc) => {
+        match doc.as_str(doc.root()) {
+          None => { check false },
+          Some(v) => {
+            check v.len == 17
+            if v.len >= 17 {
+              check v[0] == b'a'
+              check v[1] == b'"'
+              check v[2] == b'b'
+              check v[3] == b'\\'
+              check v[4] == b'c'
+              check v[5] == b'/'
+              check v[6] == b'd'
+              check v[7] == 0x08
+              check v[8] == b'e'
+              check v[9] == 0x0C
+              check v[10] == b'f'
+              check v[11] == b'\n'
+              check v[12] == b'g'
+              check v[13] == b'\r'
+              check v[14] == b'h'
+              check v[15] == b'\t'
+              check v[16] == b'i'
+            }
+          },
+        }
+        doc.free()
+      },
+    }
+
+    // \uXXXX BMP + UTF-16 surrogate pair \uD83D\uDE00 -> 😀 (U+1F600 = F0 9F 98 80)
+    // + \uD834\uDD1E -> 𝄞 (U+1D11E = F0 9D 84 9E) + \uDBFF\uDFFF -> U+10FFFF (F4 8F BF BF)
+    let s2 = "\"\\u0041\\u00e9\\u20AC\\uD83D\\uDE00\\uD834\\uDD1E\\uDBFF\\uDFFF\""
+    match JsonDoc::parse(s2) {
+      Err(_) => { check false },
+      Ok(doc) => {
+        match doc.as_str(doc.root()) {
+          None => { check false },
+          Some(v) => {
+            // 1 ('A') + 2 ('é') + 3 ('€') + 4 ('😀') + 4 ('𝄞') + 4 (U+10FFFF) = 18 bytes
+            check is_valid_utf8(v)
+            check v.len == 18
+            check count_chars(v) == 6
+            if v.len >= 18 {
+              check v[0] == 0x41
+              check v[1] == 0xC3 && v[2] == 0xA9
+              check v[3] == 0xE2 && v[4] == 0x82 && v[5] == 0xAC
+              check v[6] == 0xF0 && v[7] == 0x9F && v[8] == 0x98 && v[9] == 0x80
+              check v[10] == 0xF0 && v[11] == 0x9D && v[12] == 0x84 && v[13] == 0x9E
+              check v[14] == 0xF4 && v[15] == 0x8F && v[16] == 0xBF && v[17] == 0xBF
+            }
+          },
+        }
+        doc.free()
+      },
+    }
+  }
+}
+
+test "json: strict RFC 8259 negative rejection cases" {
+  provide { Alloc } {
+    // Empty / whitespace-only
+    check is_parse_err("")
+    check is_parse_err("   \t\r\n  ")
+
+    // Trailing commas
+    check is_parse_err("[1, 2,]")
+    check is_parse_err("{\"a\": 1,}")
+    check is_parse_err("[,]")
+    check is_parse_err("{,}")
+
+    // Leading zeros & malformed numbers
+    check is_parse_err("00")
+    check is_parse_err("01")
+    check is_parse_err("-01")
+    check is_parse_err("+1")
+    check is_parse_err(".5")
+    check is_parse_err("-.5")
+    check is_parse_err("1.")
+    check is_parse_err("1.e5")
+    check is_parse_err("1e")
+    check is_parse_err("1e+")
+    check is_parse_err("1E-")
+    check is_parse_err("-")
+    check is_parse_err("NaN")
+    check is_parse_err("Infinity")
+
+    // Unescaped control characters (< 0x20) inside strings
+    let mut ctrl = StrBuf::new()
+    ctrl.push_byte(b'"')
+    ctrl.push_byte(0x01)
+    ctrl.push_byte(b'"')
+    check is_parse_err(ctrl.as_slice())
+    ctrl.clear()
+    ctrl.push_byte(b'"')
+    ctrl.push_byte(b'\n')
+    ctrl.push_byte(b'"')
+    check is_parse_err(ctrl.as_slice())
+    ctrl.clear()
+    ctrl.push_byte(b'"')
+    ctrl.push_byte(b'\t')
+    ctrl.push_byte(b'"')
+    check is_parse_err(ctrl.as_slice())
+
+    // Lone surrogates & bad escapes
+    check is_parse_err("\"\\uD800\"")
+    check is_parse_err("\"\\uD83D\"")
+    check is_parse_err("\"\\uD83Dabc\"")
+    check is_parse_err("\"\\uD83D\\u0041\"")
+    check is_parse_err("\"\\uDC00\"")
+    check is_parse_err("\"\\uDE00\"")
+    check is_parse_err("\"\\x20\"")
+    check is_parse_err("\"\\a\"")
+    check is_parse_err("\"\\'\"")
+    check is_parse_err("\"\\u123\"")
+    check is_parse_err("\"\\u123G\"")
+
+    // Truncated input & structural errors
+    check is_parse_err("\"unterminated")
+    check is_parse_err("[1, 2")
+    check is_parse_err("{\"a\":")
+    check is_parse_err("{\"a\" 1}")
+    check is_parse_err("{1: 2}")
+    check is_parse_err("[1 2]")
+    check is_parse_err("tru")
+    check is_parse_err("fals")
+    check is_parse_err("nul")
+
+    // Trailing garbage
+    check is_parse_err("123 456")
+    check is_parse_err("true false")
+    check is_parse_err("{} []")
+    check is_parse_err("\"a\"\"b\"")
+
+    // Invalid UTF-8
+    let mut bad_utf8 = BufU8::with_cap(8)
+    bad_utf8.push(b'"')
+    bad_utf8.push(0xFF)
+    bad_utf8.push(b'"')
+    check is_parse_err(bad_utf8.as_slice())
+    bad_utf8.free()
+
+    // Excessive nesting depth (> 128)
+    let mut deep = StrBuf::with_cap(300)
+    for _ in 0..140 {
+      deep.push_byte(b'[')
+    }
+    for _ in 0..140 {
+      deep.push_byte(b']')
+    }
+    check is_parse_err(deep.as_slice())
+  }
+}
+
+test "json: JsonWriter round-trip into JsonDoc::parse and SSE framing" {
+  provide { Alloc } {
+    let mut w = JsonWriter::new()
+    w.begin_obj()
+    w.field_str("id", "chatcmpl-123")
+    w.field_str("quote", "say \"hi\"\nline2\\end")
+    w.field_i64("count", -42)
+    w.field_u64("big", 18446744073709551615)
+    w.field_f64("score", 3.14)
+    w.field_f64("nan_as_null", f64_from_bits(0x7FF8_0000_0000_0000))
+    w.field_bool("ok", true)
+    w.field_null("err")
+    w.key("items")
+    w.begin_arr()
+    w.i64_val(10)
+    w.str_val("two")
+    w.bool_val(false)
+    w.null_val()
+    w.begin_obj()
+    w.field_str("k", "v")
+    w.end_obj()
+    w.end_arr()
+    w.end_obj()
+
+    let out_buf = w.into_strbuf()
+    let json_bytes = out_buf.as_slice()
+
+    // Re-parse emitted JSON with strict RFC 8259 JsonDoc::parse!
+    match JsonDoc::parse(json_bytes) {
+      Err(_) => { check false },
+      Ok(doc) => {
+        let r = doc.root()
+        check opt_str_eq(doc.get_str(r, "id"), "chatcmpl-123")
+        check opt_str_eq(doc.get_str(r, "quote"), "say \"hi\"\nline2\\end")
+        check opt_i64_eq(doc.get_i64(r, "count"), -42)
+        check opt_f64_near(doc.get_f64(r, "score"), 3.14, 1.0e-12)
+        match doc.obj_get(r, "nan_as_null") {
+          Some(nid) => { check doc.is_null(nid) },
+          None => { check false },
+        }
+        check opt_bool_eq(doc.get_bool(r, "ok"), true)
+        match doc.obj_get(r, "err") {
+          Some(eid) => { check doc.is_null(eid) },
+          None => { check false },
+        }
+        match doc.obj_get(r, "items") {
+          Some(arr) => {
+            check doc.arr_len(arr) == 5
+            match doc.arr_get(arr, 0) {
+              Some(n0) => { check opt_i64_eq(doc.as_i64(n0), 10) },
+              None => { check false },
+            }
+            match doc.arr_get(arr, 1) {
+              Some(n1) => { check opt_str_eq(doc.as_str(n1), "two") },
+              None => { check false },
+            }
+            match doc.arr_get(arr, 2) {
+              Some(n2) => { check opt_bool_eq(doc.as_bool(n2), false) },
+              None => { check false },
+            }
+            match doc.arr_get(arr, 3) {
+              Some(n3) => { check doc.is_null(n3) },
+              None => { check false },
+            }
+            match doc.arr_get(arr, 4) {
+              Some(n4) => { check opt_str_eq(doc.get_str(n4, "k"), "v") },
+              None => { check false },
+            }
+          },
+          None => { check false },
+        }
+        doc.free()
+      },
+    }
+
+    // SSE framing: with event name, without event name, and multi-line data
+    let mut sse = StrBuf::new()
+    write_sse_event(inout sse, "delta", "{\"tok\":\"hi\"}")
+    check str_eq(sse.as_slice(), "event: delta\ndata: {\"tok\":\"hi\"}\n\n")
+
+    sse.clear()
+    write_sse_event(inout sse, "", "[DONE]")
+    check str_eq(sse.as_slice(), "data: [DONE]\n\n")
+
+    sse.clear()
+    write_sse_event(inout sse, "msg", "line1\nline2")
+    check str_eq(sse.as_slice(), "event: msg\ndata: line1\ndata: line2\n\n")
+
+    // Existing SIMD scanner backward-compatibility check
+    let sc = json_count_structural_simd("{\"a\":[1,2,3],\"b\":{\"c\":4}}")
+    check sc == 12
+    let kv = json_find_key_value("{\"x\": 123, \"y\": 456}", "y")
+    let pu = json_parse_u64("{\"x\": 123, \"y\": 456}", kv)
+    check pu.ok && pu.val == 456
+  }
+}

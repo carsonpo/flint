@@ -1,0 +1,8 @@
+fn load(n: usize) -> usize with { Alloc } {
+  let mut b = Buf<u8>::with_cap(n)
+  if n == 0 { return 0 }
+  b.push(1)
+  let used = b.len
+  b.free()
+  used
+}

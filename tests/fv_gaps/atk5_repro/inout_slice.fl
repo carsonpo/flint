@@ -1,0 +1,15 @@
+fn put(inout d: Slice<u64>, x: Slice<u64>) { d = x }
+
+fn main() with { Fs } {
+  provide { Alloc } {
+    let mut o = BufU64::new()
+    o.push(1)
+    let mut a = BufU64::new()
+    a.push(42)
+    let mut s = o.as_slice()
+    put(inout s, a.as_slice())
+    if s.len > 0 { Fs.print_u64(s[0]) }
+    a.free()
+    o.free()
+  }
+}

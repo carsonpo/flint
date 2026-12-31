@@ -1,0 +1,84 @@
+// std/base64.fl — Standard RFC 4648 Base64 encode & decode into `Bytes`.
+
+use "std/bytes.fl"
+
+fn b64_enc_char(v: u64) -> u8 {
+  let x = v & 63
+  if x < 26 { return b'A' + x }
+  if x < 52 { return b'a' + (x - 26) }
+  if x < 62 { return b'0' + (x - 52) }
+  if x == 62 { return b'+' }
+  b'/'
+}
+
+fn b64_dec_val(b: u8) -> u64 {
+  if b >= b'A' && b <= b'Z' { return b - b'A' }
+  if b >= b'a' && b <= b'z' { return (b - b'a') + 26 }
+  if b >= b'0' && b <= b'9' { return (b - b'0') + 52 }
+  if b == b'+' { return 62 }
+  if b == b'/' { return 63 }
+  255
+}
+
+fn base64_encode(xs: Slice<u8>) -> Bytes with { Alloc } {
+  let out_cap = ((xs.len + 2) / 3) * 4
+  let mut out = bytes_with_cap(out_cap)
+  let mut i: usize = 0
+
+  while i + 3 <= xs.len {
+    let i1 = i + 1
+    let i2 = i + 2
+    if i1 >= xs.len || i2 >= xs.len { break }
+    let b0: u64 = xs[i]
+    let b1: u64 = xs[i1]
+    let b2: u64 = xs[i2]
+    let n = (b0 << 16) | (b1 << 8) | b2
+    bytes_push(inout out, b64_enc_char(n >> 18))
+    bytes_push(inout out, b64_enc_char(n >> 12))
+    bytes_push(inout out, b64_enc_char(n >> 6))
+    bytes_push(inout out, b64_enc_char(n))
+    i = i + 3
+  }
+
+  let rem = xs.len - i
+  if rem == 1 {
+    if i < xs.len {
+      let b0: u64 = xs[i]
+      bytes_push(inout out, b64_enc_char(b0 >> 2))
+      bytes_push(inout out, b64_enc_char((b0 & 3) << 4))
+      bytes_push(inout out, b'=')
+      bytes_push(inout out, b'=')
+    }
+  } else if rem == 2 {
+    let i1 = i + 1
+    if i < xs.len && i1 < xs.len {
+      let b0: u64 = xs[i]
+      let b1: u64 = xs[i1]
+      let n = (b0 << 8) | b1
+      bytes_push(inout out, b64_enc_char(n >> 10))
+      bytes_push(inout out, b64_enc_char(n >> 4))
+      bytes_push(inout out, b64_enc_char((n & 15) << 2))
+      bytes_push(inout out, b'=')
+    }
+  }
+  out
+}
+
+fn base64_decode(xs: Slice<u8>) -> Bytes with { Alloc } {
+  let mut out = bytes_with_cap((xs.len * 3) / 4 + 4)
+  let mut acc: u64 = 0
+  let mut bits: u64 = 0
+  for i in 0..xs.len {
+    let b = xs[i]
+    if b == b'=' { break }
+    let v = b64_dec_val(b)
+    if v == 255 { continue }
+    acc = (acc << 6) | v
+    bits = bits + 6
+    if bits >= 8 {
+      bits = bits - 8
+      bytes_push(inout out, (acc >> bits) & 255)
+    }
+  }
+  out
+}

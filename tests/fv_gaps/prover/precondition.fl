@@ -1,0 +1,5 @@
+fn g(a: u64) -> u64
+  requires a >= 10
+  ensures result >= 10
+{ a } proof { omega }
+fn main() with { Fs } { Fs.print_u64(g(3)) }

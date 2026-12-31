@@ -1,0 +1,8 @@
+fn race(threads: usize in 1..=64) with { Tasks } {
+  let mut part: [64]usize = [0; 64]
+  scope {
+    for t in 0..threads {
+      spawn { part[0] = t }
+    }
+  }
+}

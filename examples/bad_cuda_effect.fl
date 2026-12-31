@@ -1,0 +1,5 @@
+// Negative control: calling `Cuda.init()` without `with { Cuda }` MUST fail with F210!
+
+fn bad_cuda() -> u64 {
+  Cuda.init()
+}

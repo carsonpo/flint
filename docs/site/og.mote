@@ -1,0 +1,50 @@
+// Draws the 1200x630 share picture of each page.
+// `build.mjs` compiles this file with `mote build --lib` and writes public/og/<slug>.png.
+// The text uses the vector font of Mote, so the result does not depend on system fonts.
+
+fn ogText(s: string): string
+  let t = s
+  t = re.replace(t, r"[–—]", "-")
+  t = re.replace(t, r"×", "x")
+  t = re.replace(t, r"…", "...")
+  t = re.replace(t, r"[`“”‘’]", "")
+  t = re.replace(t, r"[^\x20-\x7e]", " ")
+  t = re.replace(t, r"\s+", " ")
+  return t.trim()
+
+fn renderOgCard(slug: string, section: string, title: string, blurb: string): bytes
+  let home = slug == "" || slug == "index"
+  let name = ogText(home ? "A systems language that builds in milliseconds" : title)
+  let words = ogText(home ? "ARM64, x86-64 and WebAssembly. Memory errors are found before the program runs. No garbage collector and no lifetime annotations." : blurb)
+  let part = ogText(home ? "Documentation" : section).toUpperCase()
+  let partW = Math.round(part.length * 9.6) + 36
+  let size = name.length > 24 ? 58 : 76
+  let route = home ? "FLINTLANG.SH" : `FLINTLANG.SH/${slug.toUpperCase()}`
+
+  let card = img.draw(1200, 630, [
+    {kind: "gradient", from: "#1a110c", to: "#0c0a09", angle: 135},
+    {kind: "circle", x: 1090, y: 80, r: 300, fill: "#c2410c22"},
+    {kind: "circle", x: 110, y: 590, r: 240, fill: "#f9731618"},
+    {kind: "rect", x: 44, y: 40, w: 1112, h: 550, r: 24, fill: "#161210e6", stroke: "#ffffff22", strokeWidth: 2},
+    {kind: "gradient", from: "#fb923c", to: "#c2410c", angle: 90, x: 68, y: 38, w: 1064, h: 5, r: 2},
+
+    // The Flint mark, drawn from the shapes in assets/mark.svg
+    {kind: "gradient", from: "#f97316", to: "#9a3412", angle: 145, x: 84, y: 80, w: 60, h: 60, r: 14},
+    {kind: "rect", x: 99, y: 93, w: 32, h: 9, r: 1, fill: "#ffffff"},
+    {kind: "rect", x: 99, y: 93, w: 10, h: 34, r: 1, fill: "#ffffff"},
+    {kind: "rect", x: 99, y: 107, w: 23, h: 8, r: 1, fill: "#ffffff"},
+    {kind: "circle", x: 126, y: 122, r: 5, fill: "#ffffff"},
+    {kind: "text", text: "FLINT", x: 162, y: 108, size: 28, color: "#fff7ed"},
+    {kind: "text", text: "SYSTEMS LANGUAGE", x: 162, y: 134, size: 13, color: "#fdba74"},
+
+    {kind: "rect", x: 1116 - partW, y: 91, w: partW, h: 38, r: 19, fill: "#fb923c1f", stroke: "#fb923c66", strokeWidth: 1.5},
+    {kind: "text", text: part, x: 1116 - partW, y: 116, size: 14, color: "#fdba74", maxWidth: partW, align: "center"},
+
+    {kind: "text", text: name, x: 82, y: 268, size, color: "#fffbf5", maxWidth: 1032, maxLines: 2, lineHeight: 1.25},
+    {kind: "text", text: words, x: 84, y: (home ? 408 : 356), size: (home ? 26 : 30), color: "#d6ccc2", maxWidth: 1020, maxLines: 3, lineHeight: 1.5},
+
+    {kind: "line", x1: 84, y1: 516, x2: 1116, y2: 516, color: "#ffffff1e", width: 1.5},
+    {kind: "text", text: route, x: 84, y: 556, size: 19, color: "#fb923c", maxWidth: 560},
+    {kind: "text", text: "ARM64 / X86-64 / WASM", x: 660, y: 556, size: 15, color: "#a89f96", maxWidth: 456, align: "right"},
+  ])?
+  return img.png(card)?

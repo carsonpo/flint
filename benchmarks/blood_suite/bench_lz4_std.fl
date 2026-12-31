@@ -1,0 +1,211 @@
+// bench_lz4_std.fl — Thin benchmark & cross-verification driver for `std/compress/lz4.fl`.
+// Zero `Unsafe`, 0 `@trusted`.
+//
+// CLI (uses `Args.file_path()` and `Args.threads()` in 1..=64):
+//   Mode selection via `argv[2]` (`m`):
+//     1..=20  : Raw LZ4 Block Decode (`iters = m`)
+//     21..=40 : Raw LZ4 Block Encode (`iters = m - 20`)
+//     41..=50 : LZ4 Frame Decode (`iters = m - 40`)
+//     51..=60 : LZ4 Frame Encode (`iters = m - 50`, 4 MB independent blocks + C.Size + XXH32)
+//     61      : Dump raw LZ4 block compressed bytes as u64 words (for liblz4 `verify_b` parity)
+//     62      : Dump LZ4 frame compressed bytes as u64 words (for `lz4 -d` / liblz4 `verify_f`)
+
+use "std/compress/lz4.fl"
+
+fn bench_fnv1a_64(xs: Slice<u8>) -> u64 {
+  let mut h: u64 = 0xcbf29ce484222325
+  let prime: u64 = 0x100000001b3
+  let xs_len = xs.len
+  let mut i: usize = 0
+  while i + 8 <= xs_len {
+    h = (h ^ (xs[i] as u64)) * prime
+    h = (h ^ (xs[i + 1] as u64)) * prime
+    h = (h ^ (xs[i + 2] as u64)) * prime
+    h = (h ^ (xs[i + 3] as u64)) * prime
+    h = (h ^ (xs[i + 4] as u64)) * prime
+    h = (h ^ (xs[i + 5] as u64)) * prime
+    h = (h ^ (xs[i + 6] as u64)) * prime
+    h = (h ^ (xs[i + 7] as u64)) * prime
+    i = i + 8
+  }
+  while i < xs_len {
+    h = (h ^ (xs[i] as u64)) * prime
+    i = i + 1
+  }
+  h
+}
+
+fn dump_buf_u64_words(data: Slice<u8>) with { Fs } {
+  let n = data.len
+  Fs.print_u64(n as u64)
+  let mut i: usize = 0
+  while i + 8 <= n {
+    Fs.print_u64(data.load_u64_le(i))
+    i = i + 8
+  }
+  if i < n {
+    let mut tail: u64 = 0
+    let mut sh: u64 = 0
+    while i < n {
+      tail = tail | ((data[i] as u64) << sh)
+      sh = sh + 8
+      i = i + 1
+    }
+    Fs.print_u64(tail)
+  }
+}
+
+fn main() with { Alloc, Clock, Fs, Env } {
+  let path = Args.file_path()
+  let mode_arg = Args.threads()
+  let src = Fs.mmap(path)
+
+  if mode_arg == 61 {
+    let mut dst = BufU8::zeros(lz4_compress_bound(src.len) + 64)
+    let mut st = lz4_compress_state_new()
+    let clen = lz4_compress_block_reuse(src, inout dst, inout st)
+    dump_buf_u64_words(dst.slice(0, clen))
+    lz4_compress_state_free(move st)
+    dst.free()
+    return
+  }
+
+  if mode_arg == 62 {
+    let mut dst = BufU8::new()
+    let flen = lz4_compress_frame(src, inout dst)
+    dump_buf_u64_words(dst.slice(0, flen))
+    dst.free()
+    return
+  }
+
+  if mode_arg <= 20 {
+    // Raw LZ4 Block Decode (`iters = mode_arg`), dynamic arbitrary size (supports 50+ MB Silesia!)
+    let iters = mode_arg
+    let mut init_cap = src.len * 5 + 65536
+    if init_cap > LZ4_DEFAULT_MAX_OUT {
+      init_cap = LZ4_DEFAULT_MAX_OUT
+    }
+    let mut dst = BufU8::zeros(init_cap)
+
+    let t0 = Clock.now_ns()
+    let mut out_len: usize = 0
+    let mut digest: u64 = 0
+    for it in 0..iters {
+      if it == 0 {
+        let r0 = lz4_decompress_block_grow(src, inout dst, LZ4_DEFAULT_MAX_OUT)
+        out_len = if r0.ok { r0.len } else { 0 }
+        if out_len <= dst.len {
+          digest = bench_fnv1a_64(dst.slice(0, out_len))
+        }
+        if dst.len < out_len + 64 {
+          dst.resize(out_len + 64, 0)
+        }
+      } else {
+        out_len = lz4_decompress_block(src, inout dst)
+      }
+    }
+    let t1 = Clock.now_ns()
+
+    dst.free()
+    Fs.print_u64(out_len as u64)
+    Fs.print_u64(digest)
+    Fs.print_u64(t1 - t0)
+    return
+  }
+
+  if mode_arg <= 40 {
+    // Raw LZ4 Block Encode (`iters = mode_arg - 20`)
+    let iters = mode_arg - 20
+    let mut dst = BufU8::zeros(lz4_compress_bound(src.len) + 64)
+    let mut st = lz4_compress_state_new()
+
+    let t0 = Clock.now_ns()
+    let mut out_len: usize = 0
+    for it in 0..iters {
+      out_len = lz4_compress_block_reuse(src, inout dst, inout st)
+    }
+    let t1 = Clock.now_ns()
+
+    let mut digest: u64 = 0
+    if iters == 1 {
+      let mut check_buf = BufU8::zeros(src.len + 64)
+      let dec_len = lz4_decompress_block(dst.slice(0, out_len), inout check_buf)
+      if dec_len == src.len {
+        digest = bench_fnv1a_64(check_buf.slice(0, dec_len))
+      }
+      check_buf.free()
+    }
+
+    lz4_compress_state_free(move st)
+    dst.free()
+    Fs.print_u64(out_len as u64)
+    Fs.print_u64(digest)
+    Fs.print_u64(t1 - t0)
+    return
+  }
+
+  if mode_arg <= 50 {
+    // LZ4 Frame Decode (`iters = mode_arg - 40`), dynamic arbitrary size
+    let iters = mode_arg - 40
+    let mut init_cap = src.len * 5 + 65536
+    if init_cap > LZ4_DEFAULT_MAX_OUT {
+      init_cap = LZ4_DEFAULT_MAX_OUT
+    }
+    let mut dst = BufU8::zeros(init_cap)
+
+    let t0 = Clock.now_ns()
+    let mut out_len: usize = 0
+    let mut digest: u64 = 0
+    for it in 0..iters {
+      if it == 0 {
+        let r0 = lz4_decompress_frame(src, inout dst)
+        out_len = if r0.ok { r0.len } else { 0 }
+        if out_len <= dst.len {
+          digest = bench_fnv1a_64(dst.slice(0, out_len))
+        }
+        if dst.len < out_len + 64 {
+          dst.resize(out_len + 64, 0)
+        }
+      } else {
+        let r = lz4_decompress_frame_slice(src, inout dst)
+        out_len = if r.ok { r.len } else { 0 }
+      }
+    }
+    let t1 = Clock.now_ns()
+
+    dst.free()
+    Fs.print_u64(out_len as u64)
+    Fs.print_u64(digest)
+    Fs.print_u64(t1 - t0)
+    return
+  }
+
+  // LZ4 Frame Encode (`iters = mode_arg - 50`)
+  let iters = mode_arg - 50
+  let mut dst = BufU8::with_cap(lz4_compress_bound(src.len) + 65536)
+  let mut st = lz4_compress_state_new()
+  let opts = lz4_frame_options_default()
+
+  let t0 = Clock.now_ns()
+  let mut out_len: usize = 0
+  for it in 0..iters {
+    out_len = lz4_compress_frame_with_options(src, inout dst, opts, inout st)
+  }
+  let t1 = Clock.now_ns()
+
+  let mut digest: u64 = 0
+  if iters == 1 {
+    let mut check_buf = BufU8::zeros(src.len + 64)
+    let dec = lz4_decompress_frame_slice(dst.slice(0, out_len), inout check_buf)
+    if dec.ok && dec.len == src.len {
+      digest = bench_fnv1a_64(check_buf.slice(0, dec.len))
+    }
+    check_buf.free()
+  }
+
+  lz4_compress_state_free(move st)
+  dst.free()
+  Fs.print_u64(out_len as u64)
+  Fs.print_u64(digest)
+  Fs.print_u64(t1 - t0)
+}
