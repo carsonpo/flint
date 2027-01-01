@@ -1,0 +1,9 @@
+struct P { x: u64, y: u64 }
+
+fn swap(a: u64, b: u64) -> u64
+  ensures result == a
+{
+  let mut p = P { x: a, y: b }
+  p = P { x: p.y, y: p.x }
+  p.x
+} proof { omega }

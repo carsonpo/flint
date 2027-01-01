@@ -1,0 +1,5 @@
+fn copy(inout b: [2]u8, a: [2]u8)
+  ensures b[0] == old(b[0])
+{
+  b = a
+} proof { omega }

@@ -183,10 +183,10 @@ fn rejects_unbound_fn_without_explicit_opt_in() {
     let d = tmp_dir("unbound_fn");
     let src_p = d.join("u.fl");
     let tr_p = d.join("u.json");
-    // Returning a `struct` by value is outside the standalone source VCG subset; must fail closed in strict mode.
+    // A struct with an `f32` field is outside the standalone source VCG subset; must fail closed in strict mode.
     std::fs::write(
         &src_p,
-        "struct Pair { a: u64, b: u64 }\nfn mk_pair(x: u64) -> Pair ensures result.a == x { Pair { a: x, b: x } } proof { omega }\n",
+        "struct Pair { a: u64, b: f32 }\nfn mk_pair(x: u64) -> Pair ensures result.a == x { Pair { a: x, b: 1.0 } } proof { omega }\n",
     )
     .unwrap();
     let trace = r#"{
@@ -4320,4 +4320,29 @@ theorem check_consts(x: u64)
     );
 
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `tests/forged` has programs with a false contract, and traces that an earlier prover made for
+/// them. The earlier checker had the same errors and accepted these traces. The checker must refuse
+/// them alone, without the prover.
+#[test]
+fn rejects_traces_of_false_contracts_from_an_earlier_prover() {
+    let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/forged");
+    let mismatch = "missing or mismatched proof obligation";
+    for (name, reason) in [
+        ("swap", mismatch),
+        ("whole_array", mismatch),
+        ("loop_array", mismatch),
+        ("name", "the name `p__f_x` contains `__`"),
+    ] {
+        let source = d.join(format!("{name}.fl"));
+        let out = Command::new(checker_bin())
+            .arg(d.join(format!("{name}.json")))
+            .arg("--source")
+            .arg(&source)
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && text.contains(reason), "{name}\n{text}");
+    }
 }

@@ -1,0 +1,5 @@
+struct P { x: u64 }
+
+fn field(p: P, p__f_x: u64) -> u64
+  ensures result == p__f_x
+{ p.x } proof { omega }

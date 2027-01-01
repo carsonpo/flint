@@ -1,0 +1,13 @@
+fn fill(inout b: [2]u8, c: [2]u8)
+  requires b[0] == 1
+  ensures b[0] == 1
+{
+  let mut i: u64 = 0
+  while i < 1
+    invariant i <= 1
+    decreases 1 - i
+  {
+    b = c
+    i = i + 1
+  }
+} proof { omega }
