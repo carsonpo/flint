@@ -186,6 +186,8 @@ impl<'a> LiftCtx<'a> {
             ctx.register_enum_slot_tys("result", es);
         } else if let RetTy::Buf(et) = ret_ty {
             ctx.arr_elem_tys.insert("result".to_string(), et);
+        } else if let RetTy::Struct(ref st) = ret_ty {
+            super::analysis::register_local_struct_cp("result", st, &mut ctx, &mut BTreeMap::new());
         } else if matches!(ret_ty, RetTy::OpaqueBuf(_)) {
             ctx.opaque_buf_vars.insert("result".to_string());
         }

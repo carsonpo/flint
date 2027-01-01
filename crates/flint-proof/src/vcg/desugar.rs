@@ -1,5 +1,6 @@
 use super::types::{
-    IntType, ResolvedFieldKind, extract_field_path, resolve_enum_schema, resolve_field_path_type,
+    IntType, ResolvedFieldKind, extract_field_path, let_struct_ty, resolve_enum_schema,
+    resolve_field_path_type, struct_ret_name,
 };
 use flint_core::Span;
 use flint_syntax::*;
@@ -402,6 +403,7 @@ pub(super) fn desugar_nested_pure_calls(
             }
             if IntType::from_type_expr(&cf.ret_ty).is_some()
                 || resolve_enum_schema(&cf.ret_ty, self.enums).is_some()
+                || struct_ret_name(&cf.ret_ty, self.structs).is_some()
             {
                 Some(Some(cf.ret_ty.clone()))
             } else if matches!(&cf.ret_ty, TypeExpr::Named(n) if cf.type_params.iter().any(|tp| tp == n)) {
@@ -436,6 +438,7 @@ pub(super) fn desugar_nested_pure_calls(
             }
             if IntType::from_type_expr(&mf.ret_ty).is_some()
                 || resolve_enum_schema(&mf.ret_ty, self.enums).is_some()
+                || struct_ret_name(&mf.ret_ty, self.structs).is_some()
             {
                 Some(mf.ret_ty.clone())
             } else {
@@ -497,6 +500,7 @@ pub(super) fn desugar_nested_pure_calls(
                     };
                     if let Some(rty_opt) = self.pure_fn_ret_ty(callee, &new_args) {
                         let tmp = self.fresh_tmp();
+                        self.track_let_struct(&tmp, &rty_opt, &rebuilt);
                         prefix.push(Stmt::Let {
                             name: tmp.clone(),
                             is_mut: false,
@@ -534,6 +538,7 @@ pub(super) fn desugar_nested_pure_calls(
                     };
                     if let Some(rty) = self.pure_method_ret_ty(&new_recv, method, &new_args) {
                         let tmp = self.fresh_tmp();
+                        self.track_let_struct(&tmp, &Some(rty.clone()), &rebuilt);
                         prefix.push(Stmt::Let {
                             name: tmp.clone(),
                             is_mut: false,
@@ -783,22 +788,8 @@ pub(super) fn desugar_nested_pure_calls(
         }
 
         fn track_let_struct(&mut self, name: &str, ty: &Option<TypeExpr>, init: &Expr) {
-            if let Some(TypeExpr::Named(st)) = ty {
-                if self.structs.contains_key(st) {
-                    self.var_struct_tys.insert(name.to_string(), st.clone());
-                    return;
-                }
-            }
-            match &init.kind {
-                ExprKind::StructLit { name: st, .. } if self.structs.contains_key(st) => {
-                    self.var_struct_tys.insert(name.to_string(), st.clone());
-                }
-                ExprKind::Var(src) => {
-                    if let Some(st) = self.var_struct_tys.get(src).cloned() {
-                        self.var_struct_tys.insert(name.to_string(), st);
-                    }
-                }
-                _ => {}
+            if let Some(st) = let_struct_ty(ty, init, self.structs, self.all_fns, self.methods, &self.var_struct_tys) {
+                self.var_struct_tys.insert(name.to_string(), st);
             }
         }
 

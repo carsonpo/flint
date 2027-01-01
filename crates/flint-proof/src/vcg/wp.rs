@@ -441,6 +441,8 @@ impl<'a> VcgContext<'a> {
             AssignTarget::Scalar("result", Some(it))
         } else if self.fn_ret_is_type_param {
             AssignTarget::Scalar("result", None)
+        } else if let Some(st) = self.var_struct_tys.get("result") {
+            AssignTarget::Struct("result", st.clone())
         } else {
             AssignTarget::None
         }
@@ -2164,14 +2166,7 @@ impl<'a> VcgContext<'a> {
                 self.with_arith_safety_typed(value, expected, sub)
             }
             ResolvedFieldKind::Struct(sub_st) => {
-                let mut obligs = Vec::new();
-                let sub = self.wp_struct_assign(&fv, &sub_st, value, post, &mut obligs)?;
-                if obligs.is_empty() {
-                    Ok(sub)
-                } else {
-                    obligs.push(sub);
-                    Ok(Formula::and(obligs))
-                }
+                self.wp_assign_expr(&AssignTarget::Struct(&fv, sub_st), value, post)
             }
             ResolvedFieldKind::Slice | ResolvedFieldKind::Array => {
                 let Some(src_arr) = self.extract_slice_var(value) else {

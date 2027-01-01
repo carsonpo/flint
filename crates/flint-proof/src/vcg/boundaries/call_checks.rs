@@ -1,5 +1,5 @@
 use super::super::types::{
-    ResolvedFieldKind, extract_field_path, is_enum_ctor_callee, parse_buf_ctor,
+    ResolvedFieldKind, extract_field_path, is_enum_ctor_callee, let_struct_ty, parse_buf_ctor,
     resolve_field_path_type,
 };
 use flint_core::Span;
@@ -74,43 +74,31 @@ pub(in super::super) fn reject_nested_or_unsupported_calls(
     fn collect_struct_vars(
         b: &Block,
         structs: &BTreeMap<String, &StructDecl>,
+        all_fns: &BTreeMap<String, &FnDecl>,
+        methods: &BTreeMap<(String, String), &FnDecl>,
         map: &mut BTreeMap<String, String>,
     ) {
         for s in &b.stmts {
             match s {
                 Stmt::Let { name, ty, init, .. } => {
-                    if let Some(TypeExpr::Named(st)) = ty {
-                        if structs.contains_key(st) {
-                            map.insert(name.clone(), st.clone());
-                            continue;
-                        }
-                    }
-                    match &init.kind {
-                        ExprKind::StructLit { name: st, .. } if structs.contains_key(st) => {
-                            map.insert(name.clone(), st.clone());
-                        }
-                        ExprKind::Var(src) => {
-                            if let Some(st) = map.get(src).cloned() {
-                                map.insert(name.clone(), st);
-                            }
-                        }
-                        _ => {}
+                    if let Some(st) = let_struct_ty(ty, init, structs, all_fns, methods, map) {
+                        map.insert(name.clone(), st);
                     }
                 }
                 Stmt::If { then_blk, else_blk, .. } => {
-                    collect_struct_vars(then_blk, structs, map);
+                    collect_struct_vars(then_blk, structs, all_fns, methods, map);
                     if let Some(eb) = else_blk {
-                        collect_struct_vars(eb, structs, map);
+                        collect_struct_vars(eb, structs, all_fns, methods, map);
                     }
                 }
                 Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::Provide { body, .. } => {
-                    collect_struct_vars(body, structs, map);
+                    collect_struct_vars(body, structs, all_fns, methods, map);
                 }
                 _ => {}
             }
         }
     }
-    collect_struct_vars(blk, structs, &mut var_struct_tys);
+    collect_struct_vars(blk, structs, all_fns, methods, &mut var_struct_tys);
 
     #[allow(clippy::too_many_arguments)]
     fn check_subexpr(

@@ -588,6 +588,8 @@ pub(super) fn generate_pure_fn_vcs(
     let mut ab = BTreeMap::new();
     if let super::ast::RetTy::Buf(et) = pf.ret_ty {
         ab.insert("result".to_string(), et.bounds());
+    } else if let super::ast::RetTy::Struct(st) = &pf.ret_ty {
+        super::analysis::register_local_struct_cp("result", st, &mut lctx, &mut ab);
     }
     for (pn, pk, is_inout) in &pf.params {
         super::ast::check_fn_param_name(pn)?;

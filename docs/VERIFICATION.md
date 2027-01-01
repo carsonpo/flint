@@ -221,6 +221,7 @@ theorem sorted_all(xs: Slice<u64>)
 | Control | `if`, `match`, `if let`, `while`, `for`, `break`, `continue`, `return`, and loops in loops. |
 | Functions | Functions that call themselves or each other, with `decreases`. Generic functions, for each type that the program uses. The program must use the function one time or more. |
 | Conditions | `forall`, `exists`, `match`, `old`, `=>`, "and", "or", and your own `spec fn`. |
+| Structs as results | A function can return a struct. Its contract can use each field, for example `ensures result.lo <= result.hi`. |
 | Comparisons as values | A comparison can be a `bool` value, for example `result == (x > 3)` or `let big = x > 3`. |
 | Effects | `Alloc`, for example to `push` to a buffer. |
 | Names | Each name that does not contain `__`. The prover uses names with `__` for fields and old values. A parameter of a verified function cannot have the name `result`. |

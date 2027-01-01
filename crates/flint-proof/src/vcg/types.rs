@@ -637,6 +637,29 @@ pub(super) fn new_value_var(var: &str) -> String {
     format!("__new_{var}")
 }
 
+/// What is always true for the leaf fields of a struct value in `var`.
+pub(super) fn struct_domain_axioms(var: &str, leaves: &[(Vec<String>, LeafFieldKind)]) -> Vec<Formula> {
+    let mut out = Vec::new();
+    for (path, kind) in leaves {
+        let fv = struct_path_var(var, path);
+        match kind {
+            LeafFieldKind::Scalar { ty, .. } => {
+                let (lo, hi) = ty.bounds();
+                out.push(Formula::Ge(Term::var(&fv), Term::big(lo)));
+                out.push(Formula::Le(Term::var(&fv), Term::big(hi)));
+            }
+            LeafFieldKind::Slice { .. } => {
+                out.push(Formula::Ge(Term::Len(fv.clone()), Term::int(0)));
+                out.push(Formula::Le(Term::Len(fv), Term::int(U64_MAX)));
+            }
+            LeafFieldKind::Array { len, .. } => {
+                out.push(Formula::Eq(Term::Len(fv), Term::int(*len as i128)));
+            }
+        }
+    }
+    out
+}
+
 /// Rename the variable of each leaf field from `from` to `to`.
 pub(super) fn subst_struct_var_to_var(
     mut f: Formula,
@@ -1028,8 +1051,49 @@ pub(super) fn validate_verified_type(
     }
 }
 
+/// The name of the struct that a function returns.
+pub(super) fn struct_ret_name<'t>(
+    ret_ty: &'t TypeExpr,
+    structs: &BTreeMap<String, &StructDecl>,
+) -> Option<&'t str> {
+    match ret_ty {
+        TypeExpr::Named(n) if flatten_struct_fields(n, structs).is_some() => Some(n),
+        _ => None,
+    }
+}
+
+/// The struct type of `let name: ty = init`, if it has one. `vars` has the structs that are known.
+pub(super) fn let_struct_ty(
+    ty: &Option<TypeExpr>,
+    init: &Expr,
+    structs: &BTreeMap<String, &StructDecl>,
+    fns: &BTreeMap<String, &FnDecl>,
+    methods: &BTreeMap<(String, String), &FnDecl>,
+    vars: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(TypeExpr::Named(st)) = ty {
+        if structs.contains_key(st) {
+            return Some(st.clone());
+        }
+    }
+    match &init.kind {
+        ExprKind::StructLit { name, .. } => structs.contains_key(name).then(|| name.clone()),
+        ExprKind::Var(src) => vars.get(src).cloned(),
+        ExprKind::Call { callee, .. } => struct_ret_name(&fns.get(callee)?.ret_ty, structs).map(str::to_string),
+        ExprKind::MethodCall { receiver, method, .. } => {
+            let (root, path) = extract_field_path(receiver)?;
+            let ResolvedFieldKind::Struct(st) = resolve_field_path_type(vars.get(&root)?, &path, structs)? else {
+                return None;
+            };
+            struct_ret_name(&methods.get(&(st, method.clone()))?.ret_ty, structs).map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn validate_verified_return_type(
     ty: &TypeExpr,
+    structs: &BTreeMap<String, &StructDecl>,
     enums: &BTreeMap<String, &EnumDecl>,
     type_params: &[String],
 ) -> Result<(), String> {
@@ -1043,6 +1107,13 @@ pub(super) fn validate_verified_return_type(
             ) =>
         {
             Ok(())
+        }
+        TypeExpr::Named(n) if structs.contains_key(n) => {
+            if flatten_struct_fields(n, structs).is_some() {
+                Ok(())
+            } else {
+                Err(format!("struct `{n}` has unsupported fields in verified code"))
+            }
         }
         TypeExpr::Named(n) if enums.contains_key(n) => {
             if resolve_enum_schema(ty, enums).is_some() {
@@ -1066,7 +1137,7 @@ pub(super) fn validate_verified_return_type(
         TypeExpr::Refined { base, .. } => validate_scalar_int_name(base),
         TypeExpr::Buf(elem) => validate_scalar_int_type(elem, type_params),
         other => Err(format!(
-            "unsupported return type `{}` in verified code (allowed: void, scalar integers/bool, scalar-payload enums, `Buf<T>`, or type parameter)",
+            "unsupported return type `{}` in verified code (allowed: void, scalar integers/bool, scalar-payload enums, structs, `Buf<T>`, or type parameter)",
             format_type_expr(other)
         )),
     }
@@ -1318,6 +1389,8 @@ pub(crate) fn summarize_fn_contracts(
     if let Some(es) = resolve_enum_schema(&f.ret_ty, enums) {
         ctx.register_enum_slot_tys("result", &es);
         ctx.fn_ret_enum_ty = Some(es);
+    } else if let Some(st) = struct_ret_name(&f.ret_ty, structs) {
+        ctx.register_local_struct("result", st);
     } else if let TypeExpr::Buf(elem) = &f.ret_ty {
         if let Some(et) = IntType::from_type_expr(elem) {
             ctx.fn_ret_buf_elem_ty = Some(et);

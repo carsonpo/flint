@@ -5,7 +5,7 @@ use super::types::{
     enum_tag_var, expr_contains_old, extract_field_path, flatten_struct_fields,
     old_enum_payload_var, old_enum_tag_var, old_slice_name, old_struct_path_var, old_var_name,
     param_domain_info_with_types, resolve_enum_schema, resolve_field_path_type, struct_path_var,
-    subst_enum_var_to_var,
+    struct_domain_axioms, struct_ret_name, subst_enum_var_to_var, subst_struct_var_to_var,
 };
 use crate::logic::{Formula, Term};
 use flint_core::Span;
@@ -461,6 +461,9 @@ impl<'a> VcgContext<'a> {
             &callee.ret_ty,
             TypeExpr::Buf(elem) if matches!(elem.as_ref(), TypeExpr::Named(n) if callee.type_params.iter().any(|tp| tp == n))
         );
+        let callee_ret_struct = struct_ret_name(&callee.ret_ty, &self.structs).map(str::to_string);
+        let ret_leaves =
+            callee_ret_struct.as_ref().and_then(|st| flatten_struct_fields(st, &self.structs)).unwrap_or_default();
         self.fn_ret_int_ty = IntType::from_type_expr(&callee.ret_ty);
         self.fn_ret_is_type_param = matches!(
             &callee.ret_ty,
@@ -474,6 +477,8 @@ impl<'a> VcgContext<'a> {
         } else if let Some(et) = callee_ret_buf {
             self.arr_elem_int_tys.insert("result".to_string(), et);
             self.arr_bounds.insert("result".to_string(), et.bounds());
+        } else if let Some(st) = &callee_ret_struct {
+            self.register_local_struct("result", st);
         }
         self.in_contract = true;
         for p in &callee.params {
@@ -676,6 +681,7 @@ impl<'a> VcgContext<'a> {
             ens.push(Formula::Ge(res_term.clone(), Term::big(lo)));
             ens.push(Formula::Le(res_term.clone(), Term::big(hi)));
         }
+        ens.extend(struct_domain_axioms(&res_var, &ret_leaves));
         for (_, _, post_v, p_it, _) in &inout_scalar_substs {
             if let Some(it) = p_it {
                 let (lo, hi) = it.bounds();
@@ -721,6 +727,8 @@ impl<'a> VcgContext<'a> {
                     subst_enum_var_to_var(se, "result", &res_var, ret_es)
                 } else if callee_ret_buf.is_some() || callee_ret_opaque_buf {
                     se.subst_slice("result", &res_var)
+                } else if callee_ret_struct.is_some() {
+                    subst_struct_var_to_var(se, "result", &res_var, &ret_leaves)
                 } else {
                     se.subst("result", &res_term)
                 };
@@ -745,6 +753,8 @@ impl<'a> VcgContext<'a> {
             self.arr_elem_int_tys.insert(res_var.clone(), et);
         } else if callee_ret_opaque_buf {
             self.opaque_buf_vars.insert(res_var.clone());
+        } else if let Some(st) = &callee_ret_struct {
+            self.register_local_struct(&res_var, st);
         }
 
         let mut post_sub = if let Some(tv) = target_var {
@@ -752,6 +762,8 @@ impl<'a> VcgContext<'a> {
                 subst_enum_var_to_var(post, tv, &res_var, ret_es)
             } else if callee_ret_buf.is_some() || callee_ret_opaque_buf {
                 post.subst_slice(tv, &res_var)
+            } else if callee_ret_struct.is_some() {
+                subst_struct_var_to_var(post, tv, &res_var, &ret_leaves)
             } else {
                 let dst_ty =
                     if tv == "result" { self.fn_ret_int_ty } else { self.var_int_tys.get(tv).copied() };

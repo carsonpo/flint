@@ -202,6 +202,7 @@ pub(super) fn desugar_nested_pure_calls(
             match &cf.ret_ty {
                 RetTy::Scalar(it) => { let (lo, hi) = it.bounds(); Some(ParamKind::Scalar { ty: *it, lo, hi }) }
                 RetTy::Enum(es) => Some(ParamKind::Enum(es.clone())),
+                RetTy::Struct(st) => Some(ParamKind::Struct(st.clone())),
                 RetTy::TypeParam(tp) => Some(ParamKind::TypeParam(tp.clone())),
                 RetTy::Buf(_) | RetTy::OpaqueBuf(_) | RetTy::Void => None,
             }
@@ -224,6 +225,7 @@ pub(super) fn desugar_nested_pure_calls(
             match &mf.ret_ty {
                 RetTy::Scalar(it) => { let (lo, hi) = it.bounds(); Some(ParamKind::Scalar { ty: *it, lo, hi }) }
                 RetTy::Enum(es) => Some(ParamKind::Enum(es.clone())),
+                RetTy::Struct(st) => Some(ParamKind::Struct(st.clone())),
                 RetTy::TypeParam(tp) => Some(ParamKind::TypeParam(tp.clone())),
                 RetTy::Buf(_) | RetTy::OpaqueBuf(_) | RetTy::Void => None,
             }
@@ -249,6 +251,7 @@ pub(super) fn desugar_nested_pure_calls(
                     let rebuilt = AstExpr::Call { callee: callee.clone(), type_args: type_args.clone(), args: new_args.clone() };
                     if let Some(pk) = self.pure_fn_ret_ty(callee, &new_args) {
                         let tmp = self.fresh_tmp();
+                        self.track_let_struct(&tmp, &Some(pk.clone()), &rebuilt);
                         prefix.push(AstStmt::Let { name: tmp.clone(), ty: Some(pk), init: rebuilt });
                         AstExpr::Var(tmp)
                     } else { rebuilt }
@@ -262,6 +265,7 @@ pub(super) fn desugar_nested_pure_calls(
                     let rebuilt = AstExpr::MethodCall { recv: Box::new(nr.clone()), method: method.clone(), args: new_args.clone() };
                     if let Some(pk) = self.pure_method_ret_ty(&nr, method, &new_args) {
                         let tmp = self.fresh_tmp();
+                        self.track_let_struct(&tmp, &Some(pk.clone()), &rebuilt);
                         prefix.push(AstStmt::Let { name: tmp.clone(), ty: Some(pk), init: rebuilt });
                         AstExpr::Var(tmp)
                     } else { rebuilt }
@@ -373,6 +377,13 @@ pub(super) fn desugar_nested_pure_calls(
             match init {
                 AstExpr::StructLit { name: st, .. } if self.structs.contains_key(st) => { self.var_struct_tys.insert(name.to_string(), st.clone()); }
                 AstExpr::Var(src) => if let Some(st) = self.var_struct_tys.get(src).cloned() { self.var_struct_tys.insert(name.to_string(), st); }
+                AstExpr::Call { callee, .. } => {
+                    if let Some(st) = self.fn_contracts.get(callee).and_then(|cf| cf.ret_ty.as_struct()) { self.var_struct_tys.insert(name.to_string(), st.to_string()); }
+                }
+                AstExpr::MethodCall { recv, method, .. } => {
+                    let mf = self.resolve_struct_ty(recv).and_then(|st| self.methods.get(&(st, method.clone())));
+                    if let Some(st) = mf.and_then(|mf| mf.ret_ty.as_struct()) { self.var_struct_tys.insert(name.to_string(), st.to_string()); }
+                }
                 _ => {}
             }
         }

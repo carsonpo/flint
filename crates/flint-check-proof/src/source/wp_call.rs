@@ -1,13 +1,16 @@
 //! Modular function and method call WP rule (including `inout` scalar/struct/slice framing).
 
 use crate::{BigInt, CmpOp, Formula, Term};
+use std::collections::BTreeMap;
 
+use super::analysis::register_local_struct_cp;
 use super::ast::{
     AstArg, AstExpr, ENTRY_DECREASES_VAR, FnContract, IntTy, LeafFieldKind, ParamKind,
     ResolvedFieldKind, RetTy, U64_MAX, enum_domain_axioms, enum_domain_axioms_for,
     enum_payload_var, enum_tag_var, expr_contains_old, extract_ast_field_chain,
     flatten_struct_fields, old_enum_payload_var, old_enum_tag_var, old_struct_path_var,
-    resolve_field_path_type, struct_path_var, subst_enum_var_to_var,
+    resolve_field_path_type, struct_domain_axioms, struct_path_var, subst_enum_var_to_var,
+    subst_struct_var_to_var,
 };
 use super::lift::EnumExprVal;
 use super::wp::{FnWpCtx, converted_goal};
@@ -253,6 +256,8 @@ impl<'a> FnWpCtx<'a> {
             self.lctx.register_enum_slot_tys("result", es);
         } else if let RetTy::Buf(et) = callee.ret_ty {
             self.lctx.arr_elem_tys.insert("result".to_string(), et);
+        } else if let RetTy::Struct(ref st) = callee.ret_ty {
+            register_local_struct_cp("result", st, &mut self.lctx, &mut BTreeMap::new());
         } else if matches!(callee.ret_ty, RetTy::OpaqueBuf(_)) {
             self.lctx.opaque_buf_vars.insert("result".to_string());
         }
@@ -391,9 +396,11 @@ impl<'a> FnWpCtx<'a> {
         }
         let res_var = self.fresh_var(&callee.short_name);
         let res_term = Term::Var(res_var.clone());
+        let ret_leaves = callee.ret_ty.as_struct().and_then(|st| flatten_struct_fields(st, self.lctx.structs)).unwrap_or_default();
         let mut ens = Vec::new();
         match &callee.ret_ty {
             RetTy::Enum(ret_es) => ens.extend(enum_domain_axioms(&res_var, ret_es)),
+            RetTy::Struct(_) => ens.extend(struct_domain_axioms(&res_var, &ret_leaves)),
             RetTy::Buf(_) | RetTy::OpaqueBuf(_) => {
                 ens.push(Formula::Cmp(CmpOp::Ge, Term::Len(res_var.clone()), Term::Int(BigInt::zero())));
                 ens.push(Formula::Cmp(CmpOp::Le, Term::Len(res_var.clone()), Term::Int(BigInt::from_i128(U64_MAX))));
@@ -430,6 +437,8 @@ impl<'a> FnWpCtx<'a> {
                             subst_enum_var_to_var(se, "result", &res_var, ret_es)
                         } else if callee.ret_ty.is_buf() {
                             se.subst_slice("result", &res_var)
+                        } else if callee.ret_ty.as_struct().is_some() {
+                            subst_struct_var_to_var(se, "result", &res_var, &ret_leaves)
                         } else {
                             se.subst("result", &res_term)
                         };
@@ -462,6 +471,8 @@ impl<'a> FnWpCtx<'a> {
             self.lctx.arr_elem_tys.insert(res_var.clone(), et);
         } else if matches!(callee.ret_ty, RetTy::OpaqueBuf(_)) {
             self.lctx.opaque_buf_vars.insert(res_var.clone());
+        } else if let RetTy::Struct(ref st) = callee.ret_ty {
+            register_local_struct_cp(&res_var, st, &mut self.lctx, &mut self.arr_bounds);
         }
 
         let mut post_sub = if let Some(tv) = target {
@@ -469,6 +480,8 @@ impl<'a> FnWpCtx<'a> {
                 subst_enum_var_to_var(post, tv, &res_var, ret_es)
             } else if callee.ret_ty.is_buf() {
                 post.subst_slice(tv, &res_var)
+            } else if callee.ret_ty.as_struct().is_some() {
+                subst_struct_var_to_var(post, tv, &res_var, &ret_leaves)
             } else {
                 let dst_ty = if tv == "result" { self.lctx.ret_ty.as_int() } else { self.lctx.var_tys.get(tv).copied() };
                 converted_goal(callee.ret_ty.as_int(), dst_ty, &res_term, post.subst(tv, &res_term))?

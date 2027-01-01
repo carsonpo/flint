@@ -10,7 +10,7 @@ use super::ast::{
 };
 use super::lift::{LiftCtx, literal_ty};
 
-fn register_local_struct_cp(
+pub(super) fn register_local_struct_cp(
     name: &str,
     st: &str,
     lctx: &mut LiftCtx,
@@ -114,6 +114,8 @@ pub(super) fn collect_local_tys(
                         lctx.arr_elem_tys.insert(name.clone(), et);
                     } else if parse_opaque_buf_ctor_name(callee, &lctx.type_params).is_some() {
                         lctx.opaque_buf_vars.insert(name.clone());
+                    } else if let Some(st) = lctx.fn_contracts.get(callee).and_then(|cf| cf.ret_ty.as_struct()) {
+                        register_local_struct_cp(name, st, lctx, arr_bounds);
                     } else if let Some(et) = lctx.fn_contracts.get(callee).and_then(|cf| cf.ret_ty.as_buf()) {
                         arr_bounds.insert(name.clone(), et.bounds());
                         lctx.arr_elem_tys.insert(name.clone(), et);
@@ -125,18 +127,13 @@ pub(super) fn collect_local_tys(
                         lctx.var_tys.insert(name.clone(), it);
                     }
                 } else if let AstExpr::MethodCall { recv, method, .. } = init {
-                    if let Some(et) = lctx
-                        .resolve_struct_expr(recv)
-                        .and_then(|(_, st)| lctx.methods.get(&(st, method.clone())))
-                        .and_then(|mf| mf.ret_ty.as_buf())
-                    {
+                    let mf = lctx.resolve_struct_expr(recv).and_then(|(_, st)| lctx.methods.get(&(st, method.clone())));
+                    if let Some(st) = mf.and_then(|mf| mf.ret_ty.as_struct()) {
+                        register_local_struct_cp(name, st, lctx, arr_bounds);
+                    } else if let Some(et) = mf.and_then(|mf| mf.ret_ty.as_buf()) {
                         arr_bounds.insert(name.clone(), et.bounds());
                         lctx.arr_elem_tys.insert(name.clone(), et);
-                    } else if lctx
-                        .resolve_struct_expr(recv)
-                        .and_then(|(_, st)| lctx.methods.get(&(st, method.clone())))
-                        .is_some_and(|mf| matches!(mf.ret_ty, RetTy::OpaqueBuf(_)))
-                    {
+                    } else if mf.is_some_and(|mf| matches!(mf.ret_ty, RetTy::OpaqueBuf(_))) {
                         lctx.opaque_buf_vars.insert(name.clone());
                     } else if let Some(es) = lctx.infer_enum_schema(init, None) {
                         lctx.register_enum_var(name, &es);

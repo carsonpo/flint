@@ -79,3 +79,61 @@ fn not_of_an_integer_is_not_a_truth_value() {
     twin("not_int", "theorem t(x: u64)\n  requires x == 5\n  ensures @ == 5\n{ omega }\n", "x", "!x");
     twin("not_not_int", "theorem t(x: u64)\n  requires x == 5\n  ensures @ == 1\n{ omega }\n", "x - 4", "(!!x)");
 }
+
+const PAIR: &str = "struct P { x: u64, y: u64 }\n\
+                    fn mk(a: u64, b: u64) -> P\n  ensures result.x == a && result.y == b\n{ P { x: a, y: b } } proof { omega }\n";
+
+#[test]
+fn a_contract_about_the_fields_of_a_returned_struct() {
+    let src = format!(
+        "{PAIR}fn sort(a: u64, b: u64) -> P\n  ensures result.x <= result.y && result.x + result.y == a + b\n  ensures result.y == @\n\
+         {{\n  if a <= b {{ return mk(a, b) }}\n  let mut p = mk(a, b)\n  p = P {{ x: p.y, y: p.x }}\n  p\n}} proof {{ omega }}\n"
+    );
+    let src = src.replace("  ensures result.x <= result.y && ", "  requires a < 1000 && b < 1000\n  ensures result.x <= result.y && ");
+    twin("struct_result", &src, "(if a <= b { b } else { a })", "(if a <= b { a } else { b })");
+}
+
+#[test]
+fn a_call_that_returns_a_struct_in_each_place() {
+    let src = format!(
+        "{PAIR}struct Q {{ p: P, z: u64 }}\n\
+         impl P {{\n  fn flip(self) -> P\n    ensures result.x == self.y && result.y == self.x\n  {{ P {{ x: self.y, y: self.x }} }} proof {{ omega }}\n}}\n\
+         fn nest(a: u64) -> Q\n  ensures result.p.x == a && result.p.y == 2 && result.z == 1\n{{ Q {{ p: mk(a, 2), z: 1 }} }} proof {{ omega }}\n\
+         fn f(a: u64) -> u64\n  requires a < 100\n  ensures result == @\n{{\n  let mut q = nest(a)\n  q.p = mk(q.p.y, q.p.x)\n  let r = q.p.flip()\n  \
+         let s = r.flip().flip()\n  s.x * 10 + mk(5, 6).y + q.p.x\n}} proof {{ omega }}\n"
+    );
+    twin("struct_calls", &src, "a * 10 + 8", "a * 10 + 7");
+}
+
+#[test]
+fn a_struct_result_with_buffers_slices_and_arrays() {
+    let buf = "linear struct B { xs: Buf<u8>, n: u64 }\n\
+               impl B {\n  fn drop(move self) with { Alloc } { self.xs.free() }\n}\n\
+               fn mk(a: u8) -> B with { Alloc }\n  ensures result.n == 1 && result.xs.len == 1 && result.xs[0] == a\n\
+               {\n  let mut xs = Buf<u8>::new()\n  xs.push(a)\n  B { xs: xs, n: 1 }\n} proof { omega }\n\
+               fn f(a: u8) -> u8 with { Alloc }\n  ensures result == @\n{\n  let b = mk(a)\n  let r = b.xs[0]\n  b.drop()\n  r\n} proof { omega }\n";
+    twin("struct_buf", buf, "a", "0");
+    let array = "struct A { k: [4]u8, n: usize }\n\
+                 fn same(a: A) -> A\n  ensures result.n == 3 && forall i in 0..4: result.k[i] == a.k[i]\n{ A { k: a.k, n: 3 } } proof { omega }\n\
+                 fn f(a: A) -> u8\n  requires a.k[3] == 7\n  ensures result == @\n{\n  let b = same(a)\n  b.k[b.n]\n} proof { omega }\n";
+    twin("struct_array", array, "7", "8");
+}
+
+#[test]
+fn a_struct_result_in_a_loop_and_in_recursion() {
+    let src = format!(
+        "{PAIR}fn step(p: P) -> P\n  requires p.x < 1000 && p.y < 1000\n  ensures result.x == p.x + 1 && result.y == p.y\n{{ mk(p.x + 1, p.y) }} proof {{ omega }}\n\
+         fn down(n: u64) -> P\n  requires n < 1000\n  ensures result.x == n && result.y == 0\n  decreases n\n\
+         {{\n  if n == 0 {{ return mk(0, 0) }}\n  step(down(n - 1))\n}} proof {{ omega }}\n\
+         fn f(n: u64) -> u64\n  requires n < 1000\n  ensures result == @\n{{\n  let mut p = mk(0, 4)\n  while p.x < n\n    invariant p.x <= n && p.y == 4\n    decreases n - p.x\n  {{ p = step(p) }}\n  p.x + p.y + down(n).x\n}} proof {{ omega }}\n"
+    );
+    twin("struct_loop", &src, "2 * n + 4", "2 * n");
+}
+
+/// Without a `proof`, the caller knows only the types of the fields.
+#[test]
+fn a_struct_from_a_function_with_no_proof() {
+    let src = "struct S { a: u8, b: u64 }\nfn g(x: u8) -> S { S { a: x, b: 5 } }\n\
+               fn f(x: u8) -> u64\n  ensures result <= @\n{\n  let s = g(x)\n  s.a as u64\n} proof { omega }\n";
+    twin("struct_no_proof", src, "255", "254");
+}

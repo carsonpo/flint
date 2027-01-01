@@ -117,6 +117,7 @@ pub(super) fn ret_ty_to_raw_ty(rt: &RetTy) -> RawTy {
     match rt {
         RetTy::Void => RawTy::Void,
         RetTy::Scalar(it) => RawTy::Named(it.as_str().to_string()),
+        RetTy::Struct(st) => RawTy::Named(st.clone()),
         RetTy::Enum(es) => param_kind_to_raw_ty(&ParamKind::Enum(es.clone())),
         RetTy::Buf(et) => RawTy::Buf(Box::new(RawTy::Named(et.as_str().to_string()))),
         RetTy::OpaqueBuf(tp) => RawTy::Buf(Box::new(RawTy::Named(tp.clone()))),
@@ -241,6 +242,7 @@ pub(super) fn lower_concrete_ret_ty(
     match pk {
         ParamKind::Scalar { ty: it, .. } => Ok((RetTy::Scalar(it), sig)),
         ParamKind::Enum(es) => Ok((RetTy::Enum(es), sig)),
+        ParamKind::Struct(st) => Ok((RetTy::Struct(st), sig)),
         ParamKind::Slice(et) if matches!(ty, RawTy::Buf(_)) => Ok((RetTy::Buf(et), sig)),
         _ => Err(format!("unsupported return type `{sig}`")),
     }

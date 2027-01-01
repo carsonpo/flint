@@ -4,7 +4,7 @@ use super::types::{
     EnumSchema, IntType, LeafFieldKind, ResolvedFieldKind, SpecKind, SpecParamKind,
     VcgContext, elem_type_bounds, extract_field_path, flatten_struct_fields,
     format_type_expr, is_enum_ctor_callee, parse_buf_ctor, parse_opaque_buf_ctor,
-    resolve_enum_schema, resolve_field_path_type, struct_path_var,
+    resolve_enum_schema, resolve_field_path_type, struct_path_var, struct_ret_name,
 };
 use super::spec::subst_spec_formula;
 use crate::bigint::BigInt;
@@ -38,6 +38,16 @@ impl<'a> VcgContext<'a> {
                 }
             }
         }
+    }
+
+    /// The struct that the method call `expr` returns.
+    fn method_ret_struct(&self, expr: &Expr) -> Option<String> {
+        let ExprKind::MethodCall { receiver, method, .. } = &expr.kind else {
+            return None;
+        };
+        let (_, st) = self.resolve_struct_expr(receiver)?;
+        let mf = self.methods.get(&(st, method.clone()))?;
+        struct_ret_name(&mf.ret_ty, &self.structs).map(str::to_string)
     }
 
     /// Collect exact `IntType`, struct types, and array metadata for all alpha-renamed local `let` bindings.
@@ -98,6 +108,8 @@ impl<'a> VcgContext<'a> {
                                 } else if matches!(elem.as_ref(), TypeExpr::Named(n) if cf.type_params.iter().any(|tp| tp == n)) {
                                     self.opaque_buf_vars.insert(name.clone());
                                 }
+                            } else if let Some(st) = struct_ret_name(&cf.ret_ty, &self.structs) {
+                                self.register_local_struct(name, st);
                             } else if let Some(es) = resolve_enum_schema(&cf.ret_ty, &self.enums) {
                                 self.register_enum_var(name, &es);
                             } else if let Some(it) = IntType::from_type_expr(&cf.ret_ty) {
@@ -119,6 +131,8 @@ impl<'a> VcgContext<'a> {
                             let st = st.clone();
                             self.register_local_struct(name, &st);
                         }
+                    } else if let Some(st) = self.method_ret_struct(init) {
+                        self.register_local_struct(name, &st);
                     } else if let Some(es) = self.infer_enum_expr_schema(init, None) {
                         self.register_enum_var(name, &es);
                     } else if let ExprKind::Var(src) = &init.kind {

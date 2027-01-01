@@ -265,6 +265,28 @@ pub(super) fn new_value_var(var: &str) -> String {
     format!("__new_{var}")
 }
 
+/// What is always true for the leaf fields of a struct value in `var`.
+pub(super) fn struct_domain_axioms(var: &str, leaves: &[(Vec<String>, LeafFieldKind)]) -> Vec<Formula> {
+    let cmp = |op, t, n| Formula::Cmp(op, t, Term::Int(n));
+    let mut out = Vec::new();
+    for (path, kind) in leaves {
+        let fv = struct_path_var(var, path);
+        match kind {
+            LeafFieldKind::Scalar { ty, .. } => {
+                let (lo, hi) = ty.bounds();
+                out.push(cmp(CmpOp::Ge, Term::Var(fv.clone()), lo));
+                out.push(cmp(CmpOp::Le, Term::Var(fv), hi));
+            }
+            LeafFieldKind::Slice(_) => {
+                out.push(cmp(CmpOp::Ge, Term::Len(fv.clone()), BigInt::zero()));
+                out.push(cmp(CmpOp::Le, Term::Len(fv), BigInt::from_i128(U64_MAX)));
+            }
+            LeafFieldKind::Array(n, _) => out.push(cmp(CmpOp::Eq, Term::Len(fv), BigInt::from_i128(*n as i128))),
+        }
+    }
+    out
+}
+
 /// Rename the variable of each leaf field from `from` to `to`.
 pub(super) fn subst_struct_var_to_var(mut f: Formula, from: &str, to: &str, leaves: &[(Vec<String>, LeafFieldKind)]) -> Formula {
     for (path, kind) in leaves {
@@ -293,12 +315,16 @@ pub(super) enum RetTy {
     Void,
     Scalar(IntTy),
     Enum(EnumSchema),
+    Struct(String),
     Buf(IntTy),
     OpaqueBuf(String),
     TypeParam(String),
 }
 
 impl RetTy {
+    pub(super) fn as_struct(&self) -> Option<&str> {
+        match self { Self::Struct(st) => Some(st), _ => None }
+    }
     pub(super) fn as_int(&self) -> Option<IntTy> {
         match self { Self::Scalar(it) => Some(*it), _ => None }
     }

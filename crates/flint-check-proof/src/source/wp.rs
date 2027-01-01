@@ -153,6 +153,7 @@ impl<'a> FnWpCtx<'a> {
     fn fn_return_target(&self) -> AssignTarget<'static> {
         match &self.lctx.ret_ty {
             RetTy::Enum(es) => AssignTarget::Enum("result", es.clone()),
+            RetTy::Struct(st) => AssignTarget::Struct("result", st.clone()),
             RetTy::Buf(et) => AssignTarget::Buf("result", Some(*et)),
             RetTy::OpaqueBuf(_) => AssignTarget::Buf("result", None),
             RetTy::Scalar(it) => AssignTarget::Scalar("result", Some(*it)),
@@ -737,9 +738,7 @@ impl<'a> FnWpCtx<'a> {
                         self.with_safety(val, exp, sub)
                     }
                     ResolvedFieldKind::Struct(sub_st) => {
-                        let mut obs = Vec::new();
-                        let sub = self.wp_struct_assign(&fv, &sub_st, val, post, &mut obs)?;
-                        if obs.is_empty() { Ok(sub) } else { obs.push(sub); Ok(Formula::and_f(obs)) }
+                        self.wp_assign_expr(&AssignTarget::Struct(&fv, sub_st), val, post)
                     }
                     ResolvedFieldKind::Slice | ResolvedFieldKind::Array => {
                         let src_arr = self.lctx.resolve_slice_var(val)
