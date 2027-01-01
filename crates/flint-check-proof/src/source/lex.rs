@@ -112,8 +112,11 @@ pub(super) fn lex_with_lines(src: &str) -> Result<Vec<LexItem>, String> {
     lex_all(src, &mut Vec::new())
 }
 
+/// The first byte of a token, and the byte after it.
+type Span = (usize, usize);
+
 /// The tokens with no `Eof`, and the bytes of `src` that each one has.
-pub(super) fn lex_with_spans(src: &str) -> Result<(Vec<Tok>, Vec<(usize, usize)>), String> {
+pub(super) fn lex_with_spans(src: &str) -> Result<(Vec<Tok>, Vec<Span>), String> {
     let mut spans = Vec::new();
     let toks = lex_all(src, &mut spans)?;
     let toks: Vec<Tok> = toks.into_iter().map(|t| t.tok).filter(|t| *t != Tok::Eof).collect();
@@ -123,7 +126,7 @@ pub(super) fn lex_with_spans(src: &str) -> Result<(Vec<Tok>, Vec<(usize, usize)>
     Ok((toks, spans))
 }
 
-fn lex_all(src: &str, spans: &mut Vec<(usize, usize)>) -> Result<Vec<LexItem>, String> {
+fn lex_all(src: &str, spans: &mut Vec<Span>) -> Result<Vec<LexItem>, String> {
     let b = src.as_bytes();
     let (mut i, mut line, mut out) = (0usize, 1usize, Vec::new());
     // Each turn of the loop makes one token, or none.
