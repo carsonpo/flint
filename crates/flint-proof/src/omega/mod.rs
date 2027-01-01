@@ -9,9 +9,11 @@
 mod bitwise;
 mod bounds;
 mod congruence;
+mod farkas;
 mod forall;
 mod lia;
 mod lin;
+mod nonlinear;
 mod poly;
 mod refute;
 mod theory;
@@ -35,6 +37,7 @@ pub(crate) use self::lin::{
     apply_lin_subst, atom_to_term, canonicalize_atom_cond, collect_atoms_in_lin, lin_to_term,
     mul_lin_expr, simplify_formula_basic, term_to_lin, Atom, LinExpr, SortedVecMap,
 };
+pub(crate) use self::nonlinear::{has_products, open_divisions, order_to_split, plan_products, Product};
 pub(crate) use self::poly::{atom_to_poly, find_exact_quotient, poly_to_canon_term, term_to_poly};
 
 use self::refute::refute_formula;
@@ -43,6 +46,15 @@ use crate::logic::{Formula, Term};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_BRANCHES: usize = 512;
+
+/// Each split on the order of two factors makes three cases.
+pub(crate) const MAX_ORDER_SPLITS: usize = 24;
+
+/// The equalities and the inequalities of a list of `(is_equality, fact)`.
+pub(crate) fn split_eq_le(facts: &[(bool, LinExpr)]) -> (Vec<LinExpr>, Vec<LinExpr>) {
+    let part = |eq: bool| facts.iter().filter(|(e, _)| *e == eq).map(|(_, l)| l.clone()).collect();
+    (part(true), part(false))
+}
 
 #[derive(Debug, Clone)]
 pub struct ProofCert {
@@ -107,6 +119,7 @@ fn prove_with_bounds_and_witnesses_budget(
         unfolded_steps: 0,
         forall_insts: 0,
         skolem_counter: 0,
+        order_splits: 0,
         max_branches,
         used_vars,
         arr_bounds,
@@ -162,6 +175,7 @@ struct ProveState<'a> {
     unfolded_steps: usize,
     forall_insts: usize,
     skolem_counter: usize,
+    order_splits: usize,
     max_branches: usize,
     used_vars: BTreeSet<String>,
     arr_bounds: &'a BTreeMap<String, (BigInt, BigInt)>,
@@ -205,6 +219,7 @@ fn prove_goal_with_witnesses_rec(
                     unfolded_steps: 0,
                     forall_insts: 0,
                     skolem_counter: base_sk,
+                    order_splits: 0,
                     max_branches: max_br,
                     used_vars: base_used.clone(),
                     arr_bounds,
@@ -293,6 +308,7 @@ fn prove_goal_rec(hyps: &[Formula], goal: &Formula, state: &mut ProveState<'_>) 
                         unfolded_steps: 0,
                         forall_insts: 0,
                         skolem_counter: base_sk,
+                        order_splits: 0,
                         max_branches: max_br,
                         used_vars: base_used.clone(),
                         arr_bounds,
@@ -336,6 +352,7 @@ fn prove_goal_rec(hyps: &[Formula], goal: &Formula, state: &mut ProveState<'_>) 
                                 unfolded_steps: 0,
                                 forall_insts: 0,
                                 skolem_counter: base_sk,
+                                order_splits: 0,
                                 max_branches: max_br,
                                 used_vars: base_used.clone(),
                                 arr_bounds,

@@ -493,3 +493,115 @@ fn item6_negative_unbounded_overflow_and_false_identities_rejected() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `(name, parameters, requires, ensures, a false ensures)`. The prover must accept each `ensures`,
+/// and must reject the false twin, which differs by one step.
+const PRODUCTS: &[(&str, &str, &str, &str, &str)] = &[
+    ("index", "a: u64, b: u64, c: u64, n: u64", "a < n && b < c && n <= 65536 && c <= 65536",
+        "a * c + b < n * c", "a * c + b + 1 < n * c"),
+    ("index_swapped", "a: u64, b: u64, c: u64, n: u64", "a < n && b < c && n <= 65536 && c <= 65536",
+        "b + c * a < c * n", "b + c * a + c < c * n"),
+    ("index_i64", "a: i64, b: i64, c: i64, n: i64",
+        "0 <= a && a < n && 0 <= b && b < c && n <= 65536 && c <= 65536",
+        "a * c + b < n * c", "a * c + b + 1 < n * c"),
+    ("index_u32", "a: u32, b: u32, c: u32, n: u32", "a < n && b < c && n <= 60000 && c <= 60000",
+        "a * c + b < n * c", "a * c + b + 1 < n * c"),
+    ("monotone", "a: u64, b: u64, c: u64, n: u64", "a <= n && b <= c && n <= 65536 && c <= 65536",
+        "a * b <= n * c", "a * b < n * c"),
+    ("square", "a: u64, b: u64", "a < b && b <= 65536", "a * a < b * b", "a * a + 2 * a + 1 < b * b"),
+    ("bound", "a: u64, b: u64", "a < 1000 && b < 1000", "a * b <= 998001", "a * b <= 998000"),
+    ("distribute", "a: u64, b: u64, c: u64", "a <= 1000 && b <= 1000 && c <= 1000",
+        "a * (b + c) == a * b + a * c", "a * (b + c) == a * b + c"),
+    ("negative", "a: i64, b: i64", "a < 0 && a >= 0 - 1000 && b < 0 && b >= 0 - 1000",
+        "a * b >= 1", "a * b >= 2"),
+    ("quotient", "a: u64, b: u64, c: u64", "b < c && a <= 65536 && c <= 65536",
+        "(a * c + b) / c == a", "(a * c + b + 1) / c == a"),
+    ("remainder", "a: u64, b: u64, c: u64", "b < c && a <= 65536 && c <= 65536",
+        "(a * c + b) % c == b", "(a * c + b + 1) % c == b + 1"),
+    ("one_cell", "a: u64, b: u64, q: u64, r: u64, c: u64",
+        "b < c && r < c && a <= 65536 && q <= 65536 && c <= 65536 && a * c + b == q * c + r",
+        "a == q && b == r", "a == q && b < r"),
+    ("blocks", "i: u64, j: u64, s: u64, l: u64", "i < j && l <= s && s <= 65536 && j <= 65536",
+        "i * s + l <= j * s", "i * s + l < j * s"),
+    ("three_sizes", "i: u64, j: u64, k: u64, a: u64, b: u64, c: u64",
+        "i < a && j < b && k < c && a <= 1000 && b <= 1000 && c <= 1000",
+        "(i * b + j) * c + k < a * b * c", "(i * b + j) * c + k + 1 < a * b * c"),
+];
+
+fn product_theorem(name: &str, params: &str, req: &str, ens: &str) -> String {
+    format!("theorem {name}({params})\n  requires {req}\n  ensures {ens}\n{{ omega }}\n\n")
+}
+
+const GRID: &str = r#"
+fn cell(m: Slice<u32>, rows: usize, cols: usize, r: usize, c: usize) -> u32
+  requires rows <= 65536 && cols <= 65536 && m.len == rows * cols
+  requires r < rows && c < cols
+{
+  m[r * cols + c]
+} proof { omega }
+
+fn fill(inout m: Buf<u32>, rows: usize, cols: usize)
+  requires rows <= 65536 && cols <= 65536 && m.len == rows * cols
+{
+  let mut r: usize = 0
+  while r < rows
+    invariant r <= rows && m.len == rows * cols && rows <= 65536 && cols <= 65536
+    decreases rows - r
+  {
+    let mut c: usize = 0
+    while c < cols
+      invariant c <= cols && r < rows && m.len == rows * cols && rows <= 65536 && cols <= 65536
+      decreases cols - c
+    {
+      m[r * cols + c] = 7
+      c = c + 1
+    }
+    r = r + 1
+  }
+} proof { omega }
+"#;
+
+#[test]
+fn products_of_bounded_variables_are_proved_and_checked() {
+    let d = tmp_dir("products");
+    let mut src = GRID.to_string();
+    for (name, params, req, ens, _) in PRODUCTS {
+        src.push_str(&product_theorem(name, params, req, ens));
+    }
+    let fl = write_src(&d, "products", &src);
+    let trace = d.join("products.json");
+    let out = run_flint(&["check", "--no-cache", fl.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", combined_output(&out));
+    let out = run_flint(&[
+        "explain", "--proof", "--no-cache", "--emit-proof-trace", trace.to_str().unwrap(), fl.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", combined_output(&out));
+    let out = run_checker(&[trace.to_str().unwrap(), "--source", fl.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", combined_output(&out));
+}
+
+#[test]
+fn false_twins_of_products_are_rejected() {
+    let d = tmp_dir("products_false");
+    let mut src = String::new();
+    for (name, params, req, _, twin) in PRODUCTS {
+        src.push_str(&product_theorem(name, params, req, twin));
+    }
+    let fl = write_src(&d, "products_false", &src);
+    let out = run_flint(&["check", "--no-cache", fl.to_str().unwrap()]);
+    let comb = combined_output(&out);
+    assert!(!out.status.success(), "{comb}");
+    for (name, ..) in PRODUCTS {
+        // The error is at the `{ omega }` of the theorem.
+        let start = src.find(&format!("theorem {name}(")).unwrap();
+        let line = src[..start].lines().count() + 4;
+        assert!(comb.contains(&format!("products_false.fl:{line}:")), "`{name}` is false but accepted:\n{comb}");
+    }
+
+    // One column too far, and one row too far.
+    assert_rejected_with_f401(&d, "column", &GRID.replace("requires r < rows && c < cols", "requires r < rows && c <= cols"));
+    assert_rejected_with_f401(&d, "row", &GRID.replace("requires r < rows && c < cols", "requires r <= rows && c < cols"));
+    assert_rejected_with_f401(&d, "loop", &GRID.replace("m[r * cols + c] = 7", "m[r * cols + c + 1] = 7"));
+    // With no limit on the sizes, the product can overflow.
+    assert_rejected_with_f401(&d, "overflow", "theorem t(a: u64, b: u64, c: u64, n: u64)\n  requires a < n && b < c\n  ensures a * c + b < n * c\n{ omega }\n");
+}

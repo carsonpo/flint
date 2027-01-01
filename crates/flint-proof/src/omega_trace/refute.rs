@@ -2,9 +2,11 @@ use super::query::{
     eval_atomic_under_lia_traced, find_first_ite_in_facts, flatten_formulas, proves_eq_p,
     proves_le_p, proves_lt_p, refute_false_disjunct_traced, split_facts_eq_le,
 };
+use super::mul::refute_with_products_traced;
 use super::theory::saturate_theory_traced;
 use super::{TraceState, MAX_FORALL_INSTS};
 use crate::logic::{Formula, Term};
+use crate::omega::{order_to_split, MAX_ORDER_SPLITS};
 use crate::omega::{
     atom_to_term, build_atom_const_bounds, collect_forall_candidates,
     collect_primary_forall_candidates, eval_atomic_under_reduced, eval_formula_fast_under_bounds,
@@ -226,6 +228,15 @@ pub(super) fn refute_rec(
     if let Some(lia_pf) = lia_unsat_traced(&facts) {
         state.branches_closed += 1;
         return Ok(RefuteNode::LiaLeaf { axioms, lia: lia_pf });
+    }
+    // Then with products of the facts. The wider search is only for the last case splits.
+    let products = refute_with_products_traced(&facts, false).or_else(|| {
+        if pending_ors.is_empty() { refute_with_products_traced(&facts, true) } else { None }
+    });
+    if let Some((more, lia)) = products {
+        axioms.extend(more);
+        state.branches_closed += 1;
+        return Ok(RefuteNode::LiaLeaf { axioms, lia });
     }
 
     // 5. Direct `Ne(x, y)` refutation when `facts ⊢ x == y`!
@@ -618,6 +629,31 @@ pub(super) fn refute_rec(
                 else_term: else_t,
                 then_sub: Box::new(then_sub),
                 else_sub: Box::new(else_sub),
+            });
+        }
+    }
+
+    // 12. Split on the order of two factors, if that decides the sign of a product.
+    if state.order_splits < MAX_ORDER_SPLITS {
+        let (eqs, les) = split_facts_eq_le(&facts);
+        if let Some((s, t)) = order_to_split(&eqs, &les) {
+            state.order_splits += 1;
+            let mut base = kept_atoms;
+            base.extend(foralls);
+            let lt = Formula::Lt(s.clone(), t.clone());
+            let gt = Formula::Gt(s.clone(), t.clone());
+            let ge = Formula::Ge(s.clone(), t.clone());
+            let mut case = |more: &[&Formula]| {
+                let items: Vec<Formula> = base.iter().chain(more.iter().copied()).cloned().collect();
+                refute_rec(&items, instantiated, seed_selects, state, budget).map(Box::new)
+            };
+            let less = case(&[&lt])?;
+            let more = case(&[&ge, &gt])?;
+            let equal = case(&[&ge, &Formula::Le(s, t)])?;
+            return Ok(RefuteNode::CaseCut {
+                cond: lt,
+                pos: less,
+                neg: Box::new(RefuteNode::CaseCut { cond: gt, pos: more, neg: equal }),
             });
         }
     }

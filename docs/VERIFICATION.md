@@ -178,6 +178,30 @@ theorem sorted_all(xs: Slice<u64>)
 | Conditions | `forall`, `exists`, `match`, `old`, `=>`, "and", "or", and your own `spec fn`. |
 | Effects | `Alloc`, for example to `push` to a buffer. |
 
+### Products of variables
+
+`omega` can prove a condition that multiplies two variables. The usual case is the index of a cell in a grid:
+
+```flint
+fn cell(grid: Slice<u32>, rows: usize, cols: usize, r: usize, c: usize) -> u32
+  requires rows <= 65536 && cols <= 65536 && grid.len == rows * cols
+  requires r < rows && c < cols
+{
+  grid[r * cols + c]
+} proof { omega }
+```
+
+| Statement | `omega` proves it if |
+|---|---|
+| `a * c + b < n * c` | `a < n` and `b < c` |
+| `a * b <= n * c` | `a <= n` and `b <= c` |
+| `a * (b + c) == a * b + a * c` | nothing more is necessary |
+| `(a * c + b) / c == a` and `(a * c + b) % c == b` | `b < c` |
+
+Give a limit for each size, such as `rows <= 65536`. Without a limit, the product can overflow, and the compiler rejects the proof.
+
+`omega` multiplies two known facts at a time. It does not find each proof that is possible. If it fails, prove a smaller step with `assert` first.
+
 ## What you cannot use in a proof
 
 The compiler rejects a proof that uses one of these. It does not ignore them.

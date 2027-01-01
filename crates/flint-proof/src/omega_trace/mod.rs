@@ -31,6 +31,7 @@ pub(super) struct TraceState<'a> {
     pub(super) unfolded_steps: usize,
     pub(super) forall_insts: usize,
     pub(super) skolem_counter: usize,
+    pub(super) order_splits: usize,
     pub(super) used_vars: BTreeSet<String>,
     pub(super) arr_bounds: &'a BTreeMap<String, (BigInt, BigInt)>,
 }
@@ -66,6 +67,7 @@ pub(crate) fn prove_with_bounds_and_witnesses_traced(
         unfolded_steps: 0,
         forall_insts: 0,
         skolem_counter: 0,
+        order_splits: 0,
         used_vars,
         arr_bounds,
     };
@@ -133,6 +135,7 @@ fn prove_goal_with_witnesses_rec(
                     unfolded_steps: 0,
                     forall_insts: 0,
                     skolem_counter: base_sk,
+                    order_splits: 0,
                     used_vars: base_used.clone(),
                     arr_bounds,
                 };
@@ -215,6 +218,7 @@ fn prove_goal_rec(
                         unfolded_steps: 0,
                         forall_insts: 0,
                         skolem_counter: base_sk,
+                        order_splits: 0,
                         used_vars: base_used.clone(),
                         arr_bounds,
                     };
@@ -261,6 +265,7 @@ fn prove_goal_rec(
                                 unfolded_steps: 0,
                                 forall_insts: 0,
                                 skolem_counter: base_sk,
+                                order_splits: 0,
                                 used_vars: base_used.clone(),
                                 arr_bounds,
                             };

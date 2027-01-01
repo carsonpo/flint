@@ -9,13 +9,14 @@ use super::forall::{
     is_atomic_conjunction, is_inst_directly_refuting, is_inst_trivially_satisfied,
     is_pure_skolem_lin,
 };
+use super::nonlinear::{order_to_split, unsat_with_products};
 use super::lia::{lia_unsat, proves_lin_eq, proves_lin_le, proves_lin_lt, reduce_eqs_once};
 use super::lin::{
     apply_lin_subst, atom_to_term, collect_atoms_in_system, lin_to_term, simplify_formula_basic,
     term_to_lin, Atom, LinExpr,
 };
 use super::theory::saturate_domain_axioms;
-use super::ProveState;
+use super::{ProveState, MAX_ORDER_SPLITS};
 use crate::logic::{Formula, Term};
 use std::collections::BTreeSet;
 
@@ -245,6 +246,13 @@ pub(super) fn refute_formula(
 
         // Check if `eqs ∧ les` alone is already UNSAT!
         if lia_unsat(&eqs, &les) {
+            state.branches_closed += 1;
+            continue;
+        }
+        // Then with products of the facts. The wider search is only for the last case splits.
+        if unsat_with_products(&eqs, &les, false)
+            || (pending_ors.is_empty() && unsat_with_products(&eqs, &les, true))
+        {
             state.branches_closed += 1;
             continue;
         }
@@ -581,6 +589,24 @@ pub(super) fn refute_formula(
                 b_else.push(Formula::Eq(ite_term, lin_to_term(&else_lin)));
                 worklist.push((b_then, instantiated.clone()));
                 worklist.push((b_else, instantiated));
+                continue;
+            }
+        }
+
+        // Split on the order of two factors, if that decides the sign of a product.
+        if state.order_splits < MAX_ORDER_SPLITS {
+            if let Some((s, t)) = order_to_split(&eqs, &les) {
+                state.order_splits += 1;
+                let mut base = atoms;
+                base.extend(foralls);
+                let cases = [
+                    vec![Formula::Lt(s.clone(), t.clone())],
+                    vec![Formula::Ge(s.clone(), t.clone()), Formula::Gt(s.clone(), t.clone())],
+                    vec![Formula::Ge(s.clone(), t.clone()), Formula::Le(s, t)],
+                ];
+                for case in cases.into_iter().rev() {
+                    worklist.push((base.iter().cloned().chain(case).collect(), instantiated.clone()));
+                }
                 continue;
             }
         }

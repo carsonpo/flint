@@ -1,11 +1,14 @@
-use super::query::{find_bounds_in_facts, proves_const_p, proves_eq_p, proves_le_p, proves_lt_p};
+use super::query::{
+    find_bounds_in_facts, proves_const_p, proves_eq_p, proves_le_p, proves_lt_p, remap_lia_proof,
+    split_facts_eq_le,
+};
 use crate::bigint::BigInt;
 use crate::logic::Term;
 use crate::omega::{
     atom_to_poly, atom_to_term, lin_to_term, mul_interval_corners, mul_lin_expr,
-    poly_to_canon_term, term_to_lin, Atom, LinExpr,
+    poly_to_canon_term, has_products, open_divisions, plan_products, term_to_lin, Atom, LinExpr, Product,
 };
-use crate::trace::{lia_unsat_traced, TheoryAxiom};
+use crate::trace::{lia_unsat_traced, lia_unsat_traced_refs, LiaProof, TheoryAxiom};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// MulVar pass 2: runs pairwise `MulMono` + up to 3 iterations of `saturate_one_mul_traced`.
@@ -464,4 +467,62 @@ pub(super) fn saturate_one_mul_traced(
             }
         }
     }
+}
+
+/// The traced form of `omega::nonlinear::unsat_with_products`: refute `facts` with products of them,
+/// and give the axioms that prove each product.
+pub(super) fn refute_with_products_traced(
+    facts: &[(bool, LinExpr)],
+    deep: bool,
+) -> Option<(Vec<TheoryAxiom>, LiaProof)> {
+    let (eqs, les) = split_facts_eq_le(facts);
+    if !has_products(&eqs, &les) {
+        return None;
+    }
+    let (zero, one) = (LinExpr::zero(), LinExpr::from_const(1));
+    let mut facts = facts.to_vec();
+    let mut axioms = Vec::new();
+    for d in open_divisions(&eqs, &les) {
+        if let (Some(d_pos), Some(n_nn)) =
+            (proves_le_p(&facts, &one, &d.denom), proves_le_p(&facts, &zero, &d.num))
+        {
+            axioms.push(TheoryAxiom::DivModVar {
+                num: lin_to_term(&d.num),
+                denom: lin_to_term(&d.denom),
+                d_pos,
+                n_nn,
+            });
+            facts.extend(d.facts());
+        }
+    }
+    let plan = plan_products(&facts, deep)?;
+    let n = facts.len();
+    // The proof uses only the facts of the plan and the new ones.
+    let mut used = plan.facts;
+    for (a, canon) in plan.canon {
+        axioms.push(TheoryAxiom::PolyEq { lhs: atom_to_term(&a), rhs: lin_to_term(&canon) });
+        used.push(facts.len());
+        facts.push((true, LinExpr::from_atom(a).sub(&canon)));
+    }
+    for Product { p, q, value } in plan.products {
+        // The query of each proof is the fact after the last one, and there are more facts now.
+        let map: Vec<usize> = (0..n).chain([facts.len()]).collect();
+        let a_nn = remap_lia_proof(proves_le_p(&facts[..n], &zero, &p)?, &map, facts.len() + 1);
+        let b_nn = remap_lia_proof(proves_le_p(&facts[..n], &zero, &q)?, &map, facts.len() + 1);
+        let m = mul_lin_expr(&p, &q);
+        axioms.push(TheoryAxiom::MulNonNeg { a: lin_to_term(&p), b: lin_to_term(&q), a_nn, b_nn });
+        used.push(facts.len());
+        facts.push((false, m.scale(-1)));
+        if m != value {
+            axioms.push(TheoryAxiom::PolyEq {
+                lhs: Term::mul(lin_to_term(&p), lin_to_term(&q)),
+                rhs: lin_to_term(&value),
+            });
+            used.push(facts.len());
+            facts.push((true, m.sub(&value)));
+        }
+    }
+    let rows: Vec<(bool, &LinExpr)> = used.iter().map(|&i| (facts[i].0, &facts[i].1)).collect();
+    let lia = lia_unsat_traced_refs(&rows)?;
+    Some((axioms, remap_lia_proof(lia, &used, facts.len())))
 }

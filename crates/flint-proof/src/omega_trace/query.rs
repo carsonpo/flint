@@ -28,7 +28,7 @@ pub(super) fn flatten_formulas(items: &[Formula], out: &mut Vec<Formula>) {
     }
 }
 
-fn remap_lia_proof(pf: LiaProof, orig_map: &[usize], full_len: usize) -> LiaProof {
+pub(super) fn remap_lia_proof(pf: LiaProof, orig_map: &[usize], full_len: usize) -> LiaProof {
     let map_idx = |i: usize| -> usize {
         if i < orig_map.len() {
             orig_map[i]

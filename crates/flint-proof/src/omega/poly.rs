@@ -13,7 +13,7 @@ const MAX_POLY_TERMS: usize = 128;
 pub(crate) type Monomial = BTreeMap<Atom, u32>;
 pub(crate) type Poly = BTreeMap<Monomial, BigInt>;
 
-fn monomial_degree(m: &Monomial) -> u32 {
+pub(super) fn monomial_degree(m: &Monomial) -> u32 {
     m.values().copied().fold(0u32, |acc, e| acc.saturating_add(e))
 }
 
@@ -86,7 +86,7 @@ fn poly_scale(a: &Poly, k: &BigInt) -> Poly {
     out
 }
 
-fn poly_mul(a: &Poly, b: &Poly) -> Option<Poly> {
+pub(super) fn poly_mul(a: &Poly, b: &Poly) -> Option<Poly> {
     if a.is_empty() || b.is_empty() {
         return Some(BTreeMap::new());
     }
