@@ -98,7 +98,7 @@ fn print_usage() {
          \tflint explain --bounds <file> [fn]   (every runtime-guarded bounds check with line & source)\n\
          \tflint explain --api [topic]          (built-in ref: ops|buf|slice|simd|bounds|perf|all)\n\
          \tflint explain --assumptions <file>   (3-way static/runtime/unsafe audit)\n\
-         \tflint explain --asm [--target arm64|x86_64-linux] [--fn <name>] <file> | --proof [--strict-termination] [--emit-proof-trace <path>] <file> | <FNNN>\n\
+         \tflint explain --asm [--target arm64|x86_64-linux] [--fn <name>] <file> | --proof [--fn <name>]... [--no-cache] [--strict-termination] [--emit-proof-trace <path>] <file> | <FNNN>\n\
          \tflint check-proof <trace.json>   (invoke standalone zero-dep proof-trace checker)\n\
          \tflint bench <file> [--size-mb N] [--threads T]\n\
          \tflint bench-bounds <examples_dir>\n\

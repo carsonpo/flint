@@ -14,6 +14,8 @@
 
 pub mod bigint;
 pub(crate) mod bv;
+mod cache;
+mod deps;
 pub mod logic;
 pub mod omega;
 pub(crate) mod omega_trace;
@@ -21,7 +23,8 @@ pub mod req_sat;
 pub mod trace;
 pub mod vcg;
 
-use flint_core::{Diag, Sha256, Span};
+use deps::{Closure, DepIndex, Root};
+use flint_core::{Diag, Span};
 use flint_syntax::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -55,6 +58,16 @@ pub struct ProofRecord {
     pub content_hash: String,
     pub cache_hit: bool,
     pub obligations: Vec<String>,
+    /// Time to prove this item, or to read its proof from the cache.
+    pub time: std::time::Duration,
+}
+
+/// Time of the proofs about one `spec fn` (they have no `ProofRecord`).
+#[derive(Debug, Clone)]
+pub struct ProofTime {
+    pub name: String,
+    pub cache_hit: bool,
+    pub time: std::time::Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +79,9 @@ pub struct ProofReport {
     pub warnings: Vec<Diag>,
     /// Concrete mangled generic instances of verified generic functions actually proved.
     pub proven_generic_instances: BTreeSet<String>,
+    pub spec_times: Vec<ProofTime>,
+    /// With `verify_only`: the theorems and functions that have a proof but were not proved.
+    pub not_proved: usize,
 }
 
 /// Cross-check the concrete generic instances created by the compiler's monomorphizer
@@ -322,6 +338,84 @@ pub fn verify_program_with_options(
     cache_dir: Option<&Path>,
     opts: VerifyOptions,
 ) -> Result<ProofReport, Vec<Diag>> {
+    verify_selected(prog, cache_dir, opts, None)
+}
+
+/// Prove only the functions, methods (`Type::name`), theorems and spec functions in `names`, and
+/// the spec functions that they use. They can use the contracts of the other items, which are NOT
+/// proved here: a good result is not a proof of the program.
+pub fn verify_only(
+    prog: &Program,
+    cache_dir: Option<&Path>,
+    opts: VerifyOptions,
+    names: &[String],
+) -> Result<ProofReport, Vec<Diag>> {
+    verify_selected(prog, cache_dir, opts, Some(names))
+}
+
+/// One item of the program that has something to prove.
+#[derive(Clone, Copy)]
+enum JobKind<'a> {
+    Theorem(&'a TheoremDecl),
+    /// A function with no proof: only check that its `requires` can be true.
+    Requires(&'a FnDecl, Option<&'a str>),
+    Fn(&'a FnDecl, Option<&'a str>),
+}
+
+struct Job<'a> {
+    kind: JobKind<'a>,
+    qname: String,
+    /// Position of the item in the program.
+    pos: usize,
+}
+
+impl Job<'_> {
+    fn root<'r>(&'r self, sccs: &'r BTreeMap<String, BTreeSet<String>>, none: &'r BTreeSet<String>) -> Root<'r> {
+        match self.kind {
+            JobKind::Theorem(t) => Root::Theorem(t),
+            JobKind::Requires(f, _) => Root::Requires { f, qname: &self.qname },
+            JobKind::Fn(f, _) => {
+                Root::Fn { f, qname: &self.qname, rec_scc: sccs.get(&self.qname).unwrap_or(none) }
+            }
+        }
+    }
+
+    fn requires(&self) -> (&[Expr], Span) {
+        match self.kind {
+            JobKind::Theorem(t) => (&t.requires, t.name_span),
+            JobKind::Requires(f, _) | JobKind::Fn(f, _) => (&f.requires, f.name_span),
+        }
+    }
+
+    /// An estimate for the order of the jobs: the longest source first.
+    fn cost(&self) -> usize {
+        match self.kind {
+            JobKind::Theorem(t) => t.span.end.saturating_sub(t.span.start),
+            JobKind::Requires(f, _) => f.requires.len() * 16,
+            JobKind::Fn(f, _) => f.span.end.saturating_sub(f.span.start),
+        }
+    }
+}
+
+/// `foo` also selects its generic instances, `foo$g$u64$e`.
+fn selects(name: &str, qname: &str) -> bool {
+    qname == name || qname.strip_prefix(name).is_some_and(|rest| rest.starts_with('$'))
+}
+
+#[derive(Default)]
+struct JobOut {
+    record: Option<ProofRecord>,
+    traces: Vec<trace::VcTrace>,
+    warnings: Vec<Diag>,
+    diags: Vec<Diag>,
+}
+
+fn verify_selected(
+    prog: &Program,
+    cache_dir: Option<&Path>,
+    opts: VerifyOptions,
+    only: Option<&[String]>,
+) -> Result<ProofReport, Vec<Diag>> {
     let dup_diags = check_no_duplicate_defs(prog);
     if !dup_diags.is_empty() {
         return Err(dup_diags);
@@ -369,18 +463,51 @@ pub fn verify_program_with_options(
     }
     let consts = vcg::eval_program_consts(prog);
 
-    let mut verified_theorems: BTreeMap<String, vcg::VerifiedTheorem> = BTreeMap::new();
-    let mut theorem_fps: Vec<(String, String)> = Vec::new();
-    let mut records = Vec::new();
     let mut traces = Vec::new();
     let mut diags = Vec::new();
     let mut warnings = Vec::new();
-    let mut total_sorry = 0usize;
+    let workers = opts.max_workers.unwrap_or_else(proof_worker_count).clamp(1, 32);
+
+    // Every theorem, function and method with something to prove, in the order of the program.
+    let mut jobs: Vec<Job<'_>> = Vec::new();
+    for (pos, item) in prog.items.iter().enumerate() {
+        match item {
+            Item::Theorem(t) => jobs.push(Job { kind: JobKind::Theorem(t), qname: t.name.clone(), pos }),
+            Item::Fn(f) => {
+                if let Some(kind) = fn_job(f, None) {
+                    jobs.push(Job { kind, qname: f.name.clone(), pos });
+                }
+            }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    if let Some(kind) = fn_job(m, Some(&imp.type_name)) {
+                        let qname = format!("{}::{}", imp.type_name, m.name);
+                        jobs.push(Job { kind, qname, pos });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let all_provable = jobs.iter().filter(|j| !matches!(j.kind, JobKind::Requires(..))).count();
+    if let Some(names) = only {
+        for name in names {
+            if !jobs.iter().any(|j| selects(name, &j.qname)) && !specs.contains_key(name) {
+                diags.push(Diag::error(
+                    "F401",
+                    Span::default(),
+                    format!("no theorem, spec fn, or function with a contract has the name `{name}`"),
+                ));
+            }
+        }
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+    }
 
     // Validate all `spec fn` declarations under strict contract, termination (`decreases`),
     // and overflow/bounds-safety rules; reject any direct/mutual recursion reachable from
     // verified functions, and track (or reject under `--strict-termination`) unproven termination dependencies.
-    let verified_specs = vcg::verify_spec_decls(&specs, &consts, opts, &mut traces, &mut diags, &mut warnings);
     let cg = vcg::verify_callgraph_and_termination(
         prog,
         &specs,
@@ -389,532 +516,279 @@ pub fn verify_program_with_options(
         opts.strict_termination,
         &mut diags,
     );
-    let unproven_term_deps = cg.unproven_deps_by_fn;
-    let recursive_sccs = cg.recursive_sccs;
-    let empty_scc: BTreeSet<String> = BTreeSet::new();
+    let cg_diags = std::mem::take(&mut diags);
+    let none = BTreeSet::new();
+    let index = DepIndex::new(prog, &specs, &all_fns, &structs, &enums, &methods, &const_decls, &consts);
 
-    // Precompute the shared program-wide context digest once instead of O(N^2) per verified fn.
-    let prog_ctx_digest = compute_prog_context_digest(
-        &all_fns,
-        &structs,
-        &enums,
-        &methods,
-        &specs,
-        &const_decls,
-        &consts,
+    // The statement of each theorem, for the proofs that use it. A statement cannot use a theorem,
+    // and a proof can use only the theorems before it, so the order of this work is not important.
+    let theorem_jobs: Vec<usize> =
+        (0..jobs.len()).filter(|&i| matches!(jobs[i].kind, JobKind::Theorem(_))).collect();
+    let mut first_theorem: BTreeMap<&str, usize> = BTreeMap::new();
+    for &i in &theorem_jobs {
+        first_theorem.entry(&jobs[i].qname).or_insert(i);
+    }
+    let chosen: Vec<usize> = (0..jobs.len())
+        .filter(|&i| only.is_none_or(|names| names.iter().any(|n| selects(n, &jobs[i].qname))))
+        .collect();
+    let closures: Vec<Closure> = cache::run_parallel(
+        chosen.len(),
+        workers,
+        |_| 0,
+        |k| {
+            let job = &jobs[chosen[k]];
+            index.closure(job.root(&cg.recursive_sccs, &none), job.pos)
+        },
     );
 
-    enum SlotOut {
-        Done {
-            records: Vec<ProofRecord>,
-            traces: Vec<trace::VcTrace>,
-            warnings: Vec<Diag>,
-            diags: Vec<Diag>,
-            sorry: usize,
-        },
-        Pending,
-    }
-
-    enum FnJob<'a> {
-        Theorem {
-            slot: usize,
-            t: &'a TheoremDecl,
-            hash: String,
-            theorems: std::sync::Arc<BTreeMap<String, vcg::VerifiedTheorem>>,
-        },
-        UnverifiedReq {
-            slot: usize,
-            f: &'a FnDecl,
-            self_ty: Option<&'a str>,
-            theorems: std::sync::Arc<BTreeMap<String, vcg::VerifiedTheorem>>,
-        },
-        Verified {
-            slot: usize,
-            f: &'a FnDecl,
-            self_ty: Option<&'a str>,
-            qname: String,
-            hash: String,
-            theorems: std::sync::Arc<BTreeMap<String, vcg::VerifiedTheorem>>,
-        },
-    }
-
-    let mut slots: Vec<SlotOut> = Vec::new();
-    let mut jobs: Vec<FnJob<'_>> = Vec::new();
-    let mut cur_theorems = std::sync::Arc::new(BTreeMap::<String, vcg::VerifiedTheorem>::new());
-
-    for item in &prog.items {
-        match item {
-            Item::Theorem(t) => {
-                if verified_theorems.contains_key(&t.name) {
-                    slots.push(SlotOut::Done {
-                        records: Vec::new(),
-                        traces: Vec::new(),
-                        warnings: Vec::new(),
-                        diags: vec![Diag::error(
-                            "F401",
-                            t.name_span,
-                            format!("duplicate theorem/lemma name `{}`", t.name),
-                        )],
-                        sorry: 0,
-                    });
-                    continue;
-                }
-
-                let mut h = Sha256::new();
-                hash_str(&mut h, KERNEL_VERSION);
-                hash_str(&mut h, flint_core::COMPILER_FINGERPRINT);
-                hash_str(&mut h, &t.canonical_fingerprint());
-                h.update(&prog_ctx_digest);
-                hash_len(&mut h, specs.len());
-                for (sname, sf) in &specs {
-                    hash_str(&mut h, sname);
-                    hash_str(&mut h, &sf.canonical_fingerprint());
-                }
-                hash_len(&mut h, theorem_fps.len());
-                for (tname, tfp) in &theorem_fps {
-                    hash_str(&mut h, tname);
-                    hash_str(&mut h, tfp);
-                }
-                let hash = Sha256::hex(&h.finalize());
-
-                match vcg::extract_theorem_signature(t, &verified_specs, &enums, &consts, &verified_theorems)
-                {
-                    Err(d) => {
-                        slots.push(SlotOut::Done {
-                            records: Vec::new(),
-                            traces: Vec::new(),
-                            warnings: Vec::new(),
-                            diags: vec![d],
-                            sorry: 0,
-                        });
-                    }
-                    Ok((vt, req_strs, ens_strs, sig_str)) => {
-                        let prior_theorems = std::sync::Arc::clone(&cur_theorems);
-                        theorem_fps.push((t.name.clone(), t.canonical_fingerprint()));
-                        verified_theorems.insert(t.name.clone(), vt);
-                        cur_theorems = std::sync::Arc::new(verified_theorems.clone());
-
-                        if !opts.allow_sorry && !opts.emit_trace {
-                            if let Some(dir) = cache_dir {
-                                let marker = dir.join(format!("{hash}.ok"));
-                                if marker.exists() {
-                                    let obs = std::fs::read_to_string(&marker)
-                                        .unwrap_or_default()
-                                        .lines()
-                                        .map(|s| s.to_string())
-                                        .collect();
-                                    slots.push(SlotOut::Done {
-                                        records: vec![ProofRecord {
-                                            kind: if t.is_lemma {
-                                                ProofItemKind::Lemma
-                                            } else {
-                                                ProofItemKind::Theorem
-                                            },
-                                            fn_name: t.name.clone(),
-                                            signature: sig_str,
-                                            requires: req_strs,
-                                            ensures: ens_strs,
-                                            loops: Vec::new(),
-                                            lemmas_used: Vec::new(),
-                                            unproven_termination_deps: Vec::new(),
-                                            sorry_count: 0,
-                                            content_hash: hash,
-                                            cache_hit: true,
-                                            obligations: obs,
-                                        }],
-                                        traces: Vec::new(),
-                                        warnings: Vec::new(),
-                                        diags: Vec::new(),
-                                        sorry: 0,
-                                    });
-                                    continue;
-                                }
-                            }
-                        }
-
-                        let slot = slots.len();
-                        slots.push(SlotOut::Pending);
-                        jobs.push(FnJob::Theorem {
-                            slot,
-                            t,
-                            hash,
-                            theorems: prior_theorems,
-                        });
-                    }
-                }
-            }
-
-            Item::Fn(f) => {
-                if f.is_spec {
-                    continue;
-                }
-                if f.ensures.is_empty() && f.proof.is_none() {
-                    if !f.requires.is_empty() || f.decreases.is_some() {
-                        let slot = slots.len();
-                        slots.push(SlotOut::Pending);
-                        jobs.push(FnJob::UnverifiedReq {
-                            slot,
-                            f,
-                            self_ty: None,
-                            theorems: std::sync::Arc::clone(&cur_theorems),
-                        });
-                    }
-                    continue;
-                }
-
-                let fn_scc = recursive_sccs.get(&f.name).unwrap_or(&empty_scc);
-                let hash = hash_fn_item_fast(f, &f.name, fn_scc, &prog_ctx_digest, &theorem_fps);
-
-                if !opts.allow_sorry && !opts.emit_trace {
-                    if let Some(dir) = cache_dir {
-                        let marker = dir.join(format!("{hash}.ok"));
-                        if marker.exists() {
-                            let obs = std::fs::read_to_string(&marker)
-                                .unwrap_or_default()
-                                .lines()
-                                .map(|s| s.to_string())
-                                .collect();
-                            let (reqs, enss, loops) = vcg::summarize_fn_contracts(
-                                f,
-                                &verified_specs,
-                                &structs,
-                                &enums,
-                                &methods,
-                                &consts,
-                                &verified_theorems,
-                            );
-                            slots.push(SlotOut::Done {
-                                records: vec![ProofRecord {
-                                    kind: ProofItemKind::Function,
-                                    fn_name: f.name.clone(),
-                                    signature: vcg::format_fn_signature(f),
-                                    requires: reqs,
-                                    ensures: enss,
-                                    loops,
-                                    lemmas_used: Vec::new(),
-                                    unproven_termination_deps: unproven_term_deps
-                                        .get(&f.name)
-                                        .cloned()
-                                        .unwrap_or_default(),
-                                    sorry_count: 0,
-                                    content_hash: hash,
-                                    cache_hit: true,
-                                    obligations: obs,
-                                }],
-                                traces: Vec::new(),
-                                warnings: Vec::new(),
-                                diags: Vec::new(),
-                                sorry: 0,
-                            });
-                            continue;
-                        }
-                    }
-                }
-
-                let slot = slots.len();
-                slots.push(SlotOut::Pending);
-                jobs.push(FnJob::Verified {
-                    slot,
-                    f,
-                    self_ty: None,
-                    qname: f.name.clone(),
-                    hash,
-                    theorems: std::sync::Arc::clone(&cur_theorems),
-                });
-            }
-
-            Item::Impl(imp) => {
-                for m in &imp.methods {
-                    if m.is_spec {
-                        continue;
-                    }
-                    if m.ensures.is_empty() && m.proof.is_none() {
-                        if !m.requires.is_empty() || m.decreases.is_some() {
-                            let slot = slots.len();
-                            slots.push(SlotOut::Pending);
-                            jobs.push(FnJob::UnverifiedReq {
-                                slot,
-                                f: m,
-                                self_ty: Some(&imp.type_name),
-                                theorems: std::sync::Arc::clone(&cur_theorems),
-                            });
-                        }
-                        continue;
-                    }
-                    let qname = format!("{}::{}", imp.type_name, m.name);
-                    let m_scc = recursive_sccs.get(&qname).unwrap_or(&empty_scc);
-                    let hash = hash_fn_item_fast(m, &qname, m_scc, &prog_ctx_digest, &theorem_fps);
-
-                    if !opts.allow_sorry && !opts.emit_trace {
-                        if let Some(dir) = cache_dir {
-                            let marker = dir.join(format!("{hash}.ok"));
-                            if marker.exists() {
-                                let obs = std::fs::read_to_string(&marker)
-                                    .unwrap_or_default()
-                                    .lines()
-                                    .map(|s| s.to_string())
-                                    .collect();
-                                let (reqs, enss, loops) = vcg::summarize_fn_contracts(
-                                    m,
-                                    &verified_specs,
-                                    &structs,
-                                    &enums,
-                                    &methods,
-                                    &consts,
-                                    &verified_theorems,
-                                );
-                                slots.push(SlotOut::Done {
-                                    records: vec![ProofRecord {
-                                        kind: ProofItemKind::Function,
-                                        fn_name: qname.clone(),
-                                        signature: vcg::format_method_signature(&imp.type_name, m),
-                                        requires: reqs,
-                                        ensures: enss,
-                                        loops,
-                                        lemmas_used: Vec::new(),
-                                        unproven_termination_deps: unproven_term_deps
-                                            .get(&qname)
-                                            .cloned()
-                                            .unwrap_or_default(),
-                                        sorry_count: 0,
-                                        content_hash: hash,
-                                        cache_hit: true,
-                                        obligations: obs,
-                                    }],
-                                    traces: Vec::new(),
-                                    warnings: Vec::new(),
-                                    diags: Vec::new(),
-                                    sorry: 0,
-                                });
-                                continue;
-                            }
-                        }
-                    }
-
-                    let slot = slots.len();
-                    slots.push(SlotOut::Pending);
-                    jobs.push(FnJob::Verified {
-                        slot,
-                        f: m,
-                        self_ty: Some(&imp.type_name),
-                        qname,
-                        hash,
-                        theorems: std::sync::Arc::clone(&cur_theorems),
-                    });
-                }
-            }
-
-            _ => {}
+    let needed_specs: Option<BTreeSet<String>> = only.map(|names| {
+        let mut need: BTreeSet<String> = BTreeSet::new();
+        for c in &closures {
+            need.extend(c.names("spec").cloned());
         }
+        for name in names {
+            if let Some(f) = specs.get(name) {
+                need.insert(name.clone());
+                need.extend(index.closure(Root::Spec(f), 0).names("spec").cloned());
+            }
+        }
+        need
+    });
+    let mut spec_times = Vec::new();
+    let verified_specs = vcg::verify_spec_decls(
+        &specs,
+        &consts,
+        &vcg::SpecRun { opts, workers, deps: &index, cache_dir, only: needed_specs.as_ref() },
+        &mut traces,
+        &mut diags,
+        &mut warnings,
+        &mut spec_times,
+    );
+    diags.extend(cg_diags);
+
+    let needed_theorems: BTreeSet<&str> =
+        closures.iter().flat_map(|c| &c.theorems).map(String::as_str).collect();
+    let stated: Vec<usize> = theorem_jobs
+        .iter()
+        .copied()
+        .filter(|i| chosen.binary_search(i).is_ok() || needed_theorems.contains(jobs[*i].qname.as_str()))
+        .collect();
+    let statements = cache::run_parallel(
+        stated.len(),
+        workers,
+        |_| 0,
+        |k| {
+            let job = &jobs[stated[k]];
+            let JobKind::Theorem(t) = job.kind else { unreachable!("only theorems are stated") };
+            if first_theorem[t.name.as_str()] != stated[k] {
+                return Err(Diag::error(
+                    "F401",
+                    t.name_span,
+                    format!("duplicate theorem/lemma name `{}`", t.name),
+                ));
+            }
+            let c = index.closure(Root::Theorem(t), job.pos);
+            vcg::extract_theorem_signature(
+                t,
+                &c.part("spec", &verified_specs),
+                &c.part("enum", &enums),
+                &c.part("const", &consts),
+                &BTreeMap::new(),
+            )
+        },
+    );
+    let mut theorems: BTreeMap<String, vcg::VerifiedTheorem> = BTreeMap::new();
+    let mut statement_of: BTreeMap<usize, Result<TheoremText, Diag>> = BTreeMap::new();
+    for (&i, s) in stated.iter().zip(statements) {
+        let text = s.map(|(vt, requires, ensures, signature)| {
+            theorems.insert(vt.name.clone(), vt);
+            TheoremText { requires, ensures, signature }
+        });
+        statement_of.insert(i, text);
     }
 
-    let run_job = |job: &FnJob<'_>| -> (usize, SlotOut) {
-        match job {
-            FnJob::Theorem { slot, t, hash, theorems } => {
-                let mut s_records = Vec::new();
-                let mut s_traces = Vec::new();
-                let mut s_warnings = Vec::new();
-                let mut s_diags = Vec::new();
-                let mut s_sorry = 0usize;
-                match vcg::verify_theorem(
-                    t,
-                    &verified_specs,
-                    &enums,
-                    &consts,
-                    theorems.as_ref(),
-                    opts,
-                    hash.clone(),
-                    &mut s_traces,
-                    &mut s_warnings,
-                ) {
-                    Ok((_vt, rec)) => {
-                        s_sorry += rec.sorry_count;
-                        if rec.sorry_count == 0 && s_warnings.is_empty() {
-                            if let Some(dir) = cache_dir {
-                                let _ = std::fs::create_dir_all(dir);
-                                let marker = dir.join(format!("{hash}.ok"));
-                                let _ = std::fs::write(marker, rec.obligations.join("\n"));
-                            }
-                        }
-                        s_records.push(rec);
-                    }
-                    Err(d) => s_diags.push(d),
-                }
-                (
-                    *slot,
-                    SlotOut::Done {
-                        records: s_records,
-                        traces: s_traces,
-                        warnings: s_warnings,
-                        diags: s_diags,
-                        sorry: s_sorry,
-                    },
-                )
+    let run_job = |k: usize| -> JobOut {
+        let t0 = std::time::Instant::now();
+        let (job, c) = (&jobs[chosen[k]], &closures[k]);
+        let mut out = JobOut::default();
+        let text = match statement_of.get(&chosen[k]) {
+            Some(Err(d)) => {
+                out.diags.push(d.clone());
+                return out;
             }
-            FnJob::UnverifiedReq { slot, f, self_ty, theorems } => {
-                let mut s_diags = Vec::new();
-                let mut s_warnings = Vec::new();
+            Some(Ok(text)) => Some(text),
+            None => None,
+        };
+        // The prover gets only the declarations that are in the hash.
+        let specs_c = c.part("spec", &specs);
+        let verified_specs = c.part("spec", &verified_specs);
+        let fns_c = c.part("fn", &all_fns);
+        let structs_c = c.part("struct", &structs);
+        let enums_c = c.part("enum", &enums);
+        let methods_c = c.methods(&methods);
+        let consts_c = c.part("const", &consts);
+        let theorems_c: BTreeMap<String, vcg::VerifiedTheorem> =
+            c.theorems.iter().filter_map(|n| theorems.get(n).map(|t| (n.clone(), t.clone()))).collect();
+
+        // A trace must have the steps of each proof, and the cache does not keep them.
+        let hit = if opts.emit_trace { None } else { cache::load(cache_dir, &c.hash) };
+        let unproven = cg.unproven_deps_by_fn.get(&job.qname).cloned().unwrap_or_default();
+        if let Some(e) = hit {
+            let (reqs, name_span) = job.requires();
+            out.warnings =
+                e.warnings.into_iter().map(|w| vcg::requires_warning(w, name_span, reqs)).collect();
+            let (kind, signature, requires, ensures, loops) = match job.kind {
+                JobKind::Requires(..) => return out,
+                JobKind::Theorem(t) => {
+                    let text = text.expect("each chosen theorem has a statement");
+                    let kind = if t.is_lemma { ProofItemKind::Lemma } else { ProofItemKind::Theorem };
+                    (kind, text.signature.clone(), text.requires.clone(), text.ensures.clone(), Vec::new())
+                }
+                JobKind::Fn(f, self_ty) => {
+                    let (reqs, enss, loops) = vcg::summarize_fn_contracts(
+                        f, &verified_specs, &structs_c, &enums_c, &methods_c, &consts_c, &theorems_c,
+                    );
+                    let signature = match self_ty {
+                        Some(ty) => vcg::format_method_signature(ty, f),
+                        None => vcg::format_fn_signature(f),
+                    };
+                    (ProofItemKind::Function, signature, reqs, enss, loops)
+                }
+            };
+            out.record = Some(ProofRecord {
+                kind,
+                fn_name: job.qname.clone(),
+                signature,
+                requires,
+                ensures,
+                loops,
+                lemmas_used: e.lemmas,
+                unproven_termination_deps: unproven,
+                sorry_count: 0,
+                content_hash: c.hash.clone(),
+                cache_hit: true,
+                obligations: e.obligations,
+                time: t0.elapsed(),
+            });
+            return out;
+        }
+
+        let res = match job.kind {
+            JobKind::Theorem(t) => vcg::verify_theorem(
+                t,
+                &verified_specs,
+                &enums_c,
+                &consts_c,
+                &theorems_c,
+                opts,
+                c.hash.clone(),
+                &mut out.traces,
+                &mut out.warnings,
+            )
+            .map(|(_, rec)| Some(rec)),
+            JobKind::Requires(f, self_ty) => {
                 vcg::verify_unverified_fn_requires(
                     f,
-                    *self_ty,
+                    self_ty,
                     &verified_specs,
-                    &all_fns,
-                    &structs,
-                    &enums,
-                    &methods,
-                    &consts,
-                    theorems.as_ref(),
-                    &mut s_diags,
-                    &mut s_warnings,
+                    &fns_c,
+                    &structs_c,
+                    &enums_c,
+                    &methods_c,
+                    &consts_c,
+                    &theorems_c,
+                    &mut out.diags,
+                    &mut out.warnings,
                 );
-                (
-                    *slot,
-                    SlotOut::Done {
-                        records: Vec::new(),
-                        traces: Vec::new(),
-                        warnings: s_warnings,
-                        diags: s_diags,
-                        sorry: 0,
-                    },
-                )
+                Ok(None)
             }
-            FnJob::Verified { slot, f, self_ty, qname, hash, theorems } => {
-                let fn_scc = recursive_sccs.get(qname).unwrap_or(&empty_scc);
-                let mut s_records = Vec::new();
-                let mut s_traces = Vec::new();
-                let mut s_warnings = Vec::new();
-                let mut s_diags = Vec::new();
-                let mut s_sorry = 0usize;
-                match vcg::verify_fn_vcg(
-                    f,
-                    *self_ty,
-                    &specs,
-                    &verified_specs,
-                    &all_fns,
-                    &structs,
-                    &enums,
-                    &methods,
-                    &consts,
-                    theorems.as_ref(),
-                    fn_scc,
-                    opts,
-                    hash.clone(),
-                    &mut s_traces,
-                    &mut s_warnings,
-                ) {
-                    Ok(mut rec) => {
-                        rec.unproven_termination_deps = unproven_term_deps
-                            .get(&rec.fn_name)
-                            .cloned()
-                            .unwrap_or_default();
-                        s_sorry += rec.sorry_count;
-                        if rec.sorry_count == 0 && s_warnings.is_empty() {
-                            if let Some(dir) = cache_dir {
-                                let _ = std::fs::create_dir_all(dir);
-                                let marker = dir.join(format!("{hash}.ok"));
-                                let _ = std::fs::write(marker, rec.obligations.join("\n"));
-                            }
-                        }
-                        s_records.push(rec);
-                    }
-                    Err(d) => s_diags.push(d),
-                }
-                (
-                    *slot,
-                    SlotOut::Done {
-                        records: s_records,
-                        traces: s_traces,
-                        warnings: s_warnings,
-                        diags: s_diags,
-                        sorry: s_sorry,
-                    },
-                )
+            JobKind::Fn(f, self_ty) => vcg::verify_fn_vcg(
+                f,
+                self_ty,
+                &specs_c,
+                &verified_specs,
+                &fns_c,
+                &structs_c,
+                &enums_c,
+                &methods_c,
+                &consts_c,
+                &theorems_c,
+                cg.recursive_sccs.get(&job.qname).unwrap_or(&none),
+                opts,
+                c.hash.clone(),
+                &mut out.traces,
+                &mut out.warnings,
+            )
+            .map(Some),
+        };
+        match res {
+            Ok(rec) => out.record = rec,
+            Err(d) => out.diags.push(d),
+        }
+        if let Some(rec) = &mut out.record {
+            rec.time = t0.elapsed();
+            if let JobKind::Fn(..) = job.kind {
+                rec.unproven_termination_deps = unproven;
             }
         }
+        if out.diags.is_empty() && out.record.as_ref().is_none_or(|r| r.sorry_count == 0) {
+            let (obligations, lemmas) = out
+                .record
+                .as_ref()
+                .map(|r| (r.obligations.clone(), r.lemmas_used.clone()))
+                .unwrap_or_default();
+            let warnings = out.warnings.iter().map(|w| w.message.clone()).collect();
+            cache::store(cache_dir, &c.hash, &cache::Entry { obligations, lemmas, warnings });
+        }
+        out
     };
 
-    let workers = opts
-        .max_workers
-        .unwrap_or_else(proof_worker_count)
-        .clamp(1, 32)
-        .min(jobs.len());
-    if workers <= 1 {
-        for job in &jobs {
-            let (slot, out) = run_job(job);
-            slots[slot] = out;
-        }
-    } else {
-        // Schedule heaviest items first (LPT) so large functions/theorems start at t=0
-        // and don't add tail latency; results are placed back into `slots[slot]` in exact order.
-        let mut order: Vec<usize> = (0..jobs.len()).collect();
-        order.sort_by_key(|&idx| {
-            let est: usize = match &jobs[idx] {
-                FnJob::Verified { f, .. } => f.span.end.saturating_sub(f.span.start),
-                FnJob::Theorem { t, .. } => t.span.end.saturating_sub(t.span.start),
-                FnJob::UnverifiedReq { f, .. } => f.requires.len() * 16,
-            };
-            std::cmp::Reverse(est)
-        });
-        let next_job = std::sync::atomic::AtomicUsize::new(0);
-        let done_pairs: std::sync::Mutex<Vec<(usize, SlotOut)>> =
-            std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                let jobs_ref = &jobs;
-                let order_ref = &order;
-                let next_ref = &next_job;
-                let done_ref = &done_pairs;
-                let run_ref = &run_job;
-                s.spawn(move || {
-                    let _guard = ActiveWorkerGuard::new(1);
-                    let mut local = Vec::new();
-                    loop {
-                        let k = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if k >= order_ref.len() {
-                            break;
-                        }
-                        local.push(run_ref(&jobs_ref[order_ref[k]]));
-                    }
-                    done_ref.lock().unwrap().extend(local);
-                });
-            }
-        });
-        for (slot, out) in done_pairs.into_inner().unwrap() {
-            slots[slot] = out;
-        }
-    }
-
-    for slot_out in slots {
-        if let SlotOut::Done {
-            records: sr,
-            traces: st,
-            warnings: sw,
-            diags: sd,
-            sorry: ss,
-        } = slot_out
-        {
-            records.extend(sr);
-            traces.extend(st);
-            warnings.extend(sw);
-            diags.extend(sd);
-            total_sorry += ss;
-        }
+    let mut records = Vec::new();
+    for out in cache::run_parallel(chosen.len(), workers, |k| jobs[chosen[k]].cost(), run_job) {
+        records.extend(out.record);
+        traces.extend(out.traces);
+        warnings.extend(out.warnings);
+        diags.extend(out.diags);
     }
 
     // P1.4: Enforce `requires` at unverified call sites and `@export` boundaries.
-    vcg::verify_unverified_callers_and_exports(prog, &all_fns, &structs, &methods, &specs, &consts, &mut diags);
+    if only.is_none() {
+        vcg::verify_unverified_callers_and_exports(prog, &all_fns, &structs, &methods, &specs, &consts, &mut diags);
+    }
 
     if !diags.is_empty() {
         return Err(diags);
     }
     Ok(ProofReport {
         kernel_version: KERNEL_VERSION.to_string(),
+        sorry_count: records.iter().map(|r| r.sorry_count).sum(),
+        not_proved: all_provable - records.len(),
         records,
-        sorry_count: total_sorry,
         traces,
         warnings,
         proven_generic_instances,
+        spec_times,
     })
+}
+
+/// The statement of a theorem, as text.
+struct TheoremText {
+    requires: Vec<String>,
+    ensures: Vec<String>,
+    signature: String,
+}
+
+/// What there is to prove about a function, if anything.
+fn fn_job<'a>(f: &'a FnDecl, self_ty: Option<&'a str>) -> Option<JobKind<'a>> {
+    if f.is_spec {
+        None
+    } else if !f.ensures.is_empty() || f.proof.is_some() {
+        Some(JobKind::Fn(f, self_ty))
+    } else if !f.requires.is_empty() || f.decreases.is_some() {
+        Some(JobKind::Requires(f, self_ty))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn proof_worker_count() -> usize {
@@ -978,302 +852,5 @@ impl Drop for ActiveWorkerGuard {
         if self.0 > 0 {
             ACTIVE_PROOF_WORKERS.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
         }
-    }
-}
-
-#[inline]
-fn hash_len(h: &mut Sha256, n: usize) {
-    h.update(&(n as u64).to_le_bytes());
-}
-
-#[inline]
-fn hash_str(h: &mut Sha256, s: &str) {
-    hash_len(h, s.len());
-    h.update(s.as_bytes());
-}
-
-fn hash_type_expr(h: &mut Sha256, ty: &TypeExpr) {
-    match ty {
-        TypeExpr::Named(n) => {
-            h.update(b"N");
-            hash_str(h, n);
-        }
-        TypeExpr::Refined { base, lo, hi, inclusive } => {
-            h.update(b"R");
-            hash_str(h, base);
-            h.update(&lo.to_le_bytes());
-            h.update(&hi.to_le_bytes());
-            h.update(&[u8::from(*inclusive)]);
-        }
-        TypeExpr::Slice(inner) => {
-            h.update(b"S");
-            hash_type_expr(h, inner);
-        }
-        TypeExpr::Buf(inner) => {
-            h.update(b"B");
-            hash_type_expr(h, inner);
-        }
-        TypeExpr::Box(inner) => {
-            h.update(b"X");
-            hash_type_expr(h, inner);
-        }
-        TypeExpr::Array(inner, n) => {
-            h.update(b"A");
-            hash_len(h, *n);
-            hash_type_expr(h, inner);
-        }
-        TypeExpr::Generic { name, args } => {
-            h.update(b"G");
-            hash_str(h, name);
-            hash_len(h, args.len());
-            for a in args {
-                hash_type_expr(h, a);
-            }
-        }
-        TypeExpr::FnPtr { params, ret, is_extern_c } => {
-            h.update(if *is_extern_c { b"C" } else { b"F" });
-            hash_len(h, params.len());
-            for p in params {
-                hash_type_expr(h, p);
-            }
-            hash_type_expr(h, ret);
-        }
-    }
-}
-
-fn hash_fn_contract_sig(h: &mut Sha256, ff: &FnDecl) {
-    hash_len(h, ff.type_params.len());
-    for tp in &ff.type_params {
-        hash_str(h, tp);
-    }
-    hash_len(h, ff.params.len());
-    for p in &ff.params {
-        let mode_tag: u8 = match p.mode {
-            flint_syntax::ParamMode::Borrow => 0,
-            flint_syntax::ParamMode::Inout => 1,
-            flint_syntax::ParamMode::Move => 2,
-        };
-        h.update(&[mode_tag]);
-        hash_str(h, &p.name);
-        hash_type_expr(h, &p.ty);
-    }
-    hash_type_expr(h, &ff.ret_ty);
-    hash_len(h, ff.requires.len());
-    for r in &ff.requires {
-        hash_str(h, &format!("{r:?}"));
-    }
-    hash_len(h, ff.ensures.len());
-    for e in &ff.ensures {
-        hash_str(h, &format!("{e:?}"));
-    }
-    match &ff.decreases {
-        None => h.update(&[0]),
-        Some(d) => {
-            h.update(&[1]);
-            hash_str(h, &format!("{d:?}"));
-        }
-    }
-    h.update(&[u8::from(ff.proof.is_some())]);
-}
-
-fn compute_prog_context_digest(
-    all_fns: &BTreeMap<String, &FnDecl>,
-    structs: &BTreeMap<String, &StructDecl>,
-    enums: &BTreeMap<String, &EnumDecl>,
-    methods: &BTreeMap<(String, String), &FnDecl>,
-    specs: &BTreeMap<String, &FnDecl>,
-    const_decls: &BTreeMap<String, &ConstDecl>,
-    consts: &BTreeMap<String, vcg::ConstVal>,
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"FNS");
-    let fn_count = all_fns
-        .values()
-        .filter(|ff| !ff.requires.is_empty() || !ff.ensures.is_empty() || ff.decreases.is_some() || ff.proof.is_some())
-        .count();
-    hash_len(&mut h, fn_count);
-    for (fname, ff) in all_fns {
-        if !ff.requires.is_empty() || !ff.ensures.is_empty() || ff.decreases.is_some() || ff.proof.is_some() {
-            hash_str(&mut h, fname);
-            hash_fn_contract_sig(&mut h, ff);
-        }
-    }
-    h.update(b"STRUCTS");
-    hash_len(&mut h, structs.len());
-    for (st, sd) in structs {
-        hash_str(&mut h, st);
-        h.update(&[u8::from(sd.is_linear)]);
-        hash_len(&mut h, sd.type_params.len());
-        for tp in &sd.type_params {
-            hash_str(&mut h, tp);
-        }
-        hash_len(&mut h, sd.fields.len());
-        for (fname, fty, _) in &sd.fields {
-            hash_str(&mut h, fname);
-            hash_type_expr(&mut h, fty);
-        }
-    }
-    h.update(b"ENUMS");
-    hash_len(&mut h, enums.len());
-    for (en, ed) in enums {
-        hash_str(&mut h, en);
-        hash_len(&mut h, ed.type_params.len());
-        for tp in &ed.type_params {
-            hash_str(&mut h, tp);
-        }
-        hash_len(&mut h, ed.variants.len());
-        for v in &ed.variants {
-            hash_str(&mut h, &v.name);
-            hash_len(&mut h, v.payloads.len());
-            for pt in &v.payloads {
-                hash_type_expr(&mut h, pt);
-            }
-        }
-    }
-    h.update(b"METHODS");
-    let method_count = methods
-        .values()
-        .filter(|mf| !mf.requires.is_empty() || !mf.ensures.is_empty() || mf.decreases.is_some() || mf.proof.is_some())
-        .count();
-    hash_len(&mut h, method_count);
-    for ((st, mn), mf) in methods {
-        if !mf.requires.is_empty() || !mf.ensures.is_empty() || mf.decreases.is_some() || mf.proof.is_some() {
-            hash_str(&mut h, st);
-            hash_str(&mut h, mn);
-            hash_fn_contract_sig(&mut h, mf);
-        }
-    }
-    h.update(b"SPECS");
-    hash_len(&mut h, specs.len());
-    for (sname, sf) in specs {
-        hash_str(&mut h, sname);
-        hash_str(&mut h, &sf.canonical_fingerprint());
-    }
-    h.update(b"CONSTS");
-    hash_len(&mut h, const_decls.len());
-    for (cname, cd) in const_decls {
-        hash_str(&mut h, cname);
-        hash_type_expr(&mut h, &cd.ty);
-        hash_str(&mut h, &format!("{:?}", cd.value));
-        if let Some(cv) = consts.get(cname) {
-            h.update(&[1]);
-            hash_str(&mut h, cv.ty.as_str());
-            hash_str(&mut h, &cv.val.to_decimal());
-        } else {
-            h.update(&[0]);
-        }
-    }
-    h.finalize()
-}
-
-fn hash_fn_item_fast(
-    f: &FnDecl,
-    display_name: &str,
-    rec_scc: &BTreeSet<String>,
-    prog_ctx_digest: &[u8; 32],
-    theorem_fps: &[(String, String)],
-) -> String {
-    let mut h = Sha256::new();
-    hash_str(&mut h, KERNEL_VERSION);
-    hash_str(&mut h, "reqsat-v1:enum-v1:rec-v1:gen-v1:const-v1:digest-v3");
-    hash_str(&mut h, flint_core::COMPILER_FINGERPRINT);
-    hash_str(&mut h, display_name);
-    hash_str(&mut h, &f.canonical_fingerprint());
-    hash_len(&mut h, rec_scc.len());
-    for m in rec_scc {
-        hash_str(&mut h, m);
-    }
-    h.update(prog_ctx_digest);
-    hash_len(&mut h, theorem_fps.len());
-    for (tname, tfp) in theorem_fps {
-        hash_str(&mut h, tname);
-        hash_str(&mut h, tfp);
-    }
-    Sha256::hex(&h.finalize())
-}
-
-#[cfg(test)]
-mod digest_tests {
-    use super::*;
-
-    fn prog_digest(src: &str) -> [u8; 32] {
-        let prog = flint_syntax::parse(src).expect("parse test program");
-        let mut all_fns: BTreeMap<String, &FnDecl> = BTreeMap::new();
-        let mut structs: BTreeMap<String, &StructDecl> = BTreeMap::new();
-        let mut enums: BTreeMap<String, &EnumDecl> = BTreeMap::new();
-        let mut methods: BTreeMap<(String, String), &FnDecl> = BTreeMap::new();
-        let mut specs: BTreeMap<String, &FnDecl> = BTreeMap::new();
-        let mut const_decls: BTreeMap<String, &ConstDecl> = BTreeMap::new();
-        for item in &prog.items {
-            match item {
-                Item::Fn(f) if f.is_spec => {
-                    specs.insert(f.name.clone(), f);
-                }
-                Item::Fn(f) => {
-                    all_fns.insert(f.name.clone(), f);
-                }
-                Item::Struct(s) => {
-                    structs.insert(s.name.clone(), s);
-                }
-                Item::Enum(e) => {
-                    enums.insert(e.name.clone(), e);
-                }
-                Item::Impl(imp) => {
-                    for m in &imp.methods {
-                        methods.insert((imp.type_name.clone(), m.name.clone()), m);
-                    }
-                }
-                Item::Const(c) => {
-                    const_decls.insert(c.name.clone(), c);
-                }
-                _ => {}
-            }
-        }
-        let consts = vcg::eval_program_consts(&prog);
-        compute_prog_context_digest(&all_fns, &structs, &enums, &methods, &specs, &const_decls, &consts)
-    }
-
-    #[test]
-    fn context_digest_invalidates_on_const_changes() {
-        let c1 = prog_digest("const LIMIT: u64 = 100");
-        let c2 = prog_digest("const LIMIT: u64 = 200");
-        assert_ne!(c1, c2, "changing a const value must invalidate prog_ctx_digest");
-
-        let c3 = prog_digest("const LIMIT: u32 = 100");
-        assert_ne!(c1, c3, "changing a const type must invalidate prog_ctx_digest");
-
-        let c4 = prog_digest("const LIMIT2: u64 = 100");
-        assert_ne!(c1, c4, "changing a const name must invalidate prog_ctx_digest");
-    }
-
-    #[test]
-    fn context_digest_distinguishes_prefix_ambiguous_structs_and_enums() {
-        // Classic audit collision: `{ a: A, bc: u8 }` vs `{ a: Ab, c: u8 }`
-        let d1 = prog_digest("struct S { a: A, bc: u8 }");
-        let d2 = prog_digest("struct S { a: Ab, c: u8 }");
-        assert_ne!(d1, d2, "struct field/type boundary must not collide");
-
-        // Struct name + field name boundary: `struct S { ab: u8 }` vs `struct Sa { b: u8 }`
-        let d3 = prog_digest("struct S { ab: u8 }");
-        let d4 = prog_digest("struct Sa { b: u8 }");
-        assert_ne!(d3, d4, "struct name / field name boundary must not collide");
-
-        // Two structs split differently: `struct A { x: u8 } struct B { y: u8 }` vs `struct A { x: u8, B: u8 }`
-        let d5 = prog_digest("struct A { x: u8 }\nstruct B { y: u8 }");
-        let d6 = prog_digest("struct A { x: u8, B: u8 }\nstruct C { y: u8 }");
-        assert_ne!(d5, d6, "struct counts and field counts must be length-prefixed");
-
-        // Enum variant name / payload type boundary:
-        let e1 = prog_digest("enum E { A(u8), Bc(u64) }");
-        let e2 = prog_digest("enum E { Ab(u8), C(u64) }");
-        assert_ne!(e1, e2, "enum variant names must not collide");
-
-        let e3 = prog_digest("enum E { V(A, Bc) }");
-        let e4 = prog_digest("enum E { V(Ab, C) }");
-        assert_ne!(e3, e4, "enum payload type names must not collide");
-
-        let e5 = prog_digest("enum E { A(u8), B }");
-        let e6 = prog_digest("enum Ea { B(u8) }");
-        assert_ne!(e5, e6, "enum name / variant boundary must not collide");
     }
 }

@@ -49,6 +49,18 @@ fn print_explain_usage() {
     );
 }
 
+const PROOF_USAGE: &str = "usage: flint explain --proof [--fn <name>]... [--no-cache] [--allow-sorry] [--strict-termination] [--emit-proof-trace <path>] <file>";
+
+fn time_text(cache_hit: bool, t: std::time::Duration) -> String {
+    if cache_hit {
+        "cached".to_string()
+    } else if t.as_millis() >= 1000 {
+        format!("{:.2} s", t.as_secs_f64())
+    } else {
+        format!("{:.1} ms", t.as_secs_f64() * 1000.0)
+    }
+}
+
 pub(crate) fn cmd_explain(args: &[String]) -> i32 {
     if args.is_empty() {
         print_explain_usage();
@@ -450,6 +462,8 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
         let mut strict_termination = false;
         let mut trace_path: Option<String> = None;
         let mut file_arg: Option<&str> = None;
+        let mut no_cache = false;
+        let mut only: Vec<String> = Vec::new();
         let mut ai = 1;
         while ai < args.len() {
             let a = &args[ai];
@@ -457,10 +471,19 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
                 allow_sorry = true;
             } else if a == "--strict-termination" {
                 strict_termination = true;
+            } else if a == "--no-cache" {
+                no_cache = true;
+            } else if a == "--fn" {
+                ai += 1;
+                let Some(name) = args.get(ai) else {
+                    eprintln!("{PROOF_USAGE}");
+                    return 1;
+                };
+                only.push(name.clone());
             } else if a == "--emit-proof-trace" {
                 ai += 1;
                 if ai >= args.len() {
-                    eprintln!("usage: flint explain --proof [--allow-sorry] [--strict-termination] [--emit-proof-trace <path>] <file>");
+                    eprintln!("{PROOF_USAGE}");
                     return 1;
                 }
                 trace_path = Some(args[ai].clone());
@@ -472,9 +495,13 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
             ai += 1;
         }
         let Some(file) = file_arg else {
-            eprintln!("usage: flint explain --proof [--allow-sorry] [--strict-termination] [--emit-proof-trace <path>] <file>");
+            eprintln!("{PROOF_USAGE}");
             return 1;
         };
+        if !only.is_empty() && trace_path.is_some() {
+            eprintln!("`--emit-proof-trace` needs the proofs of the full file: do not use it with `--fn`");
+            return 1;
+        }
         let src = std::fs::read_to_string(file).unwrap_or_default();
         let loaded = match load_program_with_map(
             Path::new(file),
@@ -504,14 +531,26 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
             strict_termination,
             max_workers: None,
         };
-        let report = match flint_proof::verify_program_with_options(&prog, None, opts) {
+        let t0 = std::time::Instant::now();
+        let cache = crate::cache_dir_for(file, no_cache);
+        let result = if only.is_empty() {
+            flint_proof::verify_program_with_options(&prog, cache.as_deref(), opts)
+        } else {
+            flint_proof::verify_only(&prog, cache.as_deref(), opts, &only)
+        };
+        let proof_time = t0.elapsed();
+        let report = match result {
             Ok(r) => r,
             Err(ds) => {
                 emit_diags_with_map(&ds, &source_map, file, &src, ErrorFormat::Human);
                 return 1;
             }
         };
-        let mono_cov_diags = flint_proof::verify_compiled_generic_coverage(&prog, &report, &checked.fn_origins);
+        let mono_cov_diags = if only.is_empty() {
+            flint_proof::verify_compiled_generic_coverage(&prog, &report, &checked.fn_origins)
+        } else {
+            Vec::new()
+        };
         if !mono_cov_diags.is_empty() {
             emit_diags_with_map(&mono_cov_diags, &source_map, file, &src, ErrorFormat::Human);
             return 1;
@@ -540,7 +579,11 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
             .filter(|r| r.kind == flint_proof::ProofItemKind::Function)
             .count();
 
-        println!("=== Flint Formal Proof Certificate: {file} ===");
+        if only.is_empty() {
+            println!("=== Flint Formal Proof Certificate: {file} ===");
+        } else {
+            println!("=== Flint proof of {} only: {file} ===", only.join(", "));
+        }
         println!(
             "Tier-1 statically proven bounds checks: {} (runtime-guarded: {}, disjoint spawns: {})",
             checked.proven_bounds_checks,
@@ -559,9 +602,10 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
                 flint_proof::ProofItemKind::Function => "fn",
             };
             println!(
-                "\n[{tag}] {}  (sha256: {})",
+                "\n[{tag}] {}  (sha256: {}, {})",
                 rec.signature,
-                &rec.content_hash[..rec.content_hash.len().min(16)]
+                &rec.content_hash[..rec.content_hash.len().min(16)],
+                time_text(rec.cache_hit, rec.time)
             );
             for r in &rec.requires {
                 println!("  requires:  {r}");
@@ -592,6 +636,37 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
                     println!("  [QED]  {ob}");
                 }
             }
+        }
+
+        let spec_time: std::time::Duration = report.spec_times.iter().map(|s| s.time).sum();
+        let hits = report.records.iter().filter(|r| r.cache_hit).count()
+            + report.spec_times.iter().filter(|s| s.cache_hit).count();
+        println!(
+            "\nTime: {:.2} s ({} proof(s) from the cache, {} proved now)",
+            proof_time.as_secs_f64(),
+            hits,
+            report.records.len() + report.spec_times.len() - hits
+        );
+        let mut slow: Vec<(&str, std::time::Duration)> = report
+            .records
+            .iter()
+            .filter(|r| !r.cache_hit)
+            .map(|r| (r.fn_name.as_str(), r.time))
+            .chain(report.spec_times.iter().filter(|s| !s.cache_hit).map(|s| (s.name.as_str(), s.time)))
+            .filter(|(_, t)| t.as_millis() >= 100)
+            .collect();
+        slow.sort_by_key(|&(_, t)| std::cmp::Reverse(t));
+        for (name, t) in slow.iter().take(10) {
+            println!("  {:>8.2} s  {name}", t.as_secs_f64());
+        }
+        if spec_time.as_millis() >= 100 {
+            println!("  {:>8.2} s  all spec functions together", spec_time.as_secs_f64());
+        }
+        if report.not_proved > 0 {
+            println!(
+                "NOT A PROOF OF THE FILE: {} other theorem(s) and function(s) were not proved. Their contracts were accepted.",
+                report.not_proved
+            );
         }
 
         println!(

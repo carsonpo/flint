@@ -6,11 +6,12 @@ use super::types::{
     IntType, SpecBody, SpecDef, SpecKind, SpecParamKind, decode_specfn_symbol,
     encode_specfn_symbol, extract_slice_var, validate_verified_type,
 };
-use super::{check_item_requires_sat, make_base_ctx, prove_vc_maybe_traced};
+use super::{check_item_requires_sat, make_base_ctx, prove_vc_maybe_traced, requires_warning};
 use crate::bigint::BigInt;
 use crate::logic::{Formula, Term};
 use crate::trace::VcTrace;
-use crate::VerifyOptions;
+use crate::deps::{DepIndex, Root};
+use crate::{cache, ProofTime, VerifyOptions};
 use flint_core::Diag;
 use flint_syntax::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -389,18 +390,196 @@ pub(super) fn build_requires_spec_wf_goal(
     }
 }
 
-/// Validate and verify all `spec fn` declarations in topological SCC order.
+/// One proof about a `spec fn`. `(spec, what)` is unique.
+struct SpecJob<'a> {
+    spec: &'a FnDecl,
+    what: &'static str,
+    hyps: Vec<Formula>,
+    /// `None`: show that the `requires` in `hyps` (after `n_axioms`) can be true.
+    goal: Option<Formula>,
+    n_axioms: usize,
+    arr_bounds: BTreeMap<String, (BigInt, BigInt)>,
+    specs: std::sync::Arc<BTreeMap<String, SpecKind>>,
+}
+
+/// The result of a `SpecJob`: a warning if there is one.
+type SpecJobResult = Result<Option<String>, SpecFailure>;
+
+#[derive(Clone)]
+enum SpecFailure {
+    Goal(String),
+    Requires(Box<Diag>),
+}
+
+impl SpecJob<'_> {
+    fn run(&self, opts: VerifyOptions, out_traces: &mut Vec<VcTrace>) -> SpecJobResult {
+        let Some(goal) = &self.goal else {
+            let (axioms, reqs) = self.hyps.split_at(self.n_axioms);
+            let mut w = Vec::new();
+            return check_item_requires_sat(
+                "spec fn",
+                &self.spec.name,
+                self.spec.name_span,
+                &self.spec.requires,
+                axioms,
+                reqs,
+                &self.arr_bounds,
+                &mut w,
+            )
+            .map(|()| w.pop().map(|d| d.message))
+            .map_err(|d| SpecFailure::Requires(Box::new(d)));
+        };
+        prove_vc_maybe_traced(
+            &self.hyps,
+            goal,
+            &self.arr_bounds,
+            &self.specs,
+            opts,
+            "spec",
+            &self.spec.name,
+            self.what,
+            out_traces,
+        )
+        .map(|_| None)
+        .map_err(SpecFailure::Goal)
+    }
+}
+
+/// `verify_spec_decls` finds the proofs in a first pass, in which each proof counts as done. Then
+/// the proofs run in parallel. If one fails, a second pass with the real results makes the
+/// diagnostics, because a `spec fn` that failed must not be available to the next ones.
+enum SpecPass<'j, 'a> {
+    Find(&'j mut Vec<SpecJob<'a>>),
+    Report(&'j BTreeMap<(String, &'static str), SpecJobResult>, VerifyOptions),
+}
+
+impl<'a> SpecPass<'_, 'a> {
+    fn need(&mut self, job: SpecJob<'a>) -> SpecJobResult {
+        match self {
+            SpecPass::Find(jobs) => {
+                jobs.push(job);
+                Ok(None)
+            }
+            SpecPass::Report(done, opts) => match done.get(&(job.spec.name.clone(), job.what)) {
+                Some(r) => r.clone(),
+                None => job.run(*opts, &mut Vec::new()),
+            },
+        }
+    }
+}
+
+/// How `verify_spec_decls` runs its proofs.
+pub(crate) struct SpecRun<'r> {
+    pub opts: VerifyOptions,
+    pub workers: usize,
+    pub deps: &'r DepIndex<'r>,
+    pub cache_dir: Option<&'r std::path::Path>,
+    /// Prove only these, and accept the others with no proof (`--fn`).
+    pub only: Option<&'r BTreeSet<String>>,
+}
+
+/// Validate and verify all `spec fn` declarations.
 /// Returns the map of successfully verified `SpecKind`s (failed `spec fn`s are NOT inserted).
 pub(crate) fn verify_spec_decls(
     specs: &BTreeMap<String, &FnDecl>,
     consts: &BTreeMap<String, ConstVal>,
-    opts: VerifyOptions,
+    run: &SpecRun<'_>,
     out_traces: &mut Vec<VcTrace>,
     diags: &mut Vec<Diag>,
     warnings: &mut Vec<Diag>,
+    times: &mut Vec<ProofTime>,
+) -> BTreeMap<String, SpecKind> {
+    let mut jobs = Vec::new();
+    let mut found = Vec::new();
+    let verified = spec_decls_pass(specs, consts, &mut SpecPass::Find(&mut jobs), &mut found);
+
+    let mut names: Vec<&str> = jobs.iter().map(|j| j.spec.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    names.retain(|n| run.only.is_none_or(|o| o.contains(*n)));
+    let hits: BTreeMap<&str, (String, Option<cache::Entry>)> = cache::run_parallel(
+        names.len(),
+        run.workers,
+        |_| 0,
+        |i| {
+            let hash = run.deps.closure(Root::Spec(specs[names[i]]), 0).hash;
+            let hit = if run.opts.emit_trace { None } else { cache::load(run.cache_dir, &hash) };
+            (names[i], (hash, hit))
+        },
+    )
+    .into_iter()
+    .collect();
+
+    let todo: Vec<&SpecJob<'_>> = jobs
+        .iter()
+        .filter(|j| matches!(hits.get(j.spec.name.as_str()), Some((_, None))))
+        .collect();
+    let results = cache::run_parallel(
+        todo.len(),
+        run.workers,
+        |i| todo[i].spec.span.end.saturating_sub(todo[i].spec.span.start),
+        |i| {
+            let t0 = std::time::Instant::now();
+            let mut traces = Vec::new();
+            let res = todo[i].run(run.opts, &mut traces);
+            (res, traces, t0.elapsed())
+        },
+    );
+
+    let mut by_key: BTreeMap<(String, &'static str), SpecJobResult> = BTreeMap::new();
+    let mut entries: BTreeMap<&str, (Option<cache::Entry>, std::time::Duration)> = BTreeMap::new();
+    for (job, (res, traces, time)) in todo.iter().zip(results) {
+        out_traces.extend(traces);
+        let e = entries
+            .entry(&job.spec.name)
+            .or_insert_with(|| (Some(cache::Entry::default()), std::time::Duration::ZERO));
+        e.1 += time;
+        match &res {
+            Ok(w) => {
+                if let Some(entry) = &mut e.0 {
+                    entry.warnings.extend(w.clone());
+                }
+            }
+            Err(_) => e.0 = None,
+        }
+        by_key.insert((job.spec.name.clone(), job.what), res);
+    }
+    for (name, (hash, hit)) in &hits {
+        let (entry, time) = match hit {
+            Some(e) => (Some(e), std::time::Duration::ZERO),
+            None => {
+                let (e, time) = &entries[name];
+                if let Some(e) = e {
+                    cache::store(run.cache_dir, hash, e);
+                }
+                (e.as_ref(), *time)
+            }
+        };
+        times.push(ProofTime { name: (*name).to_string(), cache_hit: hit.is_some(), time });
+        for w in entry.into_iter().flat_map(|e| &e.warnings) {
+            let spec = specs[*name];
+            warnings.push(requires_warning(w.clone(), spec.name_span, &spec.requires));
+        }
+    }
+    if by_key.values().all(|r| r.is_ok()) {
+        diags.extend(found);
+        return verified;
+    }
+    // A cached proof has no entry in `by_key`, and a job with no entry runs again. Mark it.
+    for j in &jobs {
+        by_key.entry((j.spec.name.clone(), j.what)).or_insert(Ok(None));
+    }
+    spec_decls_pass(specs, consts, &mut SpecPass::Report(&by_key, run.opts), diags)
+}
+
+fn spec_decls_pass<'a>(
+    specs: &BTreeMap<String, &'a FnDecl>,
+    consts: &BTreeMap<String, ConstVal>,
+    pass: &mut SpecPass<'_, 'a>,
+    diags: &mut Vec<Diag>,
 ) -> BTreeMap<String, SpecKind> {
     let mut verified: BTreeMap<String, SpecKind> = BTreeMap::new();
-    let mut general_specs: BTreeMap<String, &FnDecl> = BTreeMap::new();
+    let mut general_specs: BTreeMap<String, &'a FnDecl> = BTreeMap::new();
     let empty_structs: BTreeMap<String, &StructDecl> = BTreeMap::new();
 
     // Pass 1: basic structural validation & legacy ByteCount/RangeProd classification.
@@ -487,6 +666,8 @@ pub(crate) fn verify_spec_decls(
         }
         general_specs.insert(name.clone(), *spec);
     }
+
+    let canonical: Vec<String> = verified.keys().cloned().collect();
 
     // Pass 2: build call graph among general `spec fn`s, check callees, compute SCCs & topological order.
     let mut body_callees: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -654,6 +835,17 @@ pub(crate) fn verify_spec_decls(
             continue;
         }
 
+        // The specs that this SCC can use: the canonical ones, and the verified ones that it reaches.
+        // All of them were verified before it, so the SCC cannot use itself as a fact.
+        let used: BTreeSet<&String> = comp.iter().filter_map(|n| reach.get(n)).flatten().collect();
+        let prior: std::sync::Arc<BTreeMap<String, SpecKind>> = std::sync::Arc::new(
+            canonical
+                .iter()
+                .chain(used.into_iter().filter(|n| !comp.contains(*n)))
+                .filter_map(|n| verified.get(n).map(|k| (n.clone(), k.clone())))
+                .collect(),
+        );
+
         // Lift headers (`requires`, `ensures`, `decreases`) using ONLY previously verified specs.
         struct LiftedHeader {
             name: String,
@@ -674,7 +866,7 @@ pub(crate) fn verify_spec_decls(
             for p in &spec.params {
                 params.push((p.name.clone(), spec_param_kind(p).unwrap()));
             }
-            let mut hctx = make_base_ctx(&spec.params, &verified, BTreeMap::new(), consts, &empty_theorems);
+            let mut hctx = make_base_ctx(&spec.params, &prior, BTreeMap::new(), consts, &empty_theorems);
             hctx.fn_ret_int_ty = Some(ret_ty);
             hctx.in_contract = true;
 
@@ -696,17 +888,15 @@ pub(crate) fn verify_spec_decls(
             // Verify `requires` well-formedness (any spec fn calls inside `requires`).
             match build_requires_spec_wf_goal(&hctx, &spec.requires, &req_formulas) {
                 Ok(Some(wf_goal)) => {
-                    if let Err(msg) = prove_vc_maybe_traced(
-                        &hctx.domain_axioms,
-                        &wf_goal,
-                        &hctx.arr_bounds,
-                        &verified,
-                        opts,
-                        "spec",
-                        name,
-                        "spec_requires",
-                        out_traces,
-                    ) {
+                    if let Err(SpecFailure::Goal(msg)) = pass.need(SpecJob {
+                        spec,
+                        what: "spec_requires",
+                        hyps: hctx.domain_axioms.clone(),
+                        goal: Some(wf_goal),
+                        n_axioms: 0,
+                        arr_bounds: hctx.arr_bounds.clone(),
+                        specs: prior.clone(),
+                    }) {
                         diags.push(Diag::error(
                             "F401",
                             spec.name_span,
@@ -725,17 +915,18 @@ pub(crate) fn verify_spec_decls(
             }
 
             // Check `requires` satisfiability.
-            if let Err(d) = check_item_requires_sat(
-                "spec fn",
-                name,
-                spec.name_span,
-                &spec.requires,
-                &hctx.domain_axioms,
-                &req_formulas,
-                &hctx.arr_bounds,
-                warnings,
-            ) {
-                diags.push(d);
+            let mut req_hyps = hctx.domain_axioms.clone();
+            req_hyps.extend(req_formulas.iter().cloned());
+            if let Err(SpecFailure::Requires(d)) = pass.need(SpecJob {
+                spec,
+                what: "requires_sat",
+                hyps: req_hyps,
+                goal: None,
+                n_axioms: hctx.domain_axioms.len(),
+                arr_bounds: hctx.arr_bounds.clone(),
+                specs: prior.clone(),
+            }) {
+                diags.push(*d);
                 scc_ok = false;
                 break;
             }
@@ -787,7 +978,7 @@ pub(crate) fn verify_spec_decls(
         }
 
         // Build context map with stubs for current SCC (only needed if recursive, so intra-SCC calls lift to Uninterp).
-        let mut scc_specs = verified.clone();
+        let mut scc_specs = (*prior).clone();
         if is_recursive {
             for (name, hdr) in &headers {
                 scc_specs.insert(
@@ -944,17 +1135,15 @@ pub(crate) fn verify_spec_decls(
                 let mut term_hyps = hdr.domain_axioms.clone();
                 term_hyps.extend(hdr.requires.iter().cloned());
                 let term_goal = Formula::and(term_goals);
-                if let Err(msg) = prove_vc_maybe_traced(
-                    &term_hyps,
-                    &term_goal,
-                    &hdr.arr_bounds,
-                    &verified,
-                    opts,
-                    "spec",
-                    name,
-                    "spec_termination",
-                    out_traces,
-                ) {
+                if let Err(SpecFailure::Goal(msg)) = pass.need(SpecJob {
+                    spec,
+                    what: "spec_termination",
+                    hyps: term_hyps,
+                    goal: Some(term_goal),
+                    n_axioms: 0,
+                    arr_bounds: hdr.arr_bounds.clone(),
+                    specs: prior.clone(),
+                }) {
                     diags.push(Diag::error(
                         "F401",
                         dec_expr.span,
@@ -1029,17 +1218,15 @@ pub(crate) fn verify_spec_decls(
                     ));
                 }
 
-                if let Err(msg) = prove_vc_maybe_traced(
-                    &safety_hyps,
-                    &safety_goal,
-                    &hdr.arr_bounds,
-                    &verified,
-                    opts,
-                    "spec",
-                    name,
-                    "spec_safety",
-                    out_traces,
-                ) {
+                if let Err(SpecFailure::Goal(msg)) = pass.need(SpecJob {
+                    spec,
+                    what: "spec_safety",
+                    hyps: safety_hyps,
+                    goal: Some(safety_goal),
+                    n_axioms: 0,
+                    arr_bounds: hdr.arr_bounds.clone(),
+                    specs: prior.clone(),
+                }) {
                     diags.push(Diag::error(
                         "F401",
                         spec.name_span,

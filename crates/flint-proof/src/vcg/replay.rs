@@ -7,7 +7,7 @@ use flint_core::{Diag, Span};
 use flint_syntax::*;
 use std::collections::BTreeSet;
 
-pub(super) fn proof_steps_contain_sorry(steps: &[ProofStep]) -> bool {
+pub(crate) fn proof_steps_contain_sorry(steps: &[ProofStep]) -> bool {
     for s in steps {
         match s {
             ProofStep::Sorry(_) => return true,

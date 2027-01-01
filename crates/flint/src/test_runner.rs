@@ -415,7 +415,7 @@ pub(crate) fn cmd_test(args: &[String]) -> i32 {
         return 0;
     }
 
-    match verify_program(&prog, None) {
+    match verify_program(&prog, crate::cache_dir_for(opts.file, false).as_deref()) {
         Ok(r) => {
             let mono_cov_diags = flint_proof::verify_compiled_generic_coverage(&prog, &r, &checked.fn_origins);
             if !mono_cov_diags.is_empty() {

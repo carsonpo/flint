@@ -232,6 +232,29 @@ fn never(x: u64) -> u64
 
 If the conditions are too difficult to examine, you get the warning `W401`. Then call the function from a test to make sure that a call is possible.
 
+## Work on one proof
+
+Flint keeps each proof that passes in `.flint/`. If you change a function or a theorem, Flint proves it again. It also proves again the items that use something you changed:
+
+| You change | Flint proves again |
+|---|---|
+| The code or the proof of a function | That function |
+| The `requires` or `ensures` of a function or theorem | That item, and each item that uses it |
+| A `spec fn`, a type or a constant | Each item that uses it, also through other items |
+| A comment, or the position of an item | Nothing |
+
+An example with 784 proofs took 12 seconds the first time and 0.4 seconds the second time. After a change to one lemma, it took less than 1 second.
+
+To prove only one item, give its name. Write a method as `Type::name`. You can use `--fn` more than one time:
+
+```bash
+flint explain --proof --fn find find.fl
+```
+
+Flint then accepts the conditions of the other items, and tells you how many it did not prove. Thus, the result is not a proof of the file. To get one, run the command again without `--fn`.
+
+The output shows the time of each proof, and a list of the slowest ones. To prove all items again, add `--no-cache`.
+
 ## Examine a proof with a second program
 
 The compiler can write each step of its proofs to a file. A [second program](VERIFIED.md#can-you-trust-the-prover) does the steps again, and makes the questions from your source:
@@ -240,6 +263,8 @@ The compiler can write each step of its proofs to a file. A [second program](VER
 flint explain --proof --emit-proof-trace find.json find.fl
 flint check-proof find.json --source find.fl
 ```
+
+Flint does not use its cache when it writes this file.
 
 If the second program cannot make a question, it stops with `source-binding FAIL`. This does not mean that the code is wrong.
 

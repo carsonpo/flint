@@ -165,7 +165,8 @@ Refer to [Find slow code](TOOLING.md).
 | `flint explain --asm --fn name file.fl` | The machine code of one function. |
 | `flint explain --assumptions file.fl` | The number of proven, guarded and unsafe accesses. |
 | `flint explain --bounds file.fl [fn]` | The line of each guarded access. |
-| `flint explain --proof file.fl` | The result of each proof. |
+| `flint explain --proof file.fl` | The result and the time of each proof. |
+| `flint explain --proof --fn name file.fl` | The same for one function or theorem. Refer to [Work on one proof](VERIFICATION.md#work-on-one-proof). |
 | `flint explain --proof --emit-proof-trace out.json file.fl` | A file with each step of the proofs. |
 | `flint check-proof out.json --source file.fl` | Does the steps again with a [second program](VERIFIED.md#can-you-trust-the-prover). |
 
@@ -175,7 +176,7 @@ Refer to [Find slow code](TOOLING.md).
 |---|---|
 | `--cfg <name>` | Set a flag for `@cfg(name)`. |
 | `--strict-termination` | Reject a proven function that calls a function without a proof. For `check`, `build`, `explain --proof` and `check-proof`. |
-| `--no-cache` | Ignore the cache in `.flint/`. `test` does not take this flag. |
+| `--no-cache` | Ignore the cache in `.flint/`. `test` does not take this flag, and it uses the cache only for proofs. |
 | `--json` | Print errors as one JSON array (`check` only). |
 | `--error-format=json` | Print one JSON object for each error. |
 

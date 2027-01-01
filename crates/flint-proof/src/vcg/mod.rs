@@ -35,7 +35,7 @@ pub use boundaries::{
 };
 pub(crate) use consts::{ConstVal, eval_program_consts};
 pub(crate) use generic::monomorphize_verified_generics;
-pub(crate) use spec::verify_spec_decls;
+pub(crate) use spec::{SpecRun, verify_spec_decls};
 pub(crate) use types::{SpecKind, summarize_fn_contracts};
 pub use types::{
     ParamKind, VcObligation, VcgContext, VerifiedTheorem, format_fn_signature,
@@ -44,7 +44,8 @@ pub use types::{
 
 use self::boundaries::{reject_nested_or_unsupported_calls, reject_shadowed_callee_calls};
 use self::desugar::{alpha_rename_fn_body, desugar_nested_pure_calls};
-use self::replay::{first_sorry_span, proof_steps_contain_sorry};
+pub(crate) use self::replay::proof_steps_contain_sorry;
+use self::replay::first_sorry_span;
 use self::simd::{SIMD_U8_LANES_SYM, block_uses_portable_u8xn};
 use self::spec::{augment_hyps_with_recursive_spec_axioms, build_requires_spec_wf_goal};
 use self::types::{
@@ -379,6 +380,16 @@ fn prove_vc_with_witnesses_maybe_traced(
     res
 }
 
+/// The `W401` warning of an item, at its `requires` clauses. The proof cache keeps only the message.
+pub(crate) fn requires_warning(message: String, fallback_span: Span, req_exprs: &[Expr]) -> Diag {
+    let primary_span = req_exprs.first().map(|e| e.span).unwrap_or(fallback_span);
+    let mut w = Diag::warning("W401", primary_span, message);
+    for extra in req_exprs.iter().skip(1) {
+        w = w.with_secondary_label(extra.span, "additional `requires` clause");
+    }
+    w
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_item_requires_sat(
     kind: &str,
@@ -413,16 +424,13 @@ fn check_item_requires_sat(
             Err(d)
         }
         ReqSatResult::Unknown(reason) => {
-            let mut w = Diag::warning(
-                "W401",
-                primary_span,
+            let w = requires_warning(
                 format!(
                     "satisfiability of `requires` in {kind} `{display_name}` could not be confirmed: {reason}"
                 ),
+                fallback_span,
+                req_exprs,
             );
-            for extra in req_exprs.iter().skip(1) {
-                w = w.with_secondary_label(extra.span, "additional `requires` clause");
-            }
             warnings.push(w);
             Ok(())
         }
@@ -974,6 +982,7 @@ pub(crate) fn verify_theorem(
         sorry_count,
         content_hash,
         cache_hit: false,
+            time: std::time::Duration::ZERO,
         obligations,
     };
 
@@ -1467,6 +1476,7 @@ pub(crate) fn verify_fn_vcg(
         sorry_count,
         content_hash,
         cache_hit: false,
+            time: std::time::Duration::ZERO,
         obligations,
     })
 }
