@@ -337,6 +337,8 @@ Flint does not use its cache when it writes this file.
 
 If the second program cannot make a question, it stops with `source-binding FAIL`. This does not mean that the code is wrong.
 
+In an error message and in the file, `__m0$q$find` is the item `find` of the first file that has a name (`use "find.fl" as search`).
+
 The second program does not accept `sorry`. To examine the other proofs before you remove each `sorry`, add `--allow-sorry` to the two commands. The result then starts with a list of the gaps:
 
 ```text

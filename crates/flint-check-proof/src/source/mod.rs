@@ -16,6 +16,7 @@ mod dups;
 mod generic;
 mod lex;
 mod lift;
+mod modules;
 mod parse;
 mod parse_decl;
 mod replay;
@@ -78,27 +79,6 @@ fn match_vcs_1to1(expected: &[ExpectedVc], trace_vcs: &[&VerifiedVc]) -> Result<
 /// obligation parsed from `<file.fl>` with exact matching `arr_bounds`, `hyps`, and `goal`.
 /// Fails closed (`fn <name>: NOT SOURCE-BOUND`, nonzero exit) on any `fn` VC outside the
 /// independent VCG subset unless `allow_unbound_fn` is explicitly `true`.
-fn extract_top_level_uses(src: &str) -> Result<Vec<String>, String> {
-    let toks = lex::lex(src)?;
-    let (mut i, mut depth, mut out) = (0usize, 0usize, Vec::new());
-    while i < toks.len() {
-        match &toks[i] {
-            lex::Tok::LBrace => depth += 1,
-            lex::Tok::RBrace => depth = depth.saturating_sub(1),
-            lex::Tok::Ident(k) if depth == 0 && k == "use" => {
-                if let Some(lex::Tok::Str(path)) = toks.get(i + 1) {
-                    out.push(path.clone());
-                    i += 2;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    Ok(out)
-}
-
 fn discover_std_dir(entry: &Path) -> Option<PathBuf> {
     if let Ok(env_p) = std::env::var("FLINT_STD") {
         let p = PathBuf::from(env_p);
@@ -172,30 +152,6 @@ fn resolve_import_path(
     Ok(importer_dir.join(spec))
 }
 
-fn load_imports_dfs(
-    file_path: &Path,
-    src: &str,
-    std_root: Option<&Path>,
-    packages: &BTreeMap<String, PathBuf>,
-    visited: &mut BTreeSet<PathBuf>,
-    out: &mut String,
-) -> Result<(), String> {
-    let canon = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
-    if !visited.insert(canon.clone()) {
-        return Ok(());
-    }
-    let dir = canon.parent().unwrap_or_else(|| Path::new("."));
-    for spec in extract_top_level_uses(src)? {
-        let target = resolve_import_path(&spec, dir, std_root, packages)?;
-        let dep_src = std::fs::read_to_string(&target)
-            .map_err(|e| format!("source-binding FAIL: failed to load import `{spec}` (`{}`): {e}", target.display()))?;
-        load_imports_dfs(&target, &dep_src, std_root, packages, visited, out)?;
-    }
-    if !out.is_empty() { out.push('\n'); }
-    out.push_str(src);
-    Ok(())
-}
-
 pub(crate) fn verify_against_source_file(
     entry_path: &Path,
     entry_src: &str,
@@ -207,10 +163,10 @@ pub(crate) fn verify_against_source_file(
     let canon = std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
     let std_root = discover_std_dir(&canon);
     let packages = discover_packages(&canon);
-    let mut visited = BTreeSet::new();
-    let mut combined = String::new();
-    load_imports_dfs(&canon, entry_src, std_root.as_deref(), &packages, &mut visited, &mut combined)?;
-    verify_against_source(&combined, verified_vcs, allow_unbound_fn, strict_termination, allow_sorry)
+    let resolve = |spec: &str, dir: &Path| resolve_import_path(spec, dir, std_root.as_deref(), &packages);
+    let mut loaded = modules::Loaded::default();
+    modules::load(&canon, entry_src, None, &resolve, &mut loaded)?;
+    verify_against_source(&loaded.text, verified_vcs, allow_unbound_fn, strict_termination, allow_sorry)
 }
 
 pub(crate) fn verify_against_source(

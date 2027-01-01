@@ -109,9 +109,30 @@ fn parse_byte_char(b: &[u8], i: &mut usize) -> Result<u8, String> {
 }
 
 pub(super) fn lex_with_lines(src: &str) -> Result<Vec<LexItem>, String> {
+    lex_all(src, &mut Vec::new())
+}
+
+/// The tokens with no `Eof`, and the bytes of `src` that each one has.
+pub(super) fn lex_with_spans(src: &str) -> Result<(Vec<Tok>, Vec<(usize, usize)>), String> {
+    let mut spans = Vec::new();
+    let toks = lex_all(src, &mut spans)?;
+    let toks: Vec<Tok> = toks.into_iter().map(|t| t.tok).filter(|t| *t != Tok::Eof).collect();
+    if toks.len() != spans.len() {
+        return Err("source-binding FAIL: a token has no position".into());
+    }
+    Ok((toks, spans))
+}
+
+fn lex_all(src: &str, spans: &mut Vec<(usize, usize)>) -> Result<Vec<LexItem>, String> {
     let b = src.as_bytes();
     let (mut i, mut line, mut out) = (0usize, 1usize, Vec::new());
+    // Each turn of the loop makes one token, or none.
+    let mut from = 0;
     while i < b.len() {
+        if out.len() > spans.len() {
+            spans.push((from, i));
+        }
+        from = i;
         let c = b[i];
         if c == b'\n' {
             line += 1;
@@ -323,7 +344,8 @@ pub(super) fn lex_with_lines(src: &str) -> Result<Vec<LexItem>, String> {
         // Identifiers
         if c.is_ascii_alphabetic() || c == b'_' {
             let st = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            // No source has `$` in a name (`modules::load` makes sure): it is only in full names.
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
                 i += 1;
             }
             out.push(LexItem { tok: Tok::Ident(src[st..i].to_string()), line });
@@ -378,6 +400,9 @@ pub(super) fn lex_with_lines(src: &str) -> Result<Vec<LexItem>, String> {
             }
         };
         out.push(LexItem { tok, line });
+    }
+    if out.len() > spans.len() {
+        spans.push((from, i));
     }
     out.push(LexItem { tok: Tok::Eof, line });
     Ok(out)

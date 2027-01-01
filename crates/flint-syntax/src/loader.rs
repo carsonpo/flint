@@ -1312,6 +1312,9 @@ fn rewrite_module_items(
                 Item::Const(c) => {
                     local_values.insert(c.name.clone());
                 }
+                Item::Theorem(t) => {
+                    local_values.insert(t.name.clone());
+                }
                 _ => {}
             }
         }
@@ -1381,6 +1384,7 @@ fn rewrite_module_items(
                 for ens in &mut t.ensures {
                     rw.rewrite_expr(ens, &bound);
                 }
+                rw.rewrite_proof(&mut t.proof, &bound);
             }
             Item::Impl(imp) => {
                 imp.type_name = rw.rewrite_type_name(&imp.type_name);
@@ -1488,7 +1492,63 @@ impl<'a> ModRewriter<'a> {
         if let Some(dec) = &mut f.decreases {
             self.rewrite_expr(dec, &bound);
         }
+        if let Some(steps) = &mut f.proof {
+            self.rewrite_proof(steps, &bound);
+        }
         self.rewrite_block(&mut f.body, &mut bound);
+    }
+
+    /// The name of a lemma, or of the spec function after `reveal`.
+    fn rewrite_lemma_name(&self, name: &mut String) {
+        let (reveal, item) = match name.strip_prefix(REVEAL_PREFIX) {
+            Some(item) => (REVEAL_PREFIX, item),
+            None => ("", name.as_str()),
+        };
+        let new = match item.split_once("::") {
+            Some((head, rest)) => match self.alias_map.get(head) {
+                Some(prefix) => qualify_name(prefix.as_deref(), rest),
+                None => return,
+            },
+            None if self.local_values.contains(item) => qualify_name(self.self_prefix, item),
+            None => return,
+        };
+        *name = format!("{reveal}{new}");
+    }
+
+    fn rewrite_proof(&self, steps: &mut [ProofStep], outer_bound: &BTreeSet<String>) {
+        let mut bound = outer_bound.clone();
+        for step in steps {
+            match step {
+                ProofStep::Assert { pred, witnesses, .. } => {
+                    self.rewrite_expr(pred, &bound);
+                    for w in witnesses {
+                        self.rewrite_expr(w, &bound);
+                    }
+                }
+                ProofStep::Witness { expr, .. } => self.rewrite_expr(expr, &bound),
+                ProofStep::UseLemma { name, args, .. } => {
+                    self.rewrite_lemma_name(name);
+                    for a in args {
+                        self.rewrite_expr(a, &bound);
+                    }
+                }
+                ProofStep::ByCases { cond, then_steps, else_steps, .. } => {
+                    self.rewrite_expr(cond, &bound);
+                    self.rewrite_proof(then_steps, &bound);
+                    if let Some(e) = else_steps {
+                        self.rewrite_proof(e, &bound);
+                    }
+                }
+                ProofStep::Induction { base_steps, step_steps, .. } => {
+                    self.rewrite_proof(base_steps, &bound);
+                    self.rewrite_proof(step_steps, &bound);
+                }
+                ProofStep::Intro { var, .. } => {
+                    bound.insert(var.clone());
+                }
+                ProofStep::Tactic(..) | ProofStep::Sorry(_) => {}
+            }
+        }
     }
 
     fn rewrite_block(&self, blk: &mut Block, outer_bound: &mut BTreeSet<String>) {
@@ -1574,7 +1634,8 @@ impl<'a> ModRewriter<'a> {
                         self.rewrite_expr(w, &bound);
                     }
                 }
-                Stmt::UseLemma { args, .. } => {
+                Stmt::UseLemma { name, args, .. } => {
+                    self.rewrite_lemma_name(name);
                     for a in args {
                         self.rewrite_expr(a, &bound);
                     }

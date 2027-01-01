@@ -919,7 +919,18 @@ impl Parser {
     fn at_reveal(&self) -> bool {
         matches!(self.peek_kind(), TokenKind::Ident(w) if w == "reveal")
             && self.tokens.get(self.pos + 1).is_some_and(|t| matches!(t.kind, TokenKind::Ident(_)))
-            && self.tokens.get(self.pos + 2).is_some_and(|t| t.kind == TokenKind::LParen)
+            && self.tokens.get(self.pos + 2).is_some_and(|t| {
+                matches!(t.kind, TokenKind::LParen | TokenKind::ColonColon)
+            })
+    }
+
+    /// `name`, or `alias::name` for an item of a file that has a name (`use ".." as alias`).
+    fn expect_item_name(&mut self, what: &str) -> Result<String, Diag> {
+        let (mut name, _) = self.expect_ident(what)?;
+        if self.eat(&TokenKind::ColonColon) {
+            name = format!("{name}::{}", self.expect_ident(what)?.0);
+        }
+        Ok(name)
     }
 
     fn parse_theorem(&mut self) -> Result<TheoremDecl, Diag> {
@@ -989,7 +1000,7 @@ impl Parser {
             }
             TokenKind::Ident(_) if self.at_reveal() => {
                 let start = self.advance().span;
-                let (name, _) = self.expect_ident("spec function name")?;
+                let name = self.expect_item_name("spec function name")?;
                 let (call_args, end) = self.parse_call_args()?;
                 let args = call_args.into_iter().map(|a| a.expr).collect();
                 let name = format!("{REVEAL_PREFIX}{name}");
@@ -997,7 +1008,7 @@ impl Parser {
             }
             TokenKind::UseLemma => {
                 let start = self.advance().span;
-                let (name, _) = self.expect_ident("lemma name")?;
+                let name = self.expect_item_name("lemma name")?;
                 let (call_args, end) = self.parse_call_args()?;
                 let args = call_args.into_iter().map(|a| a.expr).collect();
                 Ok(ProofStep::UseLemma { name, args, span: start.merge(end) })
@@ -1352,7 +1363,7 @@ impl Parser {
                 TokenKind::UseLemma => stmts.push(self.parse_use_lemma()?),
                 TokenKind::Ident(_) if self.at_reveal() => {
                     let start = self.advance().span;
-                    let (name, _) = self.expect_ident("spec function name")?;
+                    let name = self.expect_item_name("spec function name")?;
                     let (call_args, end) = self.parse_call_args()?;
                     self.eat(&TokenKind::Semi);
                     let args = call_args.into_iter().map(|a| a.expr).collect();
@@ -1729,7 +1740,7 @@ impl Parser {
 
     fn parse_use_lemma(&mut self) -> Result<Stmt, Diag> {
         let start = self.expect(&TokenKind::UseLemma, "`use_lemma`")?.span;
-        let (name, _) = self.expect_ident("lemma name")?;
+        let name = self.expect_item_name("lemma name")?;
         let (call_args, end) = self.parse_call_args()?;
         self.eat(&TokenKind::Semi);
         let args = call_args.into_iter().map(|a| a.expr).collect();

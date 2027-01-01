@@ -331,7 +331,8 @@ pub(super) fn unify_raw(
             _ => false,
         },
         RawTy::Buf(p_in) => match concrete {
-            RawTy::Buf(c_in) => unify_raw(p_in, c_in, tparams, subst),
+            // The type of a `Buf` field of a struct is kept as a slice. This only finds `T`.
+            RawTy::Buf(c_in) | RawTy::Slice(c_in) => unify_raw(p_in, c_in, tparams, subst),
             _ => false,
         },
         RawTy::Array(pn, p_in) => match concrete {

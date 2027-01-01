@@ -399,6 +399,8 @@ test "imports" {
 | `"./util.fl"` | A file relative to this file. |
 | `"pkg:tokenizer/bpe.fl"` | A file in a package from `flint.toml`. |
 
+In a proof, write the alias before a lemma also: `use_lemma hash::name(x)` or `reveal hash::name(x)`.
+
 You can write `pub` before `fn`, `struct` or `const` to show that other files can use the item. Flint 0.1 does not hide items without `pub`.
 
 `flint.toml` gives the location of each package:
