@@ -1875,6 +1875,26 @@ fn is_len_mutating_builtin_method(method: &str) -> bool {
     )
 }
 
+/// `expr` starts at a SIMD built-in such as `u8xN::load(..)`. A SIMD value holds no buffer, its
+/// built-in methods give only SIMD values and scalars, and `impl` accepts only structs and enums.
+/// Thus a method call on it cannot be a user method of the same name, such as `Tally::add`.
+fn is_simd_value(expr: &Expr, fns: &BTreeMap<String, FnSig>) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, .. } => {
+            !fns.contains_key(callee)
+                && callee.split_once("::").is_some_and(|(ty, _)| {
+                    matches!(
+                        ty,
+                        "u8x16" | "u8x32" | "u8x64" | "u8xN" | "i16x8" | "f32x4" | "f32x8"
+                            | "f32x16" | "f32xN" | "f64x2" | "f64x4" | "f64x8" | "f64xN"
+                    )
+                })
+        }
+        ExprKind::MethodCall { receiver, .. } => is_simd_value(receiver, fns),
+        _ => false,
+    }
+}
+
 struct BufLenScan {
     direct: bool,
     callees: BTreeSet<String>,
@@ -2007,8 +2027,8 @@ fn scan_expr_buf_len(
         }
         ExprKind::MethodCall { receiver, method, args, .. } => {
             scan_expr_buf_len(receiver, inout_buf_params, fields_with_buf_len, fns, out);
-            let mut touches_inout = expr_root_var(receiver)
-                .is_none_or(|r| inout_buf_params.contains(&r));
+            let mut touches_inout = !is_simd_value(receiver, fns)
+                && expr_root_var(receiver).is_none_or(|r| inout_buf_params.contains(&r));
             for a in args {
                 scan_expr_buf_len(&a.expr, inout_buf_params, fields_with_buf_len, fns, out);
                 if a.mode == ArgMode::Inout

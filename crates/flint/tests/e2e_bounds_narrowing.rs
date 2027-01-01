@@ -656,3 +656,77 @@ fn bad(buf: Slice<u8>, a: i64, b: i64) -> u8 {
         "F301",
     );
 }
+
+/// A user method named `add` that grows a buffer must not count against `u8x16` `.add(..)`.
+/// Before, any program with such a method could not import `std/image/png.fl`.
+#[test]
+fn user_method_name_does_not_affect_simd_chain_in_inout_callee() {
+    const TALLY: &str = r#"
+linear struct Tally {
+  rows: Buf<u8>,
+}
+
+impl Tally {
+  fn add(inout self, v: u8) with { Alloc } {
+    self.rows.push(v)
+  }
+
+  fn cut(inout self) with { Alloc } {
+    self.rows.clear()
+  }
+}
+"#;
+    let good = format!(
+        "{TALLY}{}",
+        r#"
+@noinline
+fn double_first(inout out: Buf<u8>) {
+  if out.len >= 16 {
+    u8x16::load(out, 0).add(u8x16::load(out, 0)).store(out, 0)
+  }
+}
+
+fn walk(inout out: Buf<u8>, h: usize) -> u8 {
+  let n = out.len
+  let mut y: usize = 0
+  let mut last: u8 = 0
+  while y < h {
+    if y < n {
+      last = out[y]
+    }
+    double_first(inout out)
+    y = y + 1
+  }
+  last
+}
+"#
+    );
+    let prog = parse(&good).expect("parse");
+    check(&prog).unwrap_or_else(|e| panic!("expected acceptance, got: {e:?}"));
+
+    // False twin: the callee does call a user method that changes the length.
+    let bad = format!(
+        "{TALLY}{}",
+        r#"
+@noinline
+fn touch(inout t: Tally) with { Alloc } {
+  t.cut()
+}
+
+fn walk(inout t: Tally, h: usize) -> u8 with { Alloc } {
+  let n = t.rows.len
+  let mut y: usize = 0
+  let mut last: u8 = 0
+  while y < h {
+    if y < n {
+      last = t.rows[y]
+    }
+    touch(inout t)
+    y = y + 1
+  }
+  last
+}
+"#
+    );
+    assert_check_err_code("user method shrinks buffer", &bad, "F301");
+}
