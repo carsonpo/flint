@@ -705,7 +705,7 @@ impl<'a> FnBuilder<'a> {
                         }
                         "unbox" => {
                             if let ExprKind::Var(vn) = &receiver.kind {
-                                self.moved_vars.insert(vn.clone());
+                                self.mark_moved(vn);
                             }
                             return Ok(Some(self.lower_box_load_scalar(receiver, &inner_ty, true)?));
                         }
@@ -715,7 +715,7 @@ impl<'a> FnBuilder<'a> {
                         }
                         "free" => {
                             if let ExprKind::Var(vn) = &receiver.kind {
-                                self.moved_vars.insert(vn.clone());
+                                self.mark_moved(vn);
                             }
                             self.lower_box_free(receiver, &inner_ty)?;
                             return Ok(None);
@@ -957,7 +957,7 @@ impl<'a> FnBuilder<'a> {
                     if let Some(ps) = &param_tys_opt {
                         if ps.first().is_some_and(|(m, _)| *m == ParamMode::Move) {
                             if let ExprKind::Var(vn) = &receiver.kind {
-                                self.moved_vars.insert(vn.clone());
+                                self.mark_moved(vn);
                             }
                         }
                     }
@@ -1031,7 +1031,7 @@ impl<'a> FnBuilder<'a> {
                         let rty = self.infer_expr_ty(receiver);
                         if matches!(rty, Ty::AtomicU32 | Ty::AtomicU64 | Ty::AtomicBool) {
                             if let ExprKind::Var(vn) = &receiver.kind {
-                                self.moved_vars.insert(vn.clone());
+                                self.mark_moved(vn);
                             }
                             let ptr = self.lower_expr_scalar(receiver)?.ok_or("atomic free ptr void")?;
                             self.emit(SsaInst::Free { ptr });
@@ -1345,7 +1345,7 @@ impl<'a> FnBuilder<'a> {
                     // Explicit zero-cost linear-struct destructor boundary (enforced by flint-check).
                     if let Some(a0) = args.first() {
                         if let ExprKind::Var(vn) = &a0.expr.kind {
-                            self.moved_vars.insert(vn.clone());
+                            self.mark_moved(vn);
                         }
                     }
                     Ok(None)
@@ -2107,7 +2107,7 @@ impl<'a> FnBuilder<'a> {
         for (ai, a) in args.iter().enumerate() {
             if a.mode == ArgMode::Move {
                 if let ExprKind::Var(vn) = &a.expr.kind {
-                    self.moved_vars.insert(vn.clone());
+                    self.mark_moved(vn);
                 }
             }
             let pinfo = param_info_opt.as_ref().and_then(|ps| ps.get(ai + arg_off));
@@ -2126,7 +2126,7 @@ impl<'a> FnBuilder<'a> {
         if let (Some(Expr { kind: ExprKind::Var(vn), .. }), Some((ParamMode::Move, _))) =
             (receiver, param_info_opt.as_ref().and_then(|ps| ps.first()))
         {
-            self.moved_vars.insert(vn.clone());
+            self.mark_moved(vn);
         }
         Ok(writebacks)
     }

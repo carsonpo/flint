@@ -1,0 +1,58 @@
+// Each value is dropped one time, also if its variable has the name of a variable that was moved.
+// `close` prints 100 + id, and `drop` prints id.
+linear struct H { id: u64 }
+impl H {
+  fn drop(move self) with { Fs } { Fs.print_u64(self.id) }
+  fn close(move self) -> Result<bool, i32> with { Fs } {
+    Fs.print_u64(100 + self.id)
+    consume(move self)
+    Ok(true)
+  }
+}
+fn open(id: u64) -> Result<H, i32> { Ok(H { id: id }) }
+
+fn arms() with { Fs } {
+  match open(1) { Ok(h0) => { let h = h0; let _ = h.close() }, Err(_) => {} }
+  match open(2) { Ok(h0) => { let h = h0; if h.id == 9 { Fs.print_u64(999) } }, Err(_) => {} }
+}
+fn outer_was_moved(x: u64) -> u64 with { Fs } {
+  let h = H { id: 3 }
+  let _ = h.close()
+  if x == 1 {
+    let h = H { id: 4 }
+    return h.id + 1000
+  }
+  x
+}
+fn same_scope() with { Fs } {
+  let h = H { id: 5 }
+  let _ = h.close()
+  let h = H { id: 6 }
+  let h = h
+  if h.id == 9 { Fs.print_u64(999) }
+}
+fn with_try() -> Result<u64, i32> with { Fs } {
+  let h = open(7)?
+  let _ = h.close()?
+  let h = open(8)?
+  Ok(h.id)
+}
+fn in_loop() with { Fs } {
+  let mut i: u64 = 0
+  while i < 2 {
+    let h = H { id: 20 + i }
+    let _ = h.close()
+    i = i + 1
+  }
+  let h = H { id: 30 }
+  if h.id == 9 { Fs.print_u64(999) }
+}
+
+fn main() -> i32 with { Fs } {
+  arms()
+  let _ = outer_was_moved(1)
+  same_scope()
+  let _ = with_try()
+  in_loop()
+  0
+}

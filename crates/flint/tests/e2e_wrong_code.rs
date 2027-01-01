@@ -77,19 +77,29 @@ fn fma_rounds_one_time() {
     let _ = std::fs::remove_file(main);
 }
 
-#[test]
-fn move_self_drops_one_time() {
-    let want = "1 2 3 4 5 6 7 8 9 11 111 12 10 0";
+/// Build and run the program here and on x86-64, and compare the words that it prints.
+fn prints(file: &str, want: &str) {
     let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let exe = std::env::temp_dir().join(format!("flint_drops_{}", std::process::id()));
-    let out = flint(&["build", "tests/wrong_code/drops.fl", "-o", exe.to_str().unwrap()]);
+    let path = format!("tests/wrong_code/{file}.fl");
+    let exe = std::env::temp_dir().join(format!("flint_{file}_{}", std::process::id()));
+    let out = flint(&["build", &path, "-o", exe.to_str().unwrap()]);
     assert!(out.status.success(), "{}", text(&out));
     let got = text(&Command::new(&exe).output().unwrap());
     let _ = std::fs::remove_file(&exe);
     assert_eq!(words(&got), want);
-    if let Some(got) = run_on_x86("tests/wrong_code/drops.fl", "drops") {
+    if let Some(got) = run_on_x86(&path, file) {
         assert_eq!(words(&got), want);
     }
+}
+
+#[test]
+fn move_self_drops_one_time() {
+    prints("drops", "1 2 3 4 5 6 7 8 9 11 111 12 10 0");
+}
+
+#[test]
+fn a_variable_with_the_name_of_a_moved_one_is_dropped() {
+    prints("shadowed_drops", "101 2 103 4 105 6 107 8 120 121 30 0");
 }
 
 #[test]

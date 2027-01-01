@@ -356,7 +356,7 @@ impl<'a> FnBuilder<'a> {
         for (ai, a) in args.iter().enumerate() {
             if a.mode == ArgMode::Move {
                 if let ExprKind::Var(vn) = &a.expr.kind {
-                    self.moved_vars.insert(vn.clone());
+                    self.mark_moved(vn);
                 }
             }
             let pty = param_tys.get(ai).cloned().unwrap_or(Ty::U64);

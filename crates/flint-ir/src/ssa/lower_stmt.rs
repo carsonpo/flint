@@ -44,7 +44,7 @@ impl<'a> FnBuilder<'a> {
             let v = self.lower_expr_typed(tail, exp)?;
             if let ExprKind::Var(vn) = &tail.kind {
                 if matches!(self.vars.get(vn), Some(VarLoc::StructPtr(_, _))) {
-                    self.moved_vars.insert(vn.clone());
+                    self.mark_moved(vn);
                 }
             }
             v
@@ -99,7 +99,7 @@ impl<'a> FnBuilder<'a> {
                 self.lower_struct_into(tail, sname, dst_ptr)?;
                 if let ExprKind::Var(vn) = &tail.kind {
                     if matches!(self.vars.get(vn), Some(VarLoc::StructPtr(_, _))) {
-                        self.moved_vars.insert(vn.clone());
+                        self.mark_moved(vn);
                     }
                 }
             }
@@ -200,7 +200,7 @@ impl<'a> FnBuilder<'a> {
                         self.lower_struct_into(tail, &sname, sret_ptr)?;
                     }
                     if let ExprKind::Var(vn) = &tail.kind {
-                        self.moved_vars.insert(vn.clone());
+                        self.mark_moved(vn);
                     }
                     if !self.is_terminated() && has_cleanups {
                         self.emit_cleanups_down_to(0)?;
@@ -221,7 +221,7 @@ impl<'a> FnBuilder<'a> {
                 if let Some(ename) = ename_opt {
                     self.lower_enum_into(tail, &ename, sret_ptr)?;
                     if let ExprKind::Var(vn) = &tail.kind {
-                        self.moved_vars.insert(vn.clone());
+                        self.mark_moved(vn);
                     }
                     if !self.is_terminated() && has_cleanups {
                         self.emit_cleanups_down_to(0)?;
@@ -238,7 +238,7 @@ impl<'a> FnBuilder<'a> {
                     self.emit(SsaInst::SlotLoad { dst: sp, slot: sret_slot, ty: SsaTy::Ptr });
                     self.emit_copy_words(sp, src_hdr, 3);
                     if let ExprKind::Var(vn) = &tail.kind {
-                        self.moved_vars.insert(vn.clone());
+                        self.mark_moved(vn);
                     }
                     if !self.is_terminated() && has_cleanups {
                         self.emit_cleanups_down_to(0)?;
@@ -314,7 +314,7 @@ impl<'a> FnBuilder<'a> {
                     let (_, fexpr) = fields.iter().find(|(n, _)| n == fname).unwrap();
                     if ty_is_linear_checked(self.checked, fty) {
                         if let ExprKind::Var(vn) = &fexpr.kind {
-                            self.moved_vars.insert(vn.clone());
+                            self.mark_moved(vn);
                         }
                     }
                     let dp = self.new_val();
@@ -422,7 +422,7 @@ impl<'a> FnBuilder<'a> {
                 if let Some(sig) = self.checked.fns.get(&mangled) {
                     if sig.params.first().is_some_and(|(m, _, _)| *m == ParamMode::Move) {
                         if let ExprKind::Var(vn) = &receiver.kind {
-                            self.moved_vars.insert(vn.clone());
+                            self.mark_moved(vn);
                         }
                     }
                 }
@@ -1212,7 +1212,7 @@ impl<'a> FnBuilder<'a> {
                 if let Some(sig) = self.checked.fns.get(&mangled) {
                     if sig.params.first().is_some_and(|(m, _, _)| *m == ParamMode::Move) {
                         if let ExprKind::Var(vn) = &receiver.kind {
-                            self.moved_vars.insert(vn.clone());
+                            self.mark_moved(vn);
                         }
                     }
                 }
@@ -1587,7 +1587,7 @@ impl<'a> FnBuilder<'a> {
                         self.emit(SsaInst::SlotStore { slot, val: ptr });
                         self.lower_struct_into(init, sname, ptr)?;
                         if let ExprKind::Var(src_v) = &init.kind {
-                            self.moved_vars.insert(src_v.clone());
+                            self.mark_moved(src_v);
                         }
                         self.vars.insert(name.clone(), VarLoc::StructPtr(sname.clone(), slot));
                         self.register_drop_if_needed(name, sname);
@@ -1601,7 +1601,7 @@ impl<'a> FnBuilder<'a> {
                         self.emit(SsaInst::SlotStore { slot, val: ptr });
                         self.lower_enum_into(init, ename, ptr)?;
                         if let ExprKind::Var(src_v) = &init.kind {
-                            self.moved_vars.insert(src_v.clone());
+                            self.mark_moved(src_v);
                         }
                         self.vars.insert(name.clone(), VarLoc::EnumPtr(ename.clone(), slot));
                         return Ok(());
@@ -1609,7 +1609,7 @@ impl<'a> FnBuilder<'a> {
                     Ty::Buf(elem_ty) => {
                         let hdr = self.lower_buf_hdr_value(init, elem_ty)?;
                         if let ExprKind::Var(src_v) = &init.kind {
-                            self.moved_vars.insert(src_v.clone());
+                            self.mark_moved(src_v);
                         }
                         let slot = self.new_slot(SsaTy::I64);
                         self.emit(SsaInst::SlotStore { slot, val: hdr });
@@ -1619,7 +1619,7 @@ impl<'a> FnBuilder<'a> {
                     Ty::Box(inner_ty) => {
                         let ptr = self.lower_expr_scalar(init)?.ok_or("box init void")?;
                         if let ExprKind::Var(src_v) = &init.kind {
-                            self.moved_vars.insert(src_v.clone());
+                            self.mark_moved(src_v);
                         }
                         let slot = self.new_slot(SsaTy::I64);
                         self.emit(SsaInst::SlotStore { slot, val: ptr });
@@ -2418,7 +2418,7 @@ impl<'a> FnBuilder<'a> {
                                 self.lower_struct_into(e, &sname, sret_ptr)?;
                             }
                             if let ExprKind::Var(vn) = &e.kind {
-                                self.moved_vars.insert(vn.clone());
+                                self.mark_moved(vn);
                             }
                         } else if is_slice {
                             let (p, l) = self.lower_slice_expr(e)?;
@@ -2429,7 +2429,7 @@ impl<'a> FnBuilder<'a> {
                         } else if let Some(ename) = ename_opt {
                             self.lower_enum_into(e, &ename, sret_ptr)?;
                             if let ExprKind::Var(vn) = &e.kind {
-                                self.moved_vars.insert(vn.clone());
+                                self.mark_moved(vn);
                             }
                         } else if is_buf {
                             let ety = match &self.fn_ret_ty {
@@ -2441,7 +2441,7 @@ impl<'a> FnBuilder<'a> {
                             self.emit(SsaInst::SlotLoad { dst: sp, slot: sret_slot, ty: SsaTy::Ptr });
                             self.emit_copy_words(sp, src_hdr, 3);
                             if let ExprKind::Var(vn) = &e.kind {
-                                self.moved_vars.insert(vn.clone());
+                                self.mark_moved(vn);
                             }
                         } else if let Some((elem_ty, arr_len)) = arr_opt {
                             self.lower_array_into(e, &elem_ty, arr_len, sret_ptr)?;

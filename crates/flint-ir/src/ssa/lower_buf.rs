@@ -6,7 +6,8 @@ use super::*;
 pub(super) enum CleanupItem {
     Defer(Block),
     DropVar {
-        var_name: String,
+        /// The slot of the variable, which holds the pointer to the struct.
+        slot: SlotId,
         drop_fn: String,
     },
     JoinScope {
@@ -45,7 +46,9 @@ pub(super) struct FnBuilder<'a> {
     pub(super) terminated: BTreeSet<BlockId>,
     pub(super) loop_stack: Vec<(Option<String>, BlockId, BlockId, usize)>, // (label, cont_bb, break_bb, scope_depth)
     pub(super) scope_stack: Vec<ScopeFrame>,
-    pub(super) moved_vars: BTreeSet<String>,
+    /// The slots of the struct variables that were moved. A name is not enough: an inner variable
+    /// can have the name of an outer one.
+    pub(super) moved_vars: BTreeSet<SlotId>,
     pub(super) sret_slot: Option<SretSlotInfo>, // (slot, struct_name, is_slice, enum_name, is_buf)
     pub(super) sret_is_c_layout: bool,
     pub(super) next_val: u32,
@@ -990,7 +993,7 @@ impl<'a> FnBuilder<'a> {
             "push" => {
                 if args[0].mode == ArgMode::Move || ty_is_linear_checked(self.checked, elem_ty) {
                     if let ExprKind::Var(vn) = &args[0].expr.kind {
-                        self.moved_vars.insert(vn.clone());
+                        self.mark_moved(vn);
                     }
                 }
                 if matches!(elem_ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Buf(_) | Ty::I128 | Ty::U128) {
@@ -1959,18 +1962,16 @@ impl<'a> FnBuilder<'a> {
                     CleanupItem::Defer(blk) => {
                         let _ = self.lower_block(&blk)?;
                     }
-                    CleanupItem::DropVar { var_name, drop_fn } => {
-                        if !self.moved_vars.contains(&var_name) {
-                            if let Some(VarLoc::StructPtr(_, slot)) = self.vars.get(&var_name).cloned() {
-                                let ptr = self.new_val();
-                                self.emit(SsaInst::SlotLoad { dst: ptr, slot, ty: SsaTy::Ptr });
-                                self.emit(SsaInst::Call {
-                                    dst: None,
-                                    callee: drop_fn,
-                                    args: vec![ptr],
-                                    ret_ty: SsaTy::Void,
-                                });
-                            }
+                    CleanupItem::DropVar { slot, drop_fn } => {
+                        if !self.moved_vars.contains(&slot) {
+                            let ptr = self.new_val();
+                            self.emit(SsaInst::SlotLoad { dst: ptr, slot, ty: SsaTy::Ptr });
+                            self.emit(SsaInst::Call {
+                                dst: None,
+                                callee: drop_fn,
+                                args: vec![ptr],
+                                ret_ty: SsaTy::Void,
+                            });
                         }
                     }
                 }
@@ -1981,11 +1982,19 @@ impl<'a> FnBuilder<'a> {
 
     pub(super) fn register_drop_if_needed(&mut self, var_name: &str, struct_name: &str) {
         let drop_fn = flint_core::mangle_method_name(struct_name, "drop");
-        if self.fn_sigs.contains_key(&drop_fn) {
-            self.push_cleanup(CleanupItem::DropVar {
-                var_name: var_name.to_string(),
-                drop_fn,
-            });
+        if let (true, Some(VarLoc::StructPtr(_, slot))) =
+            (self.fn_sigs.contains_key(&drop_fn), self.vars.get(var_name))
+        {
+            let slot = *slot;
+            self.push_cleanup(CleanupItem::DropVar { slot, drop_fn });
+        }
+    }
+
+    /// The value of `name`, as it is visible here, has a new owner. It is not dropped at the end of
+    /// its scope.
+    pub(super) fn mark_moved(&mut self, name: &str) {
+        if let Some(VarLoc::StructPtr(_, slot)) = self.vars.get(name) {
+            self.moved_vars.insert(*slot);
         }
     }
 

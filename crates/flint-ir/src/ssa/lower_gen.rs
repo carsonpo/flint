@@ -450,7 +450,7 @@ impl<'a> FnBuilder<'a> {
                 for (pexpr, pty) in payloads.iter().zip(ptys.iter()) {
                     if let ExprKind::Var(vn) = &pexpr.kind {
                         if ty_is_linear_checked(self.checked, pty) {
-                            self.moved_vars.insert(vn.clone());
+                            self.mark_moved(vn);
                         }
                     }
                     let dp = self.new_val();
@@ -531,7 +531,7 @@ impl<'a> FnBuilder<'a> {
                         for (a, pty) in args.iter().zip(ptys.iter()) {
                             if a.mode == ArgMode::Move || ty_is_linear_checked(self.checked, pty) {
                                 if let ExprKind::Var(vn) = &a.expr.kind {
-                                    self.moved_vars.insert(vn.clone());
+                                    self.mark_moved(vn);
                                 }
                             }
                             let dp = self.new_val();
@@ -666,7 +666,7 @@ impl<'a> FnBuilder<'a> {
                 self.lower_enum_into(tail, ename, dst_ptr)?;
                 if let ExprKind::Var(vn) = &tail.kind {
                     if matches!(self.vars.get(vn), Some(VarLoc::EnumPtr(_, _))) {
-                        self.moved_vars.insert(vn.clone());
+                        self.mark_moved(vn);
                     }
                 }
             }
@@ -757,7 +757,7 @@ impl<'a> FnBuilder<'a> {
         self.emit(SsaInst::SlotStore { slot: ptr_slot, val: ptr });
         if ty_is_linear_checked(self.checked, inner_ty) {
             if let ExprKind::Var(vn) = &val_expr.kind {
-                self.moved_vars.insert(vn.clone());
+                self.mark_moved(vn);
             }
         }
         self.store_expr_into_mem(val_expr, inner_ty, ptr, 0)?;
@@ -785,7 +785,7 @@ impl<'a> FnBuilder<'a> {
                 ret_ty: SsaTy::Void,
             });
             if let ExprKind::Var(vn) = &val_expr.kind {
-                self.moved_vars.insert(vn.clone());
+                self.mark_moved(vn);
             }
         }
         let p2 = self.new_val();
@@ -861,7 +861,7 @@ impl<'a> FnBuilder<'a> {
         self.emit(SsaInst::SlotStore { slot: dst_slot, val: dst_ptr });
         self.lower_enum_into(inner, &ename, tmp)?;
         if let ExprKind::Var(vn) = &inner.kind {
-            self.moved_vars.insert(vn.clone());
+            self.mark_moved(vn);
         }
 
         let t0 = self.new_val();
@@ -920,7 +920,7 @@ impl<'a> FnBuilder<'a> {
         self.emit(SsaInst::SlotStore { slot: tmp_slot, val: tmp });
         self.lower_enum_into(inner, &ename, tmp)?;
         if let ExprKind::Var(vn) = &inner.kind {
-            self.moved_vars.insert(vn.clone());
+            self.mark_moved(vn);
         }
 
         let t0 = self.new_val();
@@ -1007,7 +1007,7 @@ impl<'a> FnBuilder<'a> {
         if let ExprKind::Var(vn) = &expr.kind {
             if let Some(loc) = self.vars.get(vn).cloned() {
                 if consume && ty_is_linear_checked(self.checked, &ty) {
-                    self.moved_vars.insert(vn.clone());
+                    self.mark_moved(vn);
                 }
                 return Ok((loc, ty));
             }
@@ -1477,7 +1477,7 @@ impl<'a> FnBuilder<'a> {
                     self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_ptr_slot.unwrap(), ty: SsaTy::Ptr });
                     self.lower_struct_into(&arm.body, sname, dp)?;
                     if let ExprKind::Var(vn) = &arm.body.kind {
-                        self.moved_vars.insert(vn.clone());
+                        self.mark_moved(vn);
                     }
                 }
                 MatchTarget::Enum(ename, _) => {
@@ -1485,7 +1485,7 @@ impl<'a> FnBuilder<'a> {
                     self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_ptr_slot.unwrap(), ty: SsaTy::Ptr });
                     self.lower_enum_into(&arm.body, ename, dp)?;
                     if let ExprKind::Var(vn) = &arm.body.kind {
-                        self.moved_vars.insert(vn.clone());
+                        self.mark_moved(vn);
                     }
                 }
                 MatchTarget::Buf(_) => {
