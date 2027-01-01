@@ -328,12 +328,8 @@ pub(crate) fn try_incremental_arm64_build(
         let cached_bin_path = bcache.join(format!("inc_{key}.exe"));
         if let Ok(bytes) = std::fs::read(&cached_bin_path) {
             let out = out_path.map(str::to_string).unwrap_or_else(|| stem.to_string());
-            if let Err(e) = std::fs::write(&out, &bytes) {
+            if let Err(e) = write_program(&out, &bytes) {
                 eprintln!("error writing `{out}`: {e}");
-                return IncBuildOutcome::Done(1);
-            }
-            if let Err(e) = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)) {
-                eprintln!("error setting +x on `{out}`: {e}");
                 return IncBuildOutcome::Done(1);
             }
             let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -463,12 +459,8 @@ pub(crate) fn try_incremental_arm64_build(
 
     let t_write = Instant::now();
     let out = out_path.map(str::to_string).unwrap_or_else(|| stem.to_string());
-    if let Err(e) = std::fs::write(&out, &binary) {
+    if let Err(e) = write_program(&out, &binary) {
         eprintln!("error writing `{out}`: {e}");
-        return IncBuildOutcome::Done(1);
-    }
-    if let Err(e) = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)) {
-        eprintln!("error setting +x on `{out}`: {e}");
         return IncBuildOutcome::Done(1);
     }
 

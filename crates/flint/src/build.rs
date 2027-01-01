@@ -457,14 +457,8 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
                     let parts: Vec<&str> = meta.trim().split('\t').collect();
                     if parts.len() == 4 {
                         let out = out_path.unwrap_or_else(|| stem.to_string());
-                        if let Err(e) = std::fs::write(&out, &bytes) {
+                        if let Err(e) = write_program(&out, &bytes) {
                             eprintln!("error writing `{out}`: {e}");
-                            return 1;
-                        }
-                        if let Err(e) =
-                            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))
-                        {
-                            eprintln!("error setting +x on `{out}`: {e}");
                             return 1;
                         }
                         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -697,12 +691,8 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
         let t_codegen = t0.elapsed();
 
         let t0 = Instant::now();
-        if let Err(e) = std::fs::write(&lib_out, &lib_bytes) {
+        if let Err(e) = write_program(&lib_out, &lib_bytes) {
             eprintln!("error writing `{lib_out}`: {e}");
-            return 1;
-        }
-        if let Err(e) = std::fs::set_permissions(&lib_out, std::fs::Permissions::from_mode(0o755)) {
-            eprintln!("error setting +x on `{lib_out}`: {e}");
             return 1;
         }
         if let Some(ref hdr_out) = header_path {
@@ -896,12 +886,8 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
 
         let out = out_path.unwrap_or_else(|| format!("{stem}.elf"));
         let t0 = Instant::now();
-        if let Err(e) = std::fs::write(&out, &x64_art.binary) {
+        if let Err(e) = write_program(&out, &x64_art.binary) {
             eprintln!("error writing `{out}`: {e}");
-            return 1;
-        }
-        if let Err(e) = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)) {
-            eprintln!("error setting +x on `{out}`: {e}");
             return 1;
         }
         let t_write = t0.elapsed();
@@ -1006,12 +992,8 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
 
     let out = out_path.unwrap_or_else(|| stem.to_string());
     let t0 = Instant::now();
-    if let Err(e) = std::fs::write(&out, &artifact.binary) {
+    if let Err(e) = write_program(&out, &artifact.binary) {
         eprintln!("error writing `{out}`: {e}");
-        return 1;
-    }
-    if let Err(e) = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)) {
-        eprintln!("error setting +x on `{out}`: {e}");
         return 1;
     }
     let t_write = t0.elapsed();

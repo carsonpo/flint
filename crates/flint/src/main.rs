@@ -184,6 +184,30 @@ fn cache_dir_for(file: &str, no_cache: bool) -> Option<PathBuf> {
     Some(parent.join(".flint").join("proof_cache"))
 }
 
+/// Write an executable or a shared library, and give it mode 755.
+///
+/// macOS keeps the code signature of a file that ran. If new code goes into the same file, macOS
+/// can compare it with the old signature and stop the program when it starts. So write a new file
+/// beside `path`, then rename it. This also keeps the old program if the write fails.
+pub(crate) fn write_program(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = path.as_ref();
+    // Write through a symbolic link, and do not replace a device such as `/dev/null`.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if std::fs::metadata(&target).is_ok_and(|m| !m.is_file()) {
+        return std::fs::write(&target, bytes);
+    }
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let res = std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)))
+        .and_then(|()| std::fs::rename(&tmp, &target));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 fn build_cache_dir_for(file: &str, no_cache: bool) -> Option<PathBuf> {
     if no_cache {
         return None;
