@@ -23,6 +23,7 @@ impl<'a> FnWpCtx<'a> {
 
     pub(super) fn wp_modular_call(&mut self, target: Option<&str>, callee: &'a FnContract, args: &[AstArg], post: Formula) -> Result<Formula, String> {
         if args.len() != callee.params.len() { return Err(format!("call arity mismatch for `{}`", callee.short_name)); }
+        for (pn, _, _) in &callee.params { super::ast::check_plain_name(pn)?; }
         type IoScalar = (String, String, String, Option<IntTy>, Option<String>);
         let mut scalar_substs: Vec<(String, Term)> = Vec::new();
         let mut io_scalars: Vec<IoScalar> = Vec::new();

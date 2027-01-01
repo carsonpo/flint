@@ -49,7 +49,7 @@ use self::replay::first_sorry_span;
 use self::simd::{SIMD_U8_LANES_SYM, block_uses_portable_u8xn};
 use self::spec::{augment_hyps_with_recursive_spec_axioms, build_requires_spec_wf_goal};
 use self::types::{
-    ENTRY_DECREASES_VAR, IntType, LeafFieldKind, U64_MAX, enum_domain_axioms, expr_contains_old,
+    check_fn_param_name, check_plain_name, ENTRY_DECREASES_VAR, IntType, LeafFieldKind, U64_MAX, enum_domain_axioms, expr_contains_old,
     flatten_struct_fields, is_allowed_verified_effects, old_enum_domain_axioms, old_slice_name,
     old_struct_path_var, old_var_name, param_domain_info_with_types, resolve_enum_schema,
     struct_path_var, subst_old_enum_to_var, validate_local_types_block,
@@ -568,7 +568,7 @@ pub(crate) fn verify_unverified_fn_requires(
         return;
     }
     for p in &f.params {
-        if validate_verified_type(&p.ty, structs, enums, &f.type_params, true, false, false).is_err() {
+        if check_fn_param_name(&p.name).and_then(|()| validate_verified_type(&p.ty, structs, enums, &f.type_params, true, false, false)).is_err() {
             return;
         }
     }
@@ -661,7 +661,7 @@ pub(crate) fn extract_theorem_signature(
             ));
         }
         if let Err(msg) =
-            validate_verified_type(&p.ty, &BTreeMap::new(), enums, &[], true, false, false)
+            check_plain_name(&p.name).and_then(|()| validate_verified_type(&p.ty, &BTreeMap::new(), enums, &[], true, false, false))
         {
             return Err(Diag::error(
                 "F401",
@@ -759,7 +759,7 @@ pub(crate) fn verify_theorem(
                 format!("duplicate parameter `{}` in theorem `{}`", p.name, t.name),
             ));
         }
-        if let Err(msg) = validate_verified_type(&p.ty, &BTreeMap::new(), enums, &[], true, false, false) {
+        if let Err(msg) = check_plain_name(&p.name).and_then(|()| validate_verified_type(&p.ty, &BTreeMap::new(), enums, &[], true, false, false)) {
             return Err(Diag::error(
                 "F401",
                 p.span,
@@ -1058,7 +1058,7 @@ pub(crate) fn verify_fn_vcg(
                 format!("duplicate parameter `{}` in verified function `{display_name}`", p.name),
             ));
         }
-        if let Err(msg) = validate_verified_type(&p.ty, structs, enums, &f.type_params, true, false, false) {
+        if let Err(msg) = check_fn_param_name(&p.name).and_then(|()| validate_verified_type(&p.ty, structs, enums, &f.type_params, true, false, false)) {
             return Err(Diag::error(
                 "F401",
                 p.span,

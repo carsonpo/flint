@@ -128,6 +128,7 @@ impl<'a> VcgContext<'a> {
                             format!("`intro {var}` requires a `forall` goal, got `{goal}`"),
                         ));
                     };
+                    super::types::check_plain_name(var).map_err(|m| Diag::error("F401", *span, m))?;
                     let mut in_scope = BTreeSet::new();
                     for h in &hyps {
                         h.collect_vars(&mut in_scope);

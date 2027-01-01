@@ -123,6 +123,7 @@ impl<'a> ReplayCtx<'a> {
             match st {
                 Step::Intro(var) => {
                     let Formula::Forall { var: bv, lo, hi, body } = goal.clone() else { return Err(format!("`intro {var}` on non-forall in `{item}`")); };
+                    super::ast::check_plain_name(var)?;
                     let mut in_scope = BTreeSet::new();
                     for h in &hyps { h.free_vars(&mut in_scope); }
                     lo.vars(&mut in_scope); hi.vars(&mut in_scope);
@@ -589,6 +590,7 @@ pub(super) fn generate_pure_fn_vcs(
         ab.insert("result".to_string(), et.bounds());
     }
     for (pn, pk, is_inout) in &pf.params {
+        super::ast::check_fn_param_name(pn)?;
         match pk {
             ParamKind::Scalar { ty, lo, hi } => {
                 dom.push(Formula::Cmp(CmpOp::Ge, Term::Var(pn.clone()), Term::Int(lo.clone())));

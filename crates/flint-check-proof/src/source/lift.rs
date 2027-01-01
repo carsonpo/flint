@@ -1305,6 +1305,7 @@ impl<'a> LiftCtx<'a> {
                 let ht_raw = self.lift_term_bound(hi, bound)?;
                 let ht = if *inc { Term::Bin(BinOp::Add, Box::new(ht_raw), Box::new(Term::Int(BigInt::one()))) } else { ht_raw };
                 let mut inner_bound = bound.to_vec();
+                super::ast::check_plain_name(var)?;
                 inner_bound.push(var.clone());
                 Ok(Formula::Forall { var: var.clone(), lo: lt, hi: ht, body: Box::new(self.lift_formula_bound(body, &inner_bound)?) })
             }
@@ -1313,6 +1314,7 @@ impl<'a> LiftCtx<'a> {
                 let ht_raw = self.lift_term_bound(hi, bound)?;
                 let ht = if *inc { Term::Bin(BinOp::Add, Box::new(ht_raw), Box::new(Term::Int(BigInt::one()))) } else { ht_raw };
                 let mut inner_bound = bound.to_vec();
+                super::ast::check_plain_name(var)?;
                 inner_bound.push(var.clone());
                 Ok(Formula::Exists { var: var.clone(), lo: lt, hi: ht, body: Box::new(self.lift_formula_bound(body, &inner_bound)?) })
             }

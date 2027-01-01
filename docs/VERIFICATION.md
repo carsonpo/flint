@@ -223,6 +223,7 @@ theorem sorted_all(xs: Slice<u64>)
 | Conditions | `forall`, `exists`, `match`, `old`, `=>`, "and", "or", and your own `spec fn`. |
 | Comparisons as values | A comparison can be a `bool` value, for example `result == (x > 3)` or `let big = x > 3`. |
 | Effects | `Alloc`, for example to `push` to a buffer. |
+| Names | Each name that does not contain `__`. The prover uses names with `__` for fields and old values. A parameter of a verified function cannot have the name `result`. |
 
 ### Products of variables
 

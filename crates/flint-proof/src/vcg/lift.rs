@@ -1821,6 +1821,7 @@ impl<'a> VcgContext<'a> {
                 let hi_raw = self.lift_term_bound(hi, bound)?;
                 let hi_t = if *inclusive { Term::add(hi_raw, Term::int(1)) } else { hi_raw };
                 let mut inner_bound = bound.to_vec();
+                super::types::check_plain_name(var)?;
                 inner_bound.push(var.clone());
                 let body_f = self.lift_formula_bound(body, &inner_bound)?;
                 Ok(Formula::forall(var.clone(), lo_t, hi_t, body_f))
@@ -1830,6 +1831,7 @@ impl<'a> VcgContext<'a> {
                 let hi_raw = self.lift_term_bound(hi, bound)?;
                 let hi_t = if *inclusive { Term::add(hi_raw, Term::int(1)) } else { hi_raw };
                 let mut inner_bound = bound.to_vec();
+                super::types::check_plain_name(var)?;
                 inner_bound.push(var.clone());
                 let body_f = self.lift_formula_bound(body, &inner_bound)?;
                 Ok(Formula::exists(var.clone(), lo_t, hi_t, body_f))

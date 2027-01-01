@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::analysis::collect_modified;
 use super::ast::{
-    AstBlock, AstExpr, AstMatchArm, AstPat, AstStmt, EnumSchema, FnContract, IntTy, LeafFieldKind,
+    AstBlock, AstExpr, AstMatchArm, AstPat, AstStmt, EnumSchema, FnContract, IntTy,
     ParsedTheorem, ResolvedFieldKind, RetTy, StructFieldTy, U64_MAX, enum_domain_axioms,
     enum_domain_axioms_for, enum_payload_var, enum_tag_var, extract_ast_field_chain,
     flatten_struct_fields, old_enum_payload_var, old_enum_tag_var, parse_buf_ctor_name,
+    new_value_var,
     parse_opaque_buf_ctor_name, resolve_field_path_type, struct_field_var, struct_path_var,
-    subst_enum_var_to_ctor, subst_enum_var_to_var,
+    subst_enum_var_to_ctor, subst_enum_var_to_var, subst_struct_var_to_var,
 };
 use super::lift::{EnumExprVal, LiftCtx, value_arms};
 use super::replay::ReplayCtx;
@@ -551,7 +552,7 @@ impl<'a> FnWpCtx<'a> {
                 }
                 AssignTarget::Struct(dst, st_name) => {
                     let mut obs = Vec::new();
-                    let sub = self.wp_struct_init(dst, st_name, e, post, &mut obs)?;
+                    let sub = self.wp_struct_assign(dst, st_name, e, post, &mut obs)?;
                     if obs.is_empty() { Ok(sub) } else { obs.push(sub); Ok(Formula::and_f(obs)) }
                 }
                 AssignTarget::Buf(dst, et_opt) => {
@@ -731,7 +732,7 @@ impl<'a> FnWpCtx<'a> {
                     }
                     ResolvedFieldKind::Struct(sub_st) => {
                         let mut obs = Vec::new();
-                        let sub = self.wp_struct_init(&fv, &sub_st, val, post, &mut obs)?;
+                        let sub = self.wp_struct_assign(&fv, &sub_st, val, post, &mut obs)?;
                         if obs.is_empty() { Ok(sub) } else { obs.push(sub); Ok(Formula::and_f(obs)) }
                     }
                     ResolvedFieldKind::Slice | ResolvedFieldKind::Array => {
@@ -1281,6 +1282,14 @@ impl<'a> FnWpCtx<'a> {
         }
     }
 
+    /// All the fields of `dst` get their new values together, because `init` can read the old ones.
+    fn wp_struct_assign(&mut self, dst: &str, st: &str, init: &AstExpr, post: Formula, obs: &mut Vec<Formula>) -> Result<Formula, String> {
+        let leaves = flatten_struct_fields(st, self.lctx.structs).ok_or_else(|| format!("unsupported struct `{st}`"))?;
+        let new_dst = new_value_var(dst);
+        let post = subst_struct_var_to_var(post, dst, &new_dst, &leaves);
+        self.wp_struct_init(&new_dst, st, init, post, obs)
+    }
+
     fn wp_struct_init(&mut self, target_prefix: &str, st: &str, init: &AstExpr, post: Formula, obs: &mut Vec<Formula>) -> Result<Formula, String> {
         let ps = self.lctx.structs.get(st).ok_or_else(|| format!("unsupported struct `{st}`"))?;
         if let AstExpr::StructLit { name: lit_name, fields } = init {
@@ -1307,7 +1316,7 @@ impl<'a> FnWpCtx<'a> {
                                     if method == "with_cap" {
                                         self.lctx.collect_arith_safety(&args[0].expr, Some(IntTy::Usize), obs)?;
                                     }
-                                    let fresh_b = self.fresh_var(&fprefix);
+                                    let fresh_b = self.fresh_var(fprefix.strip_prefix("__new_").unwrap_or(&fprefix));
                                     self.arr_bounds.insert(fresh_b.clone(), ctor_et.bounds());
                                     self.lctx.arr_elem_tys.insert(fresh_b.clone(), ctor_et);
                                     sub = Formula::Implies(
@@ -1341,16 +1350,7 @@ impl<'a> FnWpCtx<'a> {
                 return Err(format!("expected struct `{st}`, got `{src_st}`"));
             }
             let leaves = flatten_struct_fields(st, self.lctx.structs).ok_or_else(|| format!("unsupported struct `{st}`"))?;
-            let mut sub = post;
-            for (path, fkind) in leaves {
-                let dst_v = struct_path_var(target_prefix, &path);
-                let src_v = struct_path_var(&src_prefix, &path);
-                match fkind {
-                    LeafFieldKind::Scalar { .. } => { sub = sub.subst(&dst_v, &Term::Var(src_v)); }
-                    LeafFieldKind::Slice(_) | LeafFieldKind::Array(_, _) => { sub = sub.subst_slice(&dst_v, &src_v); }
-                }
-            }
-            return Ok(sub);
+            return Ok(subst_struct_var_to_var(post, target_prefix, &src_prefix, &leaves));
         }
         Err(format!("unsupported struct `{st}` initializer in verified code"))
     }

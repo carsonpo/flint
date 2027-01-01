@@ -3,7 +3,7 @@
 use super::consts::ConstVal;
 use super::lift::{is_canonical_byte_count_spec, is_canonical_range_prod_spec};
 use super::types::{
-    IntType, ParamKind, SpecBody, SpecDef, SpecKind, SpecParamKind, VerifiedTheorem, decode_specfn_symbol,
+    check_plain_name, IntType, ParamKind, SpecBody, SpecDef, SpecKind, SpecParamKind, VerifiedTheorem, decode_specfn_symbol,
     encode_specfn_symbol, extract_slice_var, validate_verified_type,
 };
 use super::{check_item_requires_sat, make_base_ctx, prove_vc_maybe_traced, requires_warning};
@@ -634,7 +634,7 @@ fn spec_decls_pass<'a>(
                 bad = true;
                 break;
             }
-            if let Err(msg) = validate_verified_type(&p.ty, &empty_structs, &BTreeMap::new(), &spec.type_params, false, false, false) {
+            if let Err(msg) = check_plain_name(&p.name).and_then(|()| validate_verified_type(&p.ty, &empty_structs, &BTreeMap::new(), &spec.type_params, false, false, false)) {
                 diags.push(Diag::error(
                     "F401",
                     p.span,

@@ -78,6 +78,9 @@ impl<'a> VcgContext<'a> {
         if args.len() != callee.params.len() {
             return Err((span, format!("call arity mismatch for `{}`", callee.name)));
         }
+        for p in &callee.params {
+            super::types::check_plain_name(&p.name).map_err(|m| (span, m))?;
+        }
         type InoutScalarSubst = (String, String, String, Option<IntType>, Option<String>);
         type InoutScalarTmp = (String, String, String, String, String, Option<String>);
         let mut scalar_substs: Vec<(String, Term)> = Vec::new();

@@ -550,8 +550,14 @@ pub(super) fn subst_enum_var_to_ctor(
     payload_terms: &[Term],
 ) -> Formula {
     f = f.subst(&enum_tag_var(dst), &Term::int(vi as i128));
+    // A payload can read the old payloads of `dst` (`e = V(<e.1>, <e.0>)`), so all the slots get
+    // their new values together.
+    for pi in 0..payload_terms.len() {
+        let slot = enum_payload_var(dst, vi, pi);
+        f = f.subst(&slot, &Term::var(new_value_var(&slot)));
+    }
     for (pi, pt) in payload_terms.iter().enumerate() {
-        f = f.subst(&enum_payload_var(dst, vi, pi), pt);
+        f = f.subst(&new_value_var(&enum_payload_var(dst, vi, pi)), pt);
     }
     f
 }
@@ -606,6 +612,46 @@ pub(super) fn is_enum_ctor_callee(callee: &str, enums: &BTreeMap<String, &EnumDe
         }
     }
     false
+}
+
+/// The names of the fields, old values and new values in a formula contain `__` (`p.x` is
+/// `p__f_x`). A name from the program must not be equal to one of them.
+pub(super) fn check_plain_name(name: &str) -> Result<(), String> {
+    if name.contains("__") {
+        return Err(format!("the name `{name}` contains `__`, which the prover keeps for its own names"));
+    }
+    Ok(())
+}
+
+/// As [`check_plain_name`], for a parameter of a verified function. `result` is the value that the
+/// function returns.
+pub(super) fn check_fn_param_name(name: &str) -> Result<(), String> {
+    if name == "result" {
+        return Err("a parameter of a verified function cannot have the name `result`".to_string());
+    }
+    check_plain_name(name)
+}
+
+/// The name that a variable has while an assignment puts new values in several variables together.
+pub(super) fn new_value_var(var: &str) -> String {
+    format!("__new_{var}")
+}
+
+/// Rename the variable of each leaf field from `from` to `to`.
+pub(super) fn subst_struct_var_to_var(
+    mut f: Formula,
+    from: &str,
+    to: &str,
+    leaves: &[(Vec<String>, LeafFieldKind)],
+) -> Formula {
+    for (path, kind) in leaves {
+        let (from, to) = (struct_path_var(from, path), struct_path_var(to, path));
+        f = match kind {
+            LeafFieldKind::Scalar { .. } => f.subst(&from, &Term::var(to)),
+            LeafFieldKind::Slice { .. } | LeafFieldKind::Array { .. } => f.subst_slice(&from, &to),
+        };
+    }
+    f
 }
 
 pub(super) fn struct_field_var(var: &str, field: &str) -> String {
@@ -667,6 +713,7 @@ fn flatten_struct_fields_inner(
         return None;
     }
     for (fname, fty, _) in &sd.fields {
+        check_plain_name(fname).ok()?;
         prefix.push(fname.clone());
         match fty {
             TypeExpr::Named(n) => {

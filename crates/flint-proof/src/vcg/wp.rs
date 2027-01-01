@@ -5,8 +5,9 @@ use super::types::{
     EnumSchema, IntType, LeafFieldKind, LoopWpFrame, ResolvedFieldKind, U64_MAX, VcgContext, conversion_goal,
     enum_domain_axioms, enum_domain_axioms_for, enum_payload_var, enum_tag_var, extract_field_path,
     flatten_struct_fields, old_enum_payload_var, old_enum_tag_var, parse_buf_ctor,
+    new_value_var,
     parse_opaque_buf_ctor, resolve_field_path_type, struct_field_var, struct_path_var,
-    subst_enum_var_to_ctor, subst_enum_var_to_var,
+    subst_enum_var_to_ctor, subst_enum_var_to_var, subst_struct_var_to_var,
 };
 use crate::logic::{Formula, Term};
 use crate::LoopCertSummary;
@@ -992,7 +993,7 @@ impl<'a> VcgContext<'a> {
                 }
                 AssignTarget::Struct(dst, st_name) => {
                     let mut obligs = Vec::new();
-                    let sub = self.wp_struct_init(dst, st_name, expr, post, &mut obligs)?;
+                    let sub = self.wp_struct_assign(dst, st_name, expr, post, &mut obligs)?;
                     if obligs.is_empty() {
                         Ok(sub)
                     } else {
@@ -1983,6 +1984,24 @@ impl<'a> VcgContext<'a> {
         }
     }
 
+    /// Put the value of `init` in the struct variable `dst`. The fields of `init` can read `dst`
+    /// (`p = P { x: p.y, y: p.x }`), so all the fields get their new values together.
+    fn wp_struct_assign(
+        &mut self,
+        dst: &str,
+        st_name: &str,
+        init: &Expr,
+        post: Formula,
+        obligs: &mut Vec<Formula>,
+    ) -> Result<Formula, (Span, String)> {
+        let Some(leaves) = flatten_struct_fields(st_name, &self.structs) else {
+            return Err((init.span, format!("struct `{st_name}` has unsupported fields in verified code")));
+        };
+        let new_dst = new_value_var(dst);
+        let post = subst_struct_var_to_var(post, dst, &new_dst, &leaves);
+        self.wp_struct_init(&new_dst, st_name, init, post, obligs)
+    }
+
     fn wp_struct_init(
         &mut self,
         target_prefix: &str,
@@ -2044,7 +2063,7 @@ impl<'a> VcgContext<'a> {
                                         )
                                         .map_err(|m| (args[0].expr.span, m))?;
                                     }
-                                    let fresh_b = self.fresh_var(&fprefix);
+                                    let fresh_b = self.fresh_var(fprefix.strip_prefix("__new_").unwrap_or(&fprefix));
                                     self.arr_bounds.insert(fresh_b.clone(), ctor_et.bounds());
                                     self.arr_elem_int_tys.insert(fresh_b.clone(), ctor_et);
                                     sub = Formula::implies(
@@ -2091,20 +2110,7 @@ impl<'a> VcgContext<'a> {
                 ));
             }
             let leaves = flatten_struct_fields(st_name, &self.structs).unwrap();
-            let mut sub = post;
-            for (path, fkind) in leaves {
-                let dst_v = struct_path_var(target_prefix, &path);
-                let src_v = struct_path_var(&src_prefix, &path);
-                match fkind {
-                    LeafFieldKind::Scalar { .. } => {
-                        sub = sub.subst(&dst_v, &Term::var(&src_v));
-                    }
-                    LeafFieldKind::Slice { .. } | LeafFieldKind::Array { .. } => {
-                        sub = sub.subst_slice(&dst_v, &src_v);
-                    }
-                }
-            }
-            return Ok(sub);
+            return Ok(subst_struct_var_to_var(post, target_prefix, &src_prefix, &leaves));
         }
         Err((
             init.span,
@@ -2149,7 +2155,7 @@ impl<'a> VcgContext<'a> {
             }
             ResolvedFieldKind::Struct(sub_st) => {
                 let mut obligs = Vec::new();
-                let sub = self.wp_struct_init(&fv, &sub_st, value, post, &mut obligs)?;
+                let sub = self.wp_struct_assign(&fv, &sub_st, value, post, &mut obligs)?;
                 if obligs.is_empty() {
                     Ok(sub)
                 } else {

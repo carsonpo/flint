@@ -35,6 +35,7 @@ impl Sp {
             loop {
                 if matches!(self.peek(), Tok::RParen) { self.next(); break; }
                 let pn = self.expect_ident()?;
+                super::ast::check_plain_name(&pn)?;
                 if !seen.insert(pn.clone()) {
                     return Err(format!("source-binding FAIL: duplicate parameter `{pn}` in theorem `{name}`"));
                 }
@@ -113,6 +114,7 @@ impl Sp {
                 let is_inout = self.eat_kw("inout");
                 if !is_inout { let _ = self.eat_kw("move"); }
                 let pn = self.expect_ident()?;
+                super::ast::check_plain_name(&pn)?;
                 if !seen.insert(pn.clone()) {
                     return Err(format!("duplicate parameter `{pn}` in generic fn `{name}`"));
                 }
@@ -208,6 +210,7 @@ impl Sp {
                 let is_inout = self.eat_kw("inout");
                 if !is_inout { let _ = self.eat_kw("move"); }
                 let pn = self.expect_ident()?;
+                super::ast::check_plain_name(&pn)?;
                 if !seen.insert(pn.clone()) {
                     return Err(format!("duplicate parameter `{pn}` in fn `{display_name}`"));
                 }
@@ -655,6 +658,7 @@ pub(super) fn parse_source_file(src: &str) -> Result<ParsedSource, String> {
                                 return Err(format!("source-binding FAIL: spec fn `{sname}` parameter cannot be `inout` or `move`"));
                             }
                             let pn = p.expect_ident()?;
+                            super::ast::check_plain_name(&pn)?;
                             if !seen.insert(pn.clone()) {
                                 return Err(format!("source-binding FAIL: duplicate parameter `{pn}` in spec fn `{sname}`"));
                             }
