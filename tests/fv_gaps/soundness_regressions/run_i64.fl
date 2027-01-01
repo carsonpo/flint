@@ -14,5 +14,5 @@ fn g(x: i64) -> i64
 
 test "g is never negative" {
   let v: i64 = 0 - 7
-  assert g(v) >= 0
+  check g(v) >= 0
 }

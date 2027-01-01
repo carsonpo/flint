@@ -1,0 +1,188 @@
+// `fma` rounds one time. Each row has the bits of `a`, `b`, `c` and of the exact `a * b + c`, rounded.
+// A multiplication and then an addition gives a different result for each row.
+use "std/math.fl"
+
+const ROWS64: [192]u64 = [
+  0x3ea52e6b43e54e9c, 0x3e465132714d4748, 0xbcfd8b5143705c72, 0x397282332375fe00,
+  0x3f06b0d54823c417, 0x3fc1738f7d1a22de, 0xbed8bfc51779493a, 0x3b71530dd19467c8,
+  0x3ef0cb1e29f3d7b6, 0x4170becd7b1d032e, 0xc0719361dbd06c3b, 0x3d164fad1bd792d0,
+  0x4036b4cb2449dbcd, 0x3f41e27a1d244ecc, 0x3c827a3f2aceb3a1, 0x3f89617ed7d7385e,
+  0x40994e3bf92474e6, 0x3e7301850cbeaae4, 0xbbca48f22952ab93, 0x3f1e0f4e8a15a062,
+  0x4009e7769a69736c, 0x3fcae2eb15103da2, 0xbf87f50e3e668eeb, 0x3fe563ed26faa5b7,
+  0x3f05c90a94997b0f, 0x40dcb5c7425c0a63, 0xbe905883a7dd7018, 0x3ff38ba9cbe3dc2b,
+  0x4198673472fd7fe4, 0x3fd57ee05d7579da, 0xc180647be3afcdb6, 0x3e11c7541216b0a0,
+  0x3f7571242563fdc1, 0x40698289fcfe4c28, 0xbcdd7c220df23978, 0x3ff117dc55f6263f,
+  0x3fff1d69ec8a357b, 0x3e5b271595540bc2, 0xbe6a66d2352d16a6, 0xbaf3e7feae6cbf28,
+  0x3f7e3151295659a6, 0x3fe05c6af1e19cb0, 0xbf6edfb68b2e4fb6, 0x3c0f0c0c6b932880,
+  0x4009c653923bf3fa, 0x4120f17a306fb8ee, 0xc13b4b53b34aca91, 0xbdd521452e05f650,
+  0x3fabd0561e7ec75f, 0x4186415479d568f0, 0xc1435803d0ac6e39, 0x3de44607c1c90220,
+  0x3fa2a96fb0e5fbe4, 0x4198ca81808e40ee, 0xc14cea59b7783ca2, 0x3dd32bbd6a096fc0,
+  0x3eaf52ddf4762510, 0x3ea153e7c25a3936, 0xbd60f627b601c580, 0x3a00029e0d98c2c0,
+  0x4003bbbe9e062d21, 0x3ecd4c28c32da198, 0xbee2111bc6f76256, 0x3b72bcb71f663260,
+  0x40af341e073c351e, 0x3e4ad1b72d7ac511, 0xbf0a26d76864e6da, 0xbba3dfed33a8c604,
+  0x4091a81682f68a28, 0x3ed66836881fdef2, 0xbf78ba1fb3ea2585, 0x3c05244c9daa4e80,
+  0x3eb3571810e199d8, 0x4071c2442eae1b83, 0xbf35775c004f8435, 0x3bcd5b9e7bdc0c40,
+  0x3ea000f49d223176, 0x41d895fd7a33f323, 0xc08897755b01ccb6, 0xbd26119be378eb78,
+  0x418068739e240067, 0x3f9353c6313a6740, 0xc123d1f262a1a6d3, 0x3dc839b74dfe2b00,
+  0x3f74093f6de9331a, 0x3ff9a2ef80ba73a1, 0xbf800d3e54a61543, 0x3c076c30140e8ad0,
+  0x3fed953ee2f9e40e, 0x3f47afb2c6f7b92d, 0xbf45e5b2a92b295a, 0xbbefd1634d859714,
+  0x418fa7f0eb492c6d, 0x417174c77b6473e8, 0xc31144be1cc6e58c, 0x3fb2d35fa5b27390,
+  0x3efbd685179b4d8e, 0x400332dd330907f1, 0xbf10b39ea3e6031a, 0xbbb3e921075e36a4,
+  0x3e2076b3e3faad52, 0x3ffca44eb88f0ff2, 0xbe2d78cc836cba34, 0xbaa63010c125a7c0,
+  0x3e7149e25870e070, 0x3ed3a12916f0ae52, 0xbd5535e0a4bda4d2, 0xb9fdf95ba92ff080,
+  0x41a7b8f2ab3f85a1, 0x3e19c3a23dae4d90, 0xbfd31984e293742b, 0x3c7981d13eb52f20,
+  0x3ec7a605a9c72c73, 0x4096f15b6b94098f, 0xbf70f481cf00373e, 0x3c1ecd79349bbe7a,
+  0x3e92b855c1fc7939, 0x406070d7104d63a0, 0x3c57954d65a1c319, 0x3f033c5bba5da39b,
+  0x414057a40a074ada, 0x40af88c42373e6c6, 0xc2001abf8dc97929, 0x3eaf929979a38138,
+  0x3e9bfdefc1de0412, 0x4186f0e229f91d01, 0xc034114b319b319c, 0xbcba0cea014f8f70,
+  0x4028825ae44dbd80, 0x41882b33580993af, 0xc1c282daa88bc22d, 0xbe5ac996862bd600,
+  0x3e12ee0289379479, 0x3eac6aa7d5992cde, 0xbcd0cf59e8ef4388, 0xb967d2202bddcc48,
+  0x40f7936d533cfad6, 0x3e41ece6151cea60, 0xbf4a69b5bb5c355a, 0xbbc09680e7253c00,
+  0x40484b28050fbb5d, 0x4127b8444d918c29, 0xc18201e8c458cb23, 0x3e01112c1546ef28,
+  0x3f2330c16b62ada3, 0x40373ccef1042d0b, 0x3d3ba7a342ffcd46, 0x3f6bdf051481aac9,
+  0x419b2fff170be222, 0x41ce040015e2657e, 0xc37980653815de17, 0x40183b5ee8296d78,
+  0x41d8f3c4bfc9172c, 0x3fd33dcd77ae1474, 0xc1be01db6fc755a1, 0xbe5134b8bca84040,
+  0x3fd1f229dcc8e3fc, 0x40b50e40d42524c3, 0xc0979dd38d02a210, 0xbd3a68ebbdfb9c30,
+  0x419249a45881975a, 0x3fe23231e1ef6208, 0xc184cc3808eae17b, 0xbe15adf9c7e68980,
+  0x3faf3d74f8303136, 0x3ebe28af60f97a3e, 0x3bf3937e56f1ffa7, 0x3e7d7155b1a717b1,
+  0x401b4d19ecdcf06d, 0x3fb6760136ada0a2, 0xbfe329af2b806108, 0xbc238dc7215d8300,
+  0x3e7f8c110fc0b67c, 0x3f215850a087f80a, 0xbdb11979bbb6bb08, 0xba593149ec997e50,
+  0x3f2c76c6025cf44e, 0x415c17a92642551b, 0xc098fcf915b0d0dd, 0x3d3deec75a0f5474,
+  0x415e9526a75a1937, 0x3faf22d288846866, 0xc11dc1c5207731b4, 0x3db08cb70100c7d4,
+  0x405eb4ed2f079196, 0x3f57e9ee51669d1e, 0xbfc6f284888c5d60, 0xbc64a9a8c21fe4d8,
+  0x40d0eba0eb99638a, 0x41a2eefa26d9c328, 0xc28405ce8d856329, 0xbf268355f4f151c0
+]
+
+const ROWS32: [192]u32 = [
+  0x44f81bd8, 0x3e8b5621, 0xc4070a98, 0xb7c3b250,
+  0x3bed98e6, 0x3c21d988, 0xb896370d, 0x2c746060,
+  0x3d781483, 0x3d2185c9, 0xbb1c868c, 0xae335894,
+  0x3f27ef5e, 0x3dc3fa9f, 0xbd808fbd, 0xb12d113c,
+  0x435dd594, 0x42fd30cc, 0xc6db665c, 0x392f8f80,
+  0x3c77a260, 0x44d443d7, 0xc1cd5417, 0xb3702c00,
+  0x3e890d72, 0x3b372283, 0xba44162d, 0xad37d550,
+  0x3d3acf5b, 0x3aa26fcb, 0xb86d1197, 0x2b8388a4,
+  0x3f976b2a, 0x4230d924, 0xc2513438, 0x3355f400,
+  0x3e53f865, 0x3ac09b2d, 0xb99f7ac8, 0x2d4fa182,
+  0x3ce894e8, 0x3b33232f, 0xb8a2c015, 0x2c0e1d30,
+  0x44542a64, 0x3fb1dbad, 0xbb5b36cd, 0x44936743,
+  0x449d88c3, 0x427ce4e3, 0xc183bcec, 0x479b973e,
+  0x44622c14, 0x3dd0ff5b, 0xc2b8a56b, 0xb664d1c8,
+  0x3e92ded3, 0x3f53657a, 0xbe31d383, 0x3d817879,
+  0x3f5abc48, 0x41bb7a13, 0x389e0a5e, 0x41a02ffe,
+  0x3ba7e4f5, 0x3af7d72f, 0xb7228b08, 0x2aff97f6,
+  0x3b898cea, 0x4292248f, 0xbe9d0c04, 0x31d4f5b0,
+  0x442e05da, 0x42e8fcdf, 0xc79e6133, 0xba3278d0,
+  0x400e6c38, 0x421d9dfa, 0xc2af6084, 0xb64fe540,
+  0x42145c40, 0x40d73e48, 0xc3797b24, 0xb6ba3800,
+  0x3ba06942, 0x43b24a87, 0xbfdf6fc6, 0xb2bb5190,
+  0x3ef67404, 0x3eed583d, 0xbe647e5a, 0x319e09e8,
+  0x3f6ad6aa, 0x3cd1467c, 0xbcbff9e9, 0x2ff1d960,
+  0x4374b950, 0x42104bbd, 0xc609f0a4, 0xb80bff00,
+  0x3ea41041, 0x44de989e, 0xc40ea7e7, 0x378d403c,
+  0x3f53f7a8, 0x40bdd8e9, 0xc09d3171, 0xb32ec0c0,
+  0x41ff8c7f, 0x4336b5cc, 0xc5b6635c, 0x39078068,
+  0x3f8b9c88, 0x3fc726e2, 0xbfd937c4, 0x33518040,
+  0x42901ca2, 0x3dc3bdab, 0xc0dc612a, 0xb44d1728,
+  0x40f2ca05, 0x41b32b3e, 0xc329ec44, 0x366b10d8,
+  0x41ed7fcd, 0x3c1fcdb6, 0xbe944139, 0xb279f684,
+  0x3b469795, 0x3c802cc3, 0xb846dd08, 0xabb3b604,
+  0x44f5bff1, 0x3cdb85d4, 0x3ebe861e, 0x425438b8,
+  0x44216494, 0x430025c0, 0xc7a1942d, 0x3aa69800,
+  0x3fbaf7e9, 0x3e528174, 0xbe99bde9, 0xb1e505b0,
+  0x4498d8c5, 0x3eb5c315, 0xc3d90b7a, 0xb6728d70,
+  0x3dbf72f4, 0x3da7e64d, 0xbbfb2070, 0x2e0cb640,
+  0x3f1c583d, 0x440df3fa, 0xc3ad6334, 0x36112920,
+  0x3e17f9e1, 0x3b3e1635, 0xb71f9e0d, 0x39dcb457,
+  0x3a86f537, 0x3cfcaff4, 0xb8053624, 0x2bcca2d8,
+  0x3feb6883, 0x3c38a1b7, 0xbca9c7d3, 0x2fa86294,
+  0x3f2da607, 0x4169378f, 0xc11e31cc, 0x3323ee90,
+  0x3dda45d8, 0x41afb51b, 0xc015d029, 0x32715c80,
+  0x422e9fb5, 0x4103e048, 0xc3b3e96d, 0xb5b6a300,
+  0x40d00d61, 0x3b053401, 0xbc58826e, 0xaf19f4f8,
+  0x4274ef02, 0x4210fc8d, 0xc50ab813, 0x389b3834,
+  0x443afae1, 0x3d8a1d29, 0xc249c113, 0x359eac24
+]
+
+test "f64" {
+  let mut i: u64 = 0
+  while i + 4 <= ROWS64.len {
+    let r = fma(f64_from_bits(ROWS64[i]), f64_from_bits(ROWS64[i + 1]), f64_from_bits(ROWS64[i + 2]))
+    check f64_to_bits(r) == ROWS64[i + 3]
+    i = i + 4
+  }
+}
+
+test "f32" {
+  let mut i: u64 = 0
+  while i + 4 <= ROWS32.len {
+    let r = fma(f32_from_bits(ROWS32[i]), f32_from_bits(ROWS32[i + 1]), f32_from_bits(ROWS32[i + 2]))
+    check f32_to_bits(r) == ROWS32[i + 3]
+    i = i + 4
+  }
+}
+
+// Many values stay in registers while `fma` runs.
+fn busy(a: f64, b: f64, n: u64) -> f64 {
+  let mut x0 = a
+  let mut x1 = a + 1.0
+  let mut x2 = a + 2.0
+  let mut x3 = a + 3.0
+  let mut x4 = a + 4.0
+  let mut x5 = a + 5.0
+  let mut k0: u64 = n
+  let mut k1: u64 = n + 1
+  let mut k2: u64 = n + 2
+  let mut k3: u64 = n + 3
+  let mut i: u64 = 0
+  while i < n {
+    x0 = fma(x0, b, x1)
+    x1 = fma(x1, b, x2)
+    x2 = fma(x2, b, x3)
+    x3 = fma(x3, b, x4)
+    x4 = fma(x4, b, x5)
+    k0 = k0 + k1
+    k1 = k1 + k2
+    k2 = k2 + k3
+    k3 = k3 + i
+    i = i + 1
+  }
+  x0 + x1 + x2 + x3 + x4 + x5 + k0 as f64 + k1 as f64 + k2 as f64 + k3 as f64
+}
+
+test "registers" {
+  check busy(1.0, 0.5, 4) == 314.6875
+}
+
+fn lanes(a: Slice<f64>, b: Slice<f64>, c: Slice<f64>, inout out: Buf<f64>) {
+  let mut i: u64 = 0
+  while i + 2 <= a.len {
+    if i + 2 <= b.len && i + 2 <= c.len && i + 2 <= out.len {
+      let v = f64x2::load(c, i).fma(f64x2::load(a, i), f64x2::load(b, i))
+      v.store(inout out, i)
+    }
+    i = i + 2
+  }
+}
+
+test "lanes" {
+  provide { Alloc } {
+    let mut a = Buf::<f64>::with_cap(4)
+    let mut b = Buf::<f64>::with_cap(4)
+    let mut c = Buf::<f64>::with_cap(4)
+    let mut out = Buf::<f64>::with_cap(4)
+    for r in 0..4 {
+      a.push(f64_from_bits(ROWS64[r * 4]))
+      b.push(f64_from_bits(ROWS64[r * 4 + 1]))
+      c.push(f64_from_bits(ROWS64[r * 4 + 2]))
+      out.push(0.0)
+    }
+    lanes(a.as_slice(), b.as_slice(), c.as_slice(), inout out)
+    check out.len == 4
+    for r in 0..out.len { if r < 4 { check f64_to_bits(out[r]) == ROWS64[r * 4 + 3] } }
+    a.free()
+    b.free()
+    c.free()
+    out.free()
+  }
+}

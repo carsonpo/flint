@@ -9,6 +9,6 @@ fn g(xs: Slice<f32>) -> u64
 test "g returns 1" {
   let mut b = Buf<f32>::with_capacity(1)
   b.push(0.5)
-  assert g(b.as_slice()) == 1
+  check g(b.as_slice()) == 1
   b.free()
 }

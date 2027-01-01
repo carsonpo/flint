@@ -631,6 +631,12 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn check_fn_named(&mut self, f: &FnDecl, sig_key: &str, drop_self_var: Option<String>) {
+        // The same condition as `is_verified_fn_decl` in `flint-proof`.
+        self.in_proved_fn = f.is_spec
+            || f.proof.is_some()
+            || f.decreases.is_some()
+            || !f.requires.is_empty()
+            || !f.ensures.is_empty();
         let sig = self.fns[sig_key].clone();
         let mut vars = BTreeMap::new();
         let mut param_drops = Vec::new();
@@ -773,6 +779,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn check_test(&mut self, t: &TestDecl) {
+        self.in_proved_fn = false;
         let mut env = Env::new(BTreeMap::new(), BTreeSet::new(), Ty::Void, None);
         let _ = self.check_block(&t.body, &mut env);
         if !block_always_returns(&t.body) {
@@ -2248,7 +2255,18 @@ impl<'a> Checker<'a> {
             }
 
             // Ghost proof statements: zero runtime effect, verified statically by `flint-proof`.
-            Stmt::Assert { .. } | Stmt::Witness { .. } | Stmt::UseLemma { .. } => {}
+            Stmt::Assert { span, .. } => {
+                if !self.in_proved_fn {
+                    let word = Span { end: span.start + "assert".len(), ..*span };
+                    self.diags.push(
+                        Diag::error("F201", *span, "nothing proves or tests this `assert`")
+                            .with_primary_label("`assert` is a proof step, and this body has no proof")
+                            .with_help("use `check` to test a condition when the program runs, or give the function a contract")
+                            .with_fix("replace `assert` with `check`", word, "check"),
+                    );
+                }
+            }
+            Stmt::Witness { .. } | Stmt::UseLemma { .. } => {}
 
             Stmt::Return { value, span } => {
                 if env.in_defer {

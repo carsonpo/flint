@@ -1733,20 +1733,22 @@ impl Parser {
         Ok(lhs)
     }
 
+    /// A larger number binds tighter. The bitwise operators bind tighter than the comparisons, so
+    /// `raw & 128 != 0` is `(raw & 128) != 0`. `flint-check-proof` has its own copy of this order.
     fn peek_binop(&self) -> Option<(BinOp, u8)> {
         match self.peek_kind() {
             TokenKind::FatArrow => Some((BinOp::Implies, 1)),
             TokenKind::OrOr => Some((BinOp::Or, 2)),
             TokenKind::AndAnd => Some((BinOp::And, 3)),
-            TokenKind::Pipe => Some((BinOp::BitOr, 4)),
-            TokenKind::Caret => Some((BinOp::BitXor, 5)),
-            TokenKind::Amp => Some((BinOp::BitAnd, 6)),
-            TokenKind::EqEq => Some((BinOp::Eq, 7)),
-            TokenKind::BangEq => Some((BinOp::Ne, 7)),
-            TokenKind::Lt => Some((BinOp::Lt, 8)),
-            TokenKind::Le => Some((BinOp::Le, 8)),
-            TokenKind::Gt => Some((BinOp::Gt, 8)),
-            TokenKind::Ge => Some((BinOp::Ge, 8)),
+            TokenKind::Pipe => Some((BinOp::BitOr, 6)),
+            TokenKind::Caret => Some((BinOp::BitXor, 7)),
+            TokenKind::Amp => Some((BinOp::BitAnd, 8)),
+            TokenKind::EqEq => Some((BinOp::Eq, 4)),
+            TokenKind::BangEq => Some((BinOp::Ne, 4)),
+            TokenKind::Lt => Some((BinOp::Lt, 5)),
+            TokenKind::Le => Some((BinOp::Le, 5)),
+            TokenKind::Gt => Some((BinOp::Gt, 5)),
+            TokenKind::Ge => Some((BinOp::Ge, 5)),
             TokenKind::Shl => Some((BinOp::Shl, 9)),
             TokenKind::Shr => Some((BinOp::Shr, 9)),
             TokenKind::Plus => Some((BinOp::Add, 10)),

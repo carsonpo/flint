@@ -589,8 +589,9 @@ impl<'a> FnBuilder<'a> {
                 }
                 if let Some(mangled) = self.resolve_method_callee(receiver, method) {
                     let mut flat = vec![dst_ptr];
-                    self.flatten_call_args_for_callee(&mangled, Some(receiver), args, &mut flat)?;
+                    let writebacks = self.flatten_call_args_for_callee(&mangled, Some(receiver), args, &mut flat)?;
                     self.emit_user_call(None, mangled, flat, SsaTy::Void);
+                    self.emit_inout_writebacks(writebacks)?;
                     return Ok(());
                 }
                 Err(format!("unsupported enum method call `{method}`"))

@@ -2,7 +2,7 @@
 //! Links `libc.so.6` and `libdl.so.2` via `.dynamic` + `.rela.dyn` (`R_X86_64_GLOB_DAT`),
 //! with zero `gcc`, zero `as`, zero `ld`, and zero `crt1.o`.
 
-use crate::enc::{Label, X64Asm, X64ObjRelocKind};
+use crate::enc::{import_st_info, Label, X64Asm, X64ObjRelocKind};
 use std::collections::BTreeSet;
 
 const BASE_VA: u64 = 0x0040_0000;
@@ -101,9 +101,9 @@ impl Elf64Builder {
         let nsyms = 1 + imports.len();
         let mut dynsym = Vec::with_capacity(nsyms * 24);
         dynsym.extend_from_slice(&[0u8; 24]);
-        for name_off in sym_name_offs {
+        for (name_off, sym) in sym_name_offs.into_iter().zip(&imports) {
             put_u32(&mut dynsym, name_off);
-            dynsym.push(0x12); // STB_GLOBAL (1<<4) | STT_FUNC (2)
+            dynsym.push(import_st_info(sym));
             dynsym.push(0);    // STV_DEFAULT
             put_u16(&mut dynsym, 0); // SHN_UNDEF
             put_u64(&mut dynsym, 0); // st_value
@@ -747,8 +747,8 @@ impl Elf64Builder {
             let sz = sym_size_at(*rel);
             put_elf_sym(&mut dynsym, name_off, 0x12, 0, 1, text_va + *rel, sz);
         }
-        for name_off in import_name_offs {
-            put_elf_sym(&mut dynsym, name_off, 0x12, 0, 0, 0, 0);
+        for (name_off, sym) in import_name_offs.into_iter().zip(&imports) {
+            put_elf_sym(&mut dynsym, name_off, import_st_info(sym), 0, 0, 0, 0);
         }
 
         // Populate `.rela.dyn`

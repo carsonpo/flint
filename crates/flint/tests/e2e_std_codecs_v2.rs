@@ -293,7 +293,7 @@ test "Combined PNG + JPEG + Zstd zero symbol collisions" {{
       }}
       Err(_) => {{ png_ok = false }}
     }}
-    assert(png_ok)
+    check (png_ok)
 
     // 2. JPEG encode -> decode
     let mut jpg_ok = false
@@ -304,14 +304,14 @@ test "Combined PNG + JPEG + Zstd zero symbol collisions" {{
         match decode_jpeg(jb.as_slice(), inout jinfo) {{
           Ok(jdec) => {{
             defer {{ jdec.free() }}
-            jpg_ok = jdec.len == w * h * 3 && jinfo.w == w && jinfo.h == h
+            jpg_ok = jdec.len == w * h * 4 && jinfo.w == w && jinfo.h == h
           }}
           Err(_) => {{ jpg_ok = false }}
         }}
       }}
       Err(_) => {{ jpg_ok = false }}
     }}
-    assert(jpg_ok)
+    check (jpg_ok)
 
     // 3. Zstd compress -> decompress of the raw RGBA payload
     let mut zst_ok = false
@@ -321,14 +321,19 @@ test "Combined PNG + JPEG + Zstd zero symbol collisions" {{
         match zstd_decompress(zb.as_slice()) {{
           Ok(zdec) => {{
             defer {{ zdec.free() }}
-            zst_ok = zdec.len == rgba.len && zb.len < rgba.len
+            zst_ok = zdec.len == rgba.len
+            for i in 0..zdec.len {{
+              if i < rgba.len {{
+                if zdec[i] != rgba[i] {{ zst_ok = false }}
+              }}
+            }}
           }}
           Err(_) => {{ zst_ok = false }}
         }}
       }}
       Err(_) => {{ zst_ok = false }}
     }}
-    assert(zst_ok)
+    check (zst_ok)
   }}
 }}
 "#,

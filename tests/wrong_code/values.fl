@@ -1,0 +1,183 @@
+// Programs that once gave a wrong result with no error.
+struct W { a: i64, b: i64, c: i64, d: i64 }
+struct O { k: i64, w: W }
+struct A { xs: [3]i64 }
+enum Op { Reg(u32), Imm(i64), Pair(u32, u32) }
+
+fn turn(w: W) -> W { W { a: w.d, b: w.c, c: w.b, d: w.a } }
+fn mk(i: i64) -> W { W { a: i, b: i + 1, c: i + 2, d: i + 3 } }
+fn turned(w: W) -> bool { w.a == 4 && w.b == 3 && w.c == 2 && w.d == 1 }
+fn flip(o: Op) -> Op {
+  match o {
+    Op::Reg(r) => Op::Imm(r as i64),
+    Op::Imm(i) => Op::Reg(i as u32),
+    Op::Pair(x, y) => Op::Pair(y, x),
+  }
+}
+fn is_pair(o: Op, x: u32, y: u32) -> bool {
+  match o { Op::Pair(p, q) => p == x && q == y, Op::Reg(_) => false, Op::Imm(_) => false }
+}
+fn half(w: W) -> Option<W> { if w.a > 100 { None } else { Some(turn(w)) } }
+fn back(inout o: O) -> W {
+  o.k = o.k + 1
+  turn(o.w)
+}
+fn through(inout w: W) { w = turn(w) }
+fn through_lit(inout w: W) { w = W { a: w.d, b: w.c, c: w.b, d: w.a } }
+fn try_turn(w: W) -> Option<W> {
+  let mut x = w
+  x = half(x)?
+  Some(x)
+}
+
+test "a variable from itself" {
+  let mut x = mk(1)
+  x = W { a: x.d, b: x.c, c: x.b, d: x.a }
+  check turned(x)
+  let mut y = mk(1)
+  y = turn(y)
+  check turned(y)
+  let mut z = mk(1)
+  z = turn(turn(turn(z)))
+  check turned(z)
+  let mut s = mk(1)
+  s = s
+  check s.a == 1 && s.d == 4
+  match try_turn(mk(1)) { Some(w) => { check turned(w) }, None => { check false } }
+}
+
+test "a part from itself" {
+  let mut o = O { k: 0, w: mk(1) }
+  o.w = turn(o.w)
+  check turned(o.w)
+  let mut p = O { k: 0, w: mk(1) }
+  p = O { k: 1, w: turn(p.w) }
+  check turned(p.w) && p.k == 1
+  let mut q = O { k: 0, w: mk(1) }
+  q.w = back(inout q)
+  check turned(q.w) && q.k == 1
+  let mut a: [2]W = [mk(1), mk(9)]
+  a[0] = turn(a[0])
+  check turned(a[0]) && a[1].a == 9
+  a = [a[1], a[0]]
+  check turned(a[1]) && a[0].a == 9
+  let mut n = A { xs: [1, 2, 3] }
+  n = A { xs: [n.xs[2], n.xs[1], n.xs[0]] }
+  check n.xs[0] == 3 && n.xs[2] == 1
+  n.xs = [n.xs[2], n.xs[1], n.xs[0]]
+  check n.xs[0] == 1 && n.xs[2] == 3
+}
+
+test "branches" {
+  let mut q = mk(1)
+  q = if q.a == 1 { turn(q) } else { q }
+  check turned(q)
+  let mut u = mk(1)
+  u = match u.a { 999 => u, _ => turn(u) }
+  check turned(u)
+  let mut v = mk(1)
+  v = {
+    let t = v.a
+    W { a: v.d, b: v.c, c: v.b, d: t }
+  }
+  check turned(v)
+}
+
+test "inout" {
+  let mut a = mk(1)
+  through(inout a)
+  check turned(a)
+  let mut b = mk(1)
+  through_lit(inout b)
+  check turned(b)
+}
+
+test "enums" {
+  let mut p = Op::Pair(1, 2)
+  p = flip(p)
+  check is_pair(p, 2, 1)
+  p = match p { Op::Pair(x, y) => Op::Pair(y, x), Op::Reg(r) => Op::Reg(r), Op::Imm(i) => Op::Imm(i) }
+  check is_pair(p, 1, 2)
+  let mut r = Op::Reg(42)
+  r = flip(r)
+  match r { Op::Imm(i) => { check i == 42 }, Op::Reg(_) => { check false }, Op::Pair(_, _) => { check false } }
+  let mut w = Some(mk(1))
+  w = match w { Some(x) => Some(turn(x)), None => None }
+  match w { Some(x) => { check turned(x) }, None => { check false } }
+}
+
+test "buffers and views" {
+  provide { Alloc } {
+    let mut b = Buf::<W>::with_cap(1)
+    b.push(mk(1))
+    if b.len > 0 {
+      b[0] = turn(b[0])
+      check turned(b[0])
+    }
+    let mut i: u64 = 0
+    while i < 300 {
+      if b.len > 0 { b.push(b[0]) }
+      i = i + 1
+    }
+    for k in 0..b.len { check turned(b[k]) }
+    b.free()
+  }
+}
+
+struct S { a: i64 }
+impl S {
+  fn o(self, inout n: i64) -> Option<i64> {
+    n = n + 1
+    Some(n)
+  }
+  fn b(self, inout n: i64) -> Buf<u64> with { Alloc } {
+    n = n + 1
+    Buf::<u64>::with_cap(2)
+  }
+  fn w(self, inout n: i64) -> i128 {
+    n = n + 1
+    7
+  }
+}
+
+test "inout of a method that returns an enum" {
+  provide { Alloc } {
+    let s = S { a: 1 }
+    let mut n: i64 = 0
+    let _ = s.o(inout n)
+    check n == 1
+    let b = s.b(inout n)
+    check n == 2
+    b.free()
+    let _ = s.w(inout n)
+    check n == 3
+  }
+}
+
+fn has_flag(raw: u64) -> bool { raw & 128 != 0 }
+
+test "bitwise operators before comparisons" {
+  check has_flag(128) && !has_flag(1)
+  check 6 ^ 2 == 4
+  check 1 | 2 == 3
+  check 1 | 6 & 3 ^ 1 == 3
+  check 1 << 3 & 8 > 7
+}
+
+fn each_arm_returns(x: u64) -> bool {
+  match half(mk(x as i64)) {
+    Some(w) => {
+      if w.a > 5 { return true }
+      match half(w) {
+        Some(_) => { return false }
+        None => { return true }
+      }
+    }
+    None => { return true }
+  }
+}
+
+test "a function with no value at its end" {
+  check !each_arm_returns(1)
+  check each_arm_returns(7) && each_arm_returns(200)
+}

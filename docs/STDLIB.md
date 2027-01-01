@@ -48,7 +48,7 @@ test "math" {
 | Other | `is_nan` `is_inf` `copysign` `clamp_f64` `lerp` |
 | Constants | `PI` `TAU` `E` `SQRT_2` `FRAC_PI_2` `FRAC_PI_4` `LN_2` `LN_10` |
 
-`sqrt`, `abs`, `min`, `max`, `fma`, `floor`, `ceil`, `round` and `trunc` are built in. You do not import them.
+`sqrt`, `abs`, `min`, `max`, `fma`, `floor`, `ceil`, `round` and `trunc` are built in. You do not import them. `fma(a, b, c)` calculates `a * b + c` and rounds one time. On WebAssembly it rounds two times, because WebAssembly has no such instruction.
 
 ## Names
 

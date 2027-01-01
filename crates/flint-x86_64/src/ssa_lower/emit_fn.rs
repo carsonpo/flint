@@ -2292,20 +2292,13 @@ pub(super) fn emit_ssa_fn(
                     b: vb,
                     c: vc,
                 } => {
-                    let xa = read_vec_reg(a, *va, XMM_SCRATCH_A);
-                    let xb = read_vec_reg(a, *vb, XMM_SCRATCH_B);
-                    let xc = read_vec_reg(a, *vc, XMM_SCRATCH_C);
-                    // Compute into XMM_SCRATCH_A if safe, preserving xc if xc == XMM_SCRATCH_A
-                    if *ty == SsaTy::F32 {
-                        a.movss_x_x(XMM_SCRATCH_A, xa);
-                        a.mulss(XMM_SCRATCH_A, xb);
-                        a.addss(XMM_SCRATCH_A, xc);
-                    } else {
-                        a.movsd_x_x(XMM_SCRATCH_A, xa);
-                        a.mulsd(XMM_SCRATCH_A, xb);
-                        a.addsd(XMM_SCRATCH_A, xc);
+                    for (v, x) in [(va, XMM_SCRATCH_A), (vb, XMM_SCRATCH_B), (vc, XMM_SCRATCH_C)] {
+                        read_vec_into(a, *v, x);
                     }
-                    commit_vec(a, *dst, XMM_SCRATCH_A);
+                    let is_f32 = *ty == SsaTy::F32;
+                    let slow = if is_f32 { rt.fma.f32x1 } else { rt.fma.f64x1 };
+                    let r = emit_fused_mul_add(a, 1, is_f32, slow, uses_ymm_zmm, rt.fma.has_flag);
+                    commit_vec(a, *dst, r);
                 }
                 SsaInst::FCast { dst, kind, val } => match kind {
                     SsaFCastKind::I64ToF32 => {
@@ -3126,6 +3119,19 @@ pub(super) fn emit_ssa_fn(
                     a: va,
                     b: vb,
                 } => {
+                    if matches!(kind, VecKind::F32x4 | VecKind::F64x2) {
+                        for (v, x) in [(va, XMM_SCRATCH_A), (vb, XMM_SCRATCH_B), (acc, XMM_SCRATCH_C)] {
+                            read_vec_into(a, *v, x);
+                        }
+                        let (lanes, is_f32, slow) = if *kind == VecKind::F32x4 {
+                            (4, true, rt.fma.f32x4)
+                        } else {
+                            (2, false, rt.fma.f64x2)
+                        };
+                        let r = emit_fused_mul_add(a, lanes, is_f32, slow, uses_ymm_zmm, rt.fma.has_flag);
+                        commit_vec(a, *dst, r);
+                        continue;
+                    }
                     let xacc = read_vec_reg(a, *acc, XMM_SCRATCH_A);
                     let xa = read_vec_reg(a, *va, XMM_SCRATCH_B);
                     let xb = read_vec_reg(a, *vb, XMM_SCRATCH_C);
@@ -3133,21 +3139,6 @@ pub(super) fn emit_ssa_fn(
                     match kind {
                         VecKind::U8x16 => {
                             return Err("x86-64: VecFma not supported for U8x16".into());
-                        }
-                        VecKind::F32x4 => {
-                            // SSE2 baseline: `acc + a * b`
-                            a.movaps_x_x(XMM_SCRATCH_B, xa);
-                            a.mulps(XMM_SCRATCH_B, xb);
-                            a.movaps_x_x(XMM_SCRATCH_A, xacc);
-                            a.addps(XMM_SCRATCH_A, XMM_SCRATCH_B);
-                            commit_vec(a, *dst, XMM_SCRATCH_A);
-                        }
-                        VecKind::F64x2 => {
-                            a.movaps_x_x(XMM_SCRATCH_B, xa);
-                            a.mulpd(XMM_SCRATCH_B, xb);
-                            a.movaps_x_x(XMM_SCRATCH_A, xacc);
-                            a.addpd(XMM_SCRATCH_A, XMM_SCRATCH_B);
-                            commit_vec(a, *dst, XMM_SCRATCH_A);
                         }
                         VecKind::F32x8 => {
                             let target = if xd != xacc && (xd == xa || xd == xb) {
@@ -3193,7 +3184,7 @@ pub(super) fn emit_ssa_fn(
                             a.vfmadd231pd_z(target, xa, xb);
                             commit_vec(a, *dst, target);
                         }
-                        VecKind::I16x8 | VecKind::U8x32 | VecKind::U8x64 => {
+                        VecKind::F32x4 | VecKind::F64x2 | VecKind::I16x8 | VecKind::U8x32 | VecKind::U8x64 => {
                             return Err(format!("VecFma not supported for {kind:?}"));
                         }
                     }
@@ -4283,3 +4274,35 @@ pub(super) fn emit_ssa_fn(
     })
 }
 
+
+/// `xmm13 * xmm14 + xmm15`, rounded one time. Returns the register of the result.
+///
+/// A function that uses 256-bit registers can only run on a CPU with FMA3. Each other function tests
+/// the flag, and calls `slow` until the flag says that the CPU has FMA3.
+fn emit_fused_mul_add(
+    a: &mut X64Asm,
+    lanes: i32,
+    is_f32: bool,
+    slow: Label,
+    has_fma3: bool,
+    has_flag: bool,
+) -> u8 {
+    let fast = a.new_label("x64_fma_fast");
+    let done = a.new_label("x64_fma_end");
+    if !has_fma3 {
+        if has_flag {
+            a.cmp_flag_imm8(FMA_FLAG, 1);
+            a.jcc(Cc::E, fast);
+        }
+        a.call_label(slow);
+        a.movaps_x_x(XMM_SCRATCH_C, XMM_SCRATCH_A);
+        if !has_flag {
+            return XMM_SCRATCH_C;
+        }
+        a.jmp(done);
+    }
+    a.bind(fast);
+    emit_fma3(a, XMM_SCRATCH_A, XMM_SCRATCH_B, XMM_SCRATCH_C, lanes, is_f32);
+    a.bind(done);
+    XMM_SCRATCH_C
+}

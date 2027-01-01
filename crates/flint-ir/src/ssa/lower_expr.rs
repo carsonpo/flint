@@ -2121,6 +2121,13 @@ impl<'a> FnBuilder<'a> {
                 self.flatten_call_arg_with_ty(&a.expr, None, out)?;
             }
         }
+        // `move self`: the callee owns the receiver, so this function must not drop it again. Here, not
+        // at each call site, because the call can give any kind of result.
+        if let (Some(Expr { kind: ExprKind::Var(vn), .. }), Some((ParamMode::Move, _))) =
+            (receiver, param_info_opt.as_ref().and_then(|ps| ps.first()))
+        {
+            self.moved_vars.insert(vn.clone());
+        }
         Ok(writebacks)
     }
 

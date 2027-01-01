@@ -64,6 +64,88 @@ pub(super) fn emit_cpu_features(a: &mut X64Asm, lbl: Label) {
     a.ret();
 }
 
+/// The word that says if the CPU has FMA3: 0 is not known yet, 1 is yes, 2 is no.
+pub(super) const FMA_FLAG: &str = "__flint_flag_fma";
+
+/// `xmm13 = xmm13 * xmm14 + xmm15` for each lane, rounded one time. Keeps all other registers except
+/// the scratch registers, so the register allocator does not see a call.
+///
+/// `features` gives the label of `cpu_features`. The first call then sets [`FMA_FLAG`].
+pub(super) fn emit_fma_slow(a: &mut X64Asm, lbl: Label, lanes: i32, is_f32: bool, features: Option<Label>) {
+    const GPRS: [u8; 7] = [RCX, RDX, RSI, RDI, R8, R9, R10];
+    const OPS: i32 = 13 * 16;
+    const SAVED: i32 = OPS + 3 * 16;
+    let libm = a.new_label("x64_fma_libm");
+    let done = a.new_label("x64_fma_done");
+    a.bind(lbl);
+    a.push(RBP);
+    a.mov_reg(RBP, RSP);
+    a.sub_imm32(RSP, SAVED + 64);
+    a.and_imm32(RSP, -16);
+    for (i, r) in GPRS.into_iter().enumerate() {
+        a.store_mem64(RSP, SAVED + 8 * i as i32, r);
+    }
+    for x in 0..16u8 {
+        a.movups_m_x(RSP, 16 * i32::from(x), x);
+    }
+    if let Some(features) = features {
+        let known = a.new_label("x64_fma_known");
+        a.cmp_flag_imm8(FMA_FLAG, 0);
+        a.jcc(Cc::Ne, known);
+        a.call_label(features);
+        // Bit 0 says that the CPU has AVX2 and FMA3: 1 if it is set, 2 if not.
+        a.and_imm32(RAX, 1);
+        a.mov_imm64(RCX, 2);
+        a.sub_reg(RCX, RAX);
+        a.store_flag(FMA_FLAG, RCX);
+        a.bind(known);
+        a.cmp_flag_imm8(FMA_FLAG, 1);
+        a.jcc(Cc::Ne, libm);
+        emit_fma3(a, 13, 14, 15, lanes, is_f32);
+        a.movups_m_x(RSP, OPS, 15);
+        a.jmp(done);
+    }
+    a.bind(libm);
+    let size = if is_f32 { 4 } else { 8 };
+    for lane in 0..lanes {
+        for op in 0..3u8 {
+            let at = OPS + 16 * i32::from(op) + size * lane;
+            if is_f32 {
+                a.movss_x_m(op, RSP, at);
+            } else {
+                a.movsd_x_m(op, RSP, at);
+            }
+        }
+        if is_f32 {
+            a.call_import("fmaf");
+            a.movss_m_x(RSP, OPS + size * lane, 0);
+        } else {
+            a.call_import("fma");
+            a.movsd_m_x(RSP, OPS + size * lane, 0);
+        }
+    }
+    a.bind(done);
+    for x in 0..14u8 {
+        a.movups_x_m(x, RSP, 16 * i32::from(x));
+    }
+    for (i, r) in GPRS.into_iter().enumerate() {
+        a.load_mem64(r, RSP, SAVED + 8 * i as i32);
+    }
+    a.mov_reg(RSP, RBP);
+    a.pop(RBP);
+    a.ret();
+}
+
+/// `acc = x * y + acc`, by the FMA3 instruction.
+pub(super) fn emit_fma3(a: &mut X64Asm, x: u8, y: u8, acc: u8, lanes: i32, is_f32: bool) {
+    match (lanes, is_f32) {
+        (1, true) => a.vfmadd231ss(acc, x, y),
+        (1, false) => a.vfmadd231sd(acc, x, y),
+        (_, true) => a.vfmadd231ps_x(acc, x, y),
+        (_, false) => a.vfmadd231pd_x(acc, x, y),
+    }
+}
+
 /// `__flint_x64_clock_now_ns() -> rax` via `clock_gettime(CLOCK_MONOTONIC=1, &ts)`.
 pub(super) fn emit_clock_now_ns(a: &mut X64Asm, lbl: Label) {
     a.bind(lbl);

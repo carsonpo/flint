@@ -1570,6 +1570,11 @@ impl<'a> WasmFnEmitter<'a> {
             self.emit_block_insts(&blk)?;
 
             match &blk.term {
+                Terminator::Return(None) if self.f.ret != SsaTy::Void => {
+                    // The end of a body in which each path returned before: the program cannot come here.
+                    self.code.push(0x00); // unreachable
+                    return Ok(());
+                }
                 Terminator::Return(opt) => {
                     if let Some(fb_loc) = self.frame_base_local {
                         self.code.push(0x20); put_uleb(&mut self.code, fb_loc);

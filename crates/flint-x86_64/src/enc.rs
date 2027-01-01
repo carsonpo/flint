@@ -94,6 +94,15 @@ struct Fixup {
     kind: FixupKind,
 }
 
+/// An import with this prefix is not a function. It is a weak symbol that no library has, so the
+/// loader writes 0 in its GOT slot, and the program uses the slot as a writable word.
+pub const FLAG_PREFIX: &str = "__flint_flag_";
+
+/// The ELF `st_info` of an import: `STB_WEAK` for a flag word, `STB_GLOBAL` for a function.
+pub fn import_st_info(sym: &str) -> u8 {
+    if sym.starts_with(FLAG_PREFIX) { 0x22 } else { 0x12 }
+}
+
 #[derive(Debug, Clone)]
 pub struct X64Asm {
     pub code: Vec<u8>,
@@ -530,6 +539,32 @@ impl X64Asm {
             next_ip_off,
             kind: FixupKind::RipGot(slot),
         });
+    }
+
+    fn got_slot_op(&mut self, opcode: u8, reg: u8, sym: &str, imm8: Option<u8>) {
+        self.inst_count += 1;
+        let slot = self.intern_import(sym);
+        self.rex_w(reg, 0, 0);
+        self.code.push(opcode);
+        self.code.push(((reg & 7) << 3) | 0b101);
+        let disp_off = self.code.len();
+        self.code.extend_from_slice(&0i32.to_le_bytes());
+        self.code.extend(imm8);
+        self.fixups.push(Fixup {
+            disp_off,
+            next_ip_off: self.code.len(),
+            kind: FixupKind::RipGot(slot),
+        });
+    }
+
+    /// `cmp qword ptr [rip + slot], imm8`. `sym` must be a flag word (see [`FLAG_PREFIX`]).
+    pub fn cmp_flag_imm8(&mut self, sym: &str, imm: u8) {
+        self.got_slot_op(0x83, 7, sym, Some(imm));
+    }
+
+    /// `mov qword ptr [rip + slot], src`. `sym` must be a flag word (see [`FLAG_PREFIX`]).
+    pub fn store_flag(&mut self, sym: &str, src: u8) {
+        self.got_slot_op(0x89, src, sym, None);
     }
 
     pub fn lea_rbp_disp(&mut self, dst: u8, disp: i32) {
@@ -1778,6 +1813,22 @@ impl X64Asm {
     pub fn vfmadd231pd_y(&mut self, dst: u8, src1: u8, src2: u8) {
         self.inst_count += 1;
         self.emit_vex3((dst >> 3) & 1, 0, (src2 >> 3) & 1, 2, 1, src1, 1, 1);
+        self.code.push(0xB8);
+        self.emit_modrm_rr(dst, src2);
+    }
+
+    /// FMA3 128-bit `f32x4`: `dst = src1 * src2 + dst`.
+    pub fn vfmadd231ps_x(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.inst_count += 1;
+        self.emit_vex3((dst >> 3) & 1, 0, (src2 >> 3) & 1, 2, 0, src1, 0, 1);
+        self.code.push(0xB8);
+        self.emit_modrm_rr(dst, src2);
+    }
+
+    /// FMA3 128-bit `f64x2`: `dst = src1 * src2 + dst`.
+    pub fn vfmadd231pd_x(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.inst_count += 1;
+        self.emit_vex3((dst >> 3) & 1, 0, (src2 >> 3) & 1, 2, 1, src1, 0, 1);
         self.code.push(0xB8);
         self.emit_modrm_rr(dst, src2);
     }

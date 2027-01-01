@@ -263,39 +263,39 @@ fn make_st_file(hdr: Slice<u8>, payload_len: usize) -> Buf<u8> with {{ Alloc }} 
 
 test "dec_u64_val_and_ok_exact_semantics" {{
   // Valid canonical decimals including 0 and u64::MAX boundary
-  assert st_parse_dec_u64_ok("0", 0) == 1
-  assert st_parse_dec_u64_val("0", 0) == 0
+  check st_parse_dec_u64_ok("0", 0) == 1
+  check st_parse_dec_u64_val("0", 0) == 0
 
-  assert st_parse_dec_u64_ok("12345,99", 0) == 1
-  assert st_parse_dec_u64_val("12345,99", 0) == 12345
+  check st_parse_dec_u64_ok("12345,99", 0) == 1
+  check st_parse_dec_u64_val("12345,99", 0) == 12345
 
-  assert st_parse_dec_u64_ok("18446744073709551610", 0) == 1
-  assert st_parse_dec_u64_val("18446744073709551610", 0) == 18446744073709551610
+  check st_parse_dec_u64_ok("18446744073709551610", 0) == 1
+  check st_parse_dec_u64_val("18446744073709551610", 0) == 18446744073709551610
 
-  assert st_parse_dec_u64_ok("18446744073709551615]", 0) == 1
-  assert st_parse_dec_u64_val("18446744073709551615]", 0) == 18446744073709551615
+  check st_parse_dec_u64_ok("18446744073709551615]", 0) == 1
+  check st_parse_dec_u64_val("18446744073709551615]", 0) == 18446744073709551615
 
   // Invalid / overflowing inputs must return ok=0 and val=0
-  assert st_parse_dec_u64_ok("18446744073709551616", 0) == 0
-  assert st_parse_dec_u64_val("18446744073709551616", 0) == 0
+  check st_parse_dec_u64_ok("18446744073709551616", 0) == 0
+  check st_parse_dec_u64_val("18446744073709551616", 0) == 0
 
-  assert st_parse_dec_u64_ok("99999999999999999999", 0) == 0
-  assert st_parse_dec_u64_val("99999999999999999999", 0) == 0
+  check st_parse_dec_u64_ok("99999999999999999999", 0) == 0
+  check st_parse_dec_u64_val("99999999999999999999", 0) == 0
 
-  assert st_parse_dec_u64_ok("01", 0) == 0
-  assert st_parse_dec_u64_val("01", 0) == 0
+  check st_parse_dec_u64_ok("01", 0) == 0
+  check st_parse_dec_u64_val("01", 0) == 0
 
-  assert st_parse_dec_u64_ok("00", 0) == 0
-  assert st_parse_dec_u64_val("00", 0) == 0
+  check st_parse_dec_u64_ok("00", 0) == 0
+  check st_parse_dec_u64_val("00", 0) == 0
 
-  assert st_parse_dec_u64_ok("", 0) == 0
-  assert st_parse_dec_u64_val("", 0) == 0
+  check st_parse_dec_u64_ok("", 0) == 0
+  check st_parse_dec_u64_val("", 0) == 0
 
-  assert st_parse_dec_u64_ok("abc", 0) == 0
-  assert st_parse_dec_u64_val("abc", 0) == 0
+  check st_parse_dec_u64_ok("abc", 0) == 0
+  check st_parse_dec_u64_val("abc", 0) == 0
 
-  assert st_parse_dec_u64_ok("-5", 0) == 0
-  assert st_parse_dec_u64_val("-5", 0) == 0
+  check st_parse_dec_u64_ok("-5", 0) == 0
+  check st_parse_dec_u64_val("-5", 0) == 0
 }}
 
 test "positive_valid_shapes_fast_and_slow_paths" {{
@@ -303,70 +303,70 @@ test "positive_valid_shapes_fast_and_slow_paths" {{
   // 1. 0D scalar `[]` (compact fast path)
   let b0 = make_st_file("{{\"s\":{{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]}}}}", 4)
   let st0 = st_parse(b0.slice(0, b0.len))
-  assert st0.valid
-  assert st0.count == 1
+  check st0.valid
+  check st0.count == 1
   let info0 = st_find(st0, "s")
-  assert info0.ok && info0.ndim == 0 && st_tensor_numel(st0, info0) == 1
+  check info0.ok && info0.ndim == 0 && st_tensor_numel(st0, info0) == 1
   st_free(move st0)
   b0.free()
 
   // 2. 0D scalar with whitespace `[ \t\n ]` (slow path)
   let b0w = make_st_file("{{ \"s\" : {{ \"dtype\" : \"F32\" , \"shape\" : [ \t\n ] , \"data_offsets\" : [ 0 , 4 ] }} }}", 4)
   let st0w = st_parse(b0w.slice(0, b0w.len))
-  assert st0w.valid && st0w.count == 1
+  check st0w.valid && st0w.count == 1
   let info0w = st_find(st0w, "s")
-  assert info0w.ok && info0w.ndim == 0
+  check info0w.ok && info0w.ndim == 0
   st_free(move st0w)
   b0w.free()
 
   // 3. 1D `[0]` (zero-sized tensor, compact fast path)
   let b1z = make_st_file("{{\"z\":{{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}}}}", 0)
   let st1z = st_parse(b1z.slice(0, b1z.len))
-  assert st1z.valid && st1z.count == 1
+  check st1z.valid && st1z.count == 1
   let info1z = st_find(st1z, "z")
-  assert info1z.ok && info1z.ndim == 1 && info1z.dim0 == 0
+  check info1z.ok && info1z.ndim == 1 && info1z.dim0 == 0
   st_free(move st1z)
   b1z.free()
 
   // 4. 1D `[12345]` (U8, 12345 bytes, compact fast path)
   let b1 = make_st_file("{{\"v\":{{\"dtype\":\"U8\",\"shape\":[12345],\"data_offsets\":[0,12345]}}}}", 12345)
   let st1 = st_parse(b1.slice(0, b1.len))
-  assert st1.valid && st1.count == 1
+  check st1.valid && st1.count == 1
   let info1 = st_find(st1, "v")
-  assert info1.ok && info1.ndim == 1 && info1.dim0 == 12345
+  check info1.ok && info1.ndim == 1 && info1.dim0 == 12345
   st_free(move st1)
   b1.free()
 
   // 5. 2D `[3,4]` (fast path)
   let b2 = make_st_file("{{\"m\":{{\"dtype\":\"U8\",\"shape\":[3,4],\"data_offsets\":[0,12]}}}}", 12)
   let st2 = st_parse(b2.slice(0, b2.len))
-  assert st2.valid && st2.count == 1
+  check st2.valid && st2.count == 1
   let info2 = st_find(st2, "m")
-  assert info2.ok && info2.ndim == 2 && info2.dim0 == 3 && info2.dim1 == 4
+  check info2.ok && info2.ndim == 2 && info2.dim0 == 3 && info2.dim1 == 4
   st_free(move st2)
   b2.free()
 
   // 6. 4D `[2, 3, 4, 5]` with whitespace (slow path + `st_verify_shape_bytes`)
   let b4 = make_st_file("{{\"t\":{{\"dtype\":\"U8\",\"shape\": [ 2 , \t 3 ,\n 4 ,  5 ],\"data_offsets\":[0,120]}}}}", 120)
   let st4 = st_parse(b4.slice(0, b4.len))
-  assert st4.valid && st4.count == 1
+  check st4.valid && st4.count == 1
   let info4 = st_find(st4, "t")
-  assert info4.ok && info4.ndim == 4
-  assert st_shape_dim(st4, info4, 0) == 2
-  assert st_shape_dim(st4, info4, 1) == 3
-  assert st_shape_dim(st4, info4, 2) == 4
-  assert st_shape_dim(st4, info4, 3) == 5
+  check info4.ok && info4.ndim == 4
+  check st_shape_dim(st4, info4, 0) == 2
+  check st_shape_dim(st4, info4, 1) == 3
+  check st_shape_dim(st4, info4, 2) == 4
+  check st_shape_dim(st4, info4, 3) == 5
   st_free(move st4)
   b4.free()
 
   // 7. Large u64 values (`u64::MAX` in 20-digit slow path, zero total elements)
   let bbig = make_st_file("{{\"big\":{{\"dtype\":\"U8\",\"shape\":[18446744073709551615,0],\"data_offsets\":[0,0]}}}}", 0)
   let stbig = st_parse(bbig.slice(0, bbig.len))
-  assert stbig.valid && stbig.count == 1
+  check stbig.valid && stbig.count == 1
   let infobig = st_find(stbig, "big")
-  assert infobig.ok && infobig.ndim == 2
-  assert st_shape_dim(stbig, infobig, 0) == 18446744073709551615
-  assert st_shape_dim(stbig, infobig, 1) == 0
+  check infobig.ok && infobig.ndim == 2
+  check st_shape_dim(stbig, infobig, 0) == 18446744073709551615
+  check st_shape_dim(stbig, infobig, 1) == 0
   st_free(move stbig)
   bbig.free()
   }}
@@ -377,79 +377,79 @@ test "negative_invalid_shapes_rejected" {{
   // Leading zero `[01]` (compact fast path falls back to slow path -> rejected)
   let b_lz1 = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[01],\"data_offsets\":[0,1]}}}}", 1)
   let st_lz1 = st_parse(b_lz1.slice(0, b_lz1.len))
-  assert !st_lz1.valid
+  check !st_lz1.valid
   st_free(move st_lz1)
   b_lz1.free()
 
   // Leading zero `[ 01 ]` (spaced slow path)
   let b_lz2 = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\": [ 01 ] ,\"data_offsets\":[0,1]}}}}", 1)
   let st_lz2 = st_parse(b_lz2.slice(0, b_lz2.len))
-  assert !st_lz2.valid
+  check !st_lz2.valid
   st_free(move st_lz2)
   b_lz2.free()
 
   // Leading zero in 2nd dim `[2,03]`
   let b_lz3 = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[2,03],\"data_offsets\":[0,6]}}}}", 6)
   let st_lz3 = st_parse(b_lz3.slice(0, b_lz3.len))
-  assert !st_lz3.valid
+  check !st_lz3.valid
   st_free(move st_lz3)
   b_lz3.free()
 
   // Overflow `[18446744073709551616]` and `[18446744073709551616,0]`
   let b_ov1 = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[18446744073709551616],\"data_offsets\":[0,0]}}}}", 0)
   let st_ov1 = st_parse(b_ov1.slice(0, b_ov1.len))
-  assert !st_ov1.valid
+  check !st_ov1.valid
   st_free(move st_ov1)
   b_ov1.free()
 
   let b_ov2 = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[18446744073709551616,0],\"data_offsets\":[0,0]}}}}", 0)
   let st_ov2 = st_parse(b_ov2.slice(0, b_ov2.len))
-  assert !st_ov2.valid
+  check !st_ov2.valid
   st_free(move st_ov2)
   b_ov2.free()
 
   // Trailing comma `[2,]` and `[ 2 , ]`
   let b_tc1 = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[2,],\"data_offsets\":[0,2]}}}}", 2)
   let st_tc1 = st_parse(b_tc1.slice(0, b_tc1.len))
-  assert !st_tc1.valid
+  check !st_tc1.valid
   st_free(move st_tc1)
   b_tc1.free()
 
   let b_tc2 = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\": [ 2 , ] ,\"data_offsets\":[0,2]}}}}", 2)
   let st_tc2 = st_parse(b_tc2.slice(0, b_tc2.len))
-  assert !st_tc2.valid
+  check !st_tc2.valid
   st_free(move st_tc2)
   b_tc2.free()
 
   // Double comma `[2,,3]` and leading comma `[,2]`
   let b_dc = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[2,,3],\"data_offsets\":[0,6]}}}}", 6)
   let st_dc = st_parse(b_dc.slice(0, b_dc.len))
-  assert !st_dc.valid
+  check !st_dc.valid
   st_free(move st_dc)
   b_dc.free()
 
   let b_lc = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[,2],\"data_offsets\":[0,2]}}}}", 2)
   let st_lc = st_parse(b_lc.slice(0, b_lc.len))
-  assert !st_lc.valid
+  check !st_lc.valid
   st_free(move st_lc)
   b_lc.free()
 
   // Non-digit bytes `[2a]`, `[2, 3b]`, `[-1]`
   let b_nd1 = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[2a],\"data_offsets\":[0,2]}}}}", 2)
   let st_nd1 = st_parse(b_nd1.slice(0, b_nd1.len))
-  assert !st_nd1.valid
+  check !st_nd1.valid
   st_free(move st_nd1)
   b_nd1.free()
 
   let b_nd2 = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[2, 3b],\"data_offsets\":[0,6]}}}}", 6)
   let st_nd2 = st_parse(b_nd2.slice(0, b_nd2.len))
-  assert !st_nd2.valid
+  check !st_nd2.valid
   st_free(move st_nd2)
   b_nd2.free()
 
   let b_neg = make_st_file("{{\"a\":{{\"dtype\":\"U8\",\"shape\":[-1],\"data_offsets\":[0,0]}}}}", 0)
   let st_neg = st_parse(b_neg.slice(0, b_neg.len))
-  assert !st_neg.valid
+  check !st_neg.valid
   st_free(move st_neg)
   b_neg.free()
   }}
@@ -470,13 +470,13 @@ test "direct_shape_bytes_verifier_rejects_mismatched_values" {{
   dims.push(345)
   commas.push(3)
 
-  assert st_verify_shape_bytes(hdr, 0, los.slice(0, los.len), his.slice(0, his.len), dims.slice(0, dims.len), commas.slice(0, commas.len), 8) == 1
+  check st_verify_shape_bytes(hdr, 0, los.slice(0, los.len), his.slice(0, his.len), dims.slice(0, dims.len), commas.slice(0, commas.len), 8) == 1
 
   // Tampered dimension value (346 != 345) must be rejected
   if 1 < dims.len {{
     dims[1] = 346
   }}
-  assert st_verify_shape_bytes(hdr, 0, los.slice(0, los.len), his.slice(0, his.len), dims.slice(0, dims.len), commas.slice(0, commas.len), 8) == 0
+  check st_verify_shape_bytes(hdr, 0, los.slice(0, los.len), his.slice(0, his.len), dims.slice(0, dims.len), commas.slice(0, commas.len), 8) == 0
 
   // Restore value, tamper comma position -> rejected
   if 1 < dims.len {{
@@ -485,7 +485,7 @@ test "direct_shape_bytes_verifier_rejects_mismatched_values" {{
   if 0 < commas.len {{
     commas[0] = 4
   }}
-  assert st_verify_shape_bytes(hdr, 0, los.slice(0, los.len), his.slice(0, his.len), dims.slice(0, dims.len), commas.slice(0, commas.len), 8) == 0
+  check st_verify_shape_bytes(hdr, 0, los.slice(0, los.len), his.slice(0, his.len), dims.slice(0, dims.len), commas.slice(0, commas.len), 8) == 0
 
   los.free()
   his.free()

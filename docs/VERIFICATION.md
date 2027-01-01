@@ -159,7 +159,7 @@ theorem sorted_all(xs: Slice<u64>)
 | Word | Use |
 |---|---|
 | `omega` | Prove a statement about integers. |
-| `assert` | Prove a fact, then use it in the next steps. |
+| `assert` | Prove a fact, then use it in the next steps. In a test or a function with no proof, use `check`: an `assert` there is an error. |
 | `intro i` | Take one value from a `forall`. |
 | `induction d { } step { }` | Prove a statement for all values of `d`. |
 | `by_cases` | Prove each side of a condition. |

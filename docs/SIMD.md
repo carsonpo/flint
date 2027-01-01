@@ -56,7 +56,7 @@ test "dot product" {
 | `u8xN` | `avg`, `or`, `count_eq(v)`, `eq_mask(v)`, `any_nonzero()` |
 | `f32xN`, `f64xN` | `mul`, `div`, `min`, `max`, `fma(a, b)`, `hsum()` |
 
-`acc.fma(a, b)` calculates `acc + a * b`. `hsum()` adds all lanes.
+`acc.fma(a, b)` calculates `acc + a * b` and rounds one time. On WebAssembly it rounds two times. `hsum()` adds all lanes.
 
 You can also use a type with a fixed width, such as `u8x16` or `f32x8`. A fixed-width type must be available on the target.
 

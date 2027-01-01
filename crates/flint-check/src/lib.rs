@@ -1372,6 +1372,7 @@ pub fn check_for_target(prog: &Program, target: TargetConfig) -> Result<CheckedP
             fn_ret_borrows: &fn_ret_borrows,
             target,
             diags: Vec::new(),
+            in_proved_fn: false,
             proven_bounds_checks: 0,
             runtime_guarded_bounds: 0,
             proven_disjoint_spawns: 0,
@@ -1992,6 +1993,8 @@ struct Checker<'a> {
     fn_ret_borrows: &'a BTreeMap<String, BTreeSet<usize>>,
     target: TargetConfig,
     diags: Vec<Diag>,
+    /// The body that is checked now has proof conditions, so its `assert` statements are proved.
+    in_proved_fn: bool,
     proven_bounds_checks: usize,
     runtime_guarded_bounds: usize,
     proven_disjoint_spawns: usize,

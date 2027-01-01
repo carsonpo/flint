@@ -76,6 +76,8 @@ fn fill() -> u64 {
 | `if`, `match`, `select`, `min`, `max` | A type that can hold all the values. If there is none, `i64`. |
 | `==` `!=` `<` `<=` `>` `>=` | `bool`. The comparison is exact for all types: `-1` is always less than `1`. One exception: for a `u64`, `x == -1` is true if all the bits of `x` are 1. |
 
+**Order of the operators.** From the tightest: `*` `/` `%`, then `+` `-`, `<<` `>>`, `&`, `^`, `|`, the comparisons, `&&`, `||`. Thus `raw & 128 != 0` is `(raw & 128) != 0`.
+
 **Conversion.** If you put an integer in a smaller type, the program keeps only the low bits. For example, 300 in a `u8` becomes 44. In a function with a proof, you must prove that the value fits.
 
 An `inout` argument must have exactly the type of the parameter. The elements of an array, a slice or a `Buf` must also have the same type.

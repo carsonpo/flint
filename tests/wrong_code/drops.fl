@@ -1,0 +1,55 @@
+// A call of a method with `move self` drops the value one time. Each `drop` prints the id of its value.
+struct W { a: i64, b: i64, c: i64, d: i64 }
+fn mk(i: i64) -> W { W { a: i, b: i + 1, c: i + 2, d: i + 3 } }
+
+linear struct H { id: u64 }
+impl H {
+  fn drop(move self) with { Fs } { Fs.print_u64(self.id) }
+  fn opt(move self) -> Option<u64> with { Fs } { Some(self.id) }
+  fn res(move self) -> Result<bool, i32> with { Fs } { Ok(true) }
+  fn st(move self) -> W with { Fs } { mk(1) }
+  fn num(move self) -> u64 with { Fs } { self.id }
+  fn buf(move self) -> Buf<u64> with { Alloc, Fs } { Buf::<u64>::with_cap(4) }
+  fn sl(move self) -> Slice<u8> with { Fs } { "x" }
+  fn own(move self) -> Result<Buf<u64>, i32> with { Alloc, Fs } { Ok(Buf::<u64>::with_cap(4)) }
+  fn wide(move self) -> i128 with { Fs } { 5 }
+  fn arr(move self) -> [2]i64 with { Fs } { [1, 2] }
+  fn same(move self) -> H with { Fs } { self }
+}
+
+fn close_in_match() -> u64 with { Fs } {
+  let h = H { id: 11 }
+  match h.opt() { Some(v) => v, None => 0 }
+}
+fn close_with_try() -> Result<bool, i32> with { Fs } {
+  let h = H { id: 12 }
+  let _ = h.res()?
+  Ok(true)
+}
+
+fn main() -> i32 with { Fs, Alloc } {
+  let a = H { id: 1 }
+  let _ = a.opt()
+  let b = H { id: 2 }
+  let _ = b.res()
+  let c = H { id: 3 }
+  let _ = c.st()
+  let d = H { id: 4 }
+  let _ = d.num()
+  let e = H { id: 5 }
+  let eb = e.buf()
+  eb.free()
+  let f = H { id: 6 }
+  let _ = f.sl()
+  let g = H { id: 7 }
+  match g.own() { Ok(z) => z.free(), Err(_) => {} }
+  let h = H { id: 8 }
+  let _ = h.wide()
+  let i = H { id: 9 }
+  let _ = i.arr()
+  let j = H { id: 10 }
+  let k = j.same()
+  Fs.print_u64(100 + close_in_match())
+  let _ = close_with_try()
+  0
+}

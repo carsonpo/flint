@@ -32,7 +32,7 @@ test "Zstd empty and tiny roundtrip (Result API + defer)" {
   provide { Alloc } {
     let empty = BufU8::zeros(0)
     defer { empty.free() }
-    assert (zstd_roundtrip_check(empty.as_slice(), 0))
+    check zstd_roundtrip_check(empty.as_slice(), 0)
 
     let mut tiny = BufU8::zeros(13)
     defer { tiny.free() }
@@ -41,7 +41,7 @@ test "Zstd empty and tiny roundtrip (Result API + defer)" {
       tiny[5] = 44; tiny[6] = 32; tiny[7] = 90; tiny[8] = 115; tiny[9] = 116
       tiny[10] = 100; tiny[11] = 33; tiny[12] = 10
     }
-    assert (zstd_roundtrip_check(tiny.as_slice(), 0))
+    check zstd_roundtrip_check(tiny.as_slice(), 0)
   }
 }
 
@@ -53,7 +53,7 @@ test "Zstd RLE block compression and exact decompression" {
       if i < rle.len { rle[i] = 0x5a }
     }
     // Frame header + 4B RLE block + 4B XXH64 checksum <= 20 bytes!
-    assert (zstd_roundtrip_check(rle.as_slice(), 32))
+    check zstd_roundtrip_check(rle.as_slice(), 32)
   }
 }
 
@@ -75,7 +75,7 @@ test "Zstd LZ77+FSE compressed block roundtrip (repetitive prose + repeat offset
       }
     }
     // Must achieve substantial real compression (< 30% of original)
-    assert (zstd_roundtrip_check(src.as_slice(), 10000))
+    check zstd_roundtrip_check(src.as_slice(), 10000)
   }
 }
 
@@ -100,13 +100,13 @@ test "Zstd multi-block (> 128 KiB) + incompressible fallback + XXH64 corruption 
       Ok(cb_in) => {
         let mut cb = cb_in
         defer { cb.free() }
-        assert (cb.len < n)
+        check cb.len < n
         match zstd_decompress(cb.as_slice()) {
           Ok(db) => {
             defer { db.free() }
-            assert (zstd_test_eq(src.as_slice(), db.as_slice()))
+            check zstd_test_eq(src.as_slice(), db.as_slice())
           }
-          Err(_) => { assert (false) }
+          Err(_) => { check false }
         }
         // Flip a bit in the trailing XXH64 checksum -> decoder must reject!
         if cb.len > 0 {
@@ -118,12 +118,12 @@ test "Zstd multi-block (> 128 KiB) + incompressible fallback + XXH64 corruption 
         match zstd_decompress(cb.as_slice()) {
           Ok(bad) => {
             bad.free()
-            assert (false)
+            check false
           }
-          Err(_) => { assert (true) }
+          Err(_) => { check true }
         }
       }
-      Err(_) => { assert (false) }
+      Err(_) => { check false }
     }
   }
 }

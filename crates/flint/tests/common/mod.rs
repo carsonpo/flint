@@ -11,3 +11,8 @@ pub const X86_HOST: &str = match option_env!("FLINT_X86_HOST") {
     Some(host) => host,
     None => "",
 };
+
+/// Did the builder of the tests give an x86-64 computer?
+pub fn has_x86_host() -> bool {
+    option_env!("FLINT_X86_HOST").is_some_and(|host| !host.is_empty())
+}

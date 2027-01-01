@@ -66,6 +66,51 @@ pub struct X64Artifact {
     pub fn_codegen: BTreeMap<String, X64FnCodegenReport>,
 }
 
+/// The exact `a * b + c` for one type of operand, by the C library.
+#[derive(Clone, Copy)]
+struct FmaLabels {
+    f32x1: Label,
+    f64x1: Label,
+    f32x4: Label,
+    f64x2: Label,
+    /// A `.o` file has no writable slot for the flag, so it always calls the C library.
+    has_flag: bool,
+}
+
+impl FmaLabels {
+    fn new(a: &mut X64Asm, has_flag: bool) -> Self {
+        FmaLabels {
+            f32x1: a.new_label("__flint_x64_fma_f32"),
+            f64x1: a.new_label("__flint_x64_fma_f64"),
+            f32x4: a.new_label("__flint_x64_fma_f32x4"),
+            f64x2: a.new_label("__flint_x64_fma_f64x2"),
+            has_flag,
+        }
+    }
+
+    /// Only the helpers that the code calls.
+    fn emit(self, a: &mut X64Asm, used: [bool; 4], cpu_features: Label) {
+        let flag = self.has_flag.then_some(cpu_features);
+        let all = [(self.f32x1, 1, true), (self.f64x1, 1, false), (self.f32x4, 4, true), (self.f64x2, 2, false)];
+        for ((lbl, lanes, is_f32), used) in all.into_iter().zip(used) {
+            if used {
+                emit_fma_slow(a, lbl, lanes, is_f32, flag);
+            }
+        }
+    }
+}
+
+/// Records the fused multiply-add helper that `inst` needs.
+fn note_fma(inst: &SsaInst, used: &mut [bool; 4]) {
+    match inst {
+        SsaInst::FMadd { ty: SsaTy::F32, .. } => used[0] = true,
+        SsaInst::FMadd { .. } => used[1] = true,
+        SsaInst::VecFma { kind: VecKind::F32x4, .. } => used[2] = true,
+        SsaInst::VecFma { kind: VecKind::F64x2, .. } => used[3] = true,
+        _ => {}
+    }
+}
+
 struct RuntimeLabels<'a> {
     clock_now_ns: Label,
     print_u64: Label,
@@ -75,6 +120,8 @@ struct RuntimeLabels<'a> {
     mmap_file: Label,
     parse_threads: Label,
     cpu_features: Label,
+    /// Helpers for a fused multiply-add when the CPU has no FMA3 instructions.
+    fma: FmaLabels,
     run_jobs: &'a BTreeMap<String, (Label, Label)>,
     import_syms: &'a BTreeMap<String, String>,
 }
@@ -278,6 +325,16 @@ fn emit_parallel_vec_moves(a: &mut X64Asm, moves: &[(u8, u8, SsaTy)]) -> Result<
 
 /// Resolve Flint `@link(lib = "...")` directives into deduplicated Linux ELF `DT_NEEDED` names
 /// (macOS `@link(framework = ...)` directives are cleanly ignored on Linux).
+/// The libraries of the program, and `libm` if a helper calls it.
+fn linux_so_libs(links: &[SsaLink], imports: &[String]) -> Vec<String> {
+    let mut libs = resolve_linux_so_links(links);
+    let libm = "libm.so.6".to_string();
+    if imports.iter().any(|i| i == "fma" || i == "fmaf") && !libs.contains(&libm) {
+        libs.push(libm);
+    }
+    libs
+}
+
 fn resolve_linux_so_links(links: &[SsaLink]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -351,6 +408,7 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
     let mut needs_mmap_helper = false;
     let mut needs_threads_helper = false;
     let mut needs_cpu_features = false;
+    let mut uses_fma = [false; 4];
     let mut run_jobs_callees: BTreeMap<String, (Label, Label)> = BTreeMap::new();
 
     for f in &prog.funcs {
@@ -360,6 +418,7 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
             fn_labels.insert(f.name.clone(), lbl);
             for blk in &f.blocks {
                 for inst in &blk.insts {
+                    note_fma(inst, &mut uses_fma);
                     match inst {
                         SsaInst::ClockNowNs { .. } => needs_clock_helper = true,
                         SsaInst::PrintU64 { .. } => needs_print_u64 = true,
@@ -405,6 +464,7 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
     let mmap_file_lbl = a.new_label("__flint_x64_mmap_file");
     let parse_threads_lbl = a.new_label("__flint_x64_parse_threads");
     let cpu_features_lbl = a.new_label("__flint_x64_cpu_features");
+    let fma = FmaLabels::new(&mut a, true);
     if needs_clock_helper {
         a.add_symbol("__flint_x64_clock_now_ns", clock_now_ns_lbl);
     }
@@ -426,6 +486,7 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
     if needs_threads_helper {
         a.add_symbol("__flint_x64_parse_threads", parse_threads_lbl);
     }
+    needs_cpu_features |= fma.has_flag && uses_fma.contains(&true);
     if needs_cpu_features {
         a.add_symbol("__flint_x64_cpu_features", cpu_features_lbl);
     }
@@ -507,6 +568,7 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
         mmap_file: mmap_file_lbl,
         parse_threads: parse_threads_lbl,
         cpu_features: cpu_features_lbl,
+        fma,
         run_jobs: &run_jobs_callees,
         import_syms: &import_syms,
     };
@@ -597,6 +659,7 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
     if needs_cpu_features {
         emit_cpu_features(&mut a, cpu_features_lbl);
     }
+    fma.emit(&mut a, uses_fma, cpu_features_lbl);
     for (callee, (runner_lbl, tramp_lbl)) in &run_jobs_callees {
         let callee_lbl = fn_labels[callee];
         emit_run_slice_jobs(&mut a, *runner_lbl, *tramp_lbl, callee_lbl);
@@ -604,7 +667,7 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
 
     let code_bytes = a.code.len();
     let imports = a.imports.clone();
-    let extra_libs = resolve_linux_so_links(&prog.links);
+    let extra_libs = linux_so_libs(&prog.links, &imports);
     let binary = Elf64Builder::build_with_links(a, start_lbl, &extra_libs).map_err(|e| e.0)?;
 
     Ok(X64Artifact {
@@ -635,6 +698,7 @@ pub struct X64SoArtifact {
 
 fn assemble_ssa_x86_64_exports(
     prog: &SsaProgram,
+    is_object: bool,
 ) -> Result<(X64Asm, Vec<(String, Label)>), String> {
     let mut a = X64Asm::new();
     let fn_by_name: BTreeMap<&str, &SsaFn> =
@@ -686,6 +750,7 @@ fn assemble_ssa_x86_64_exports(
     let mut needs_mmap_helper = false;
     let mut needs_threads_helper = false;
     let mut needs_cpu_features = false;
+    let mut uses_fma = [false; 4];
     let mut run_jobs_callees: BTreeMap<String, (Label, Label)> = BTreeMap::new();
 
     for f in &prog.funcs {
@@ -695,6 +760,7 @@ fn assemble_ssa_x86_64_exports(
             fn_labels.insert(f.name.clone(), lbl);
             for blk in &f.blocks {
                 for inst in &blk.insts {
+                    note_fma(inst, &mut uses_fma);
                     match inst {
                         SsaInst::ClockNowNs { .. } => needs_clock_helper = true,
                         SsaInst::PrintU64 { .. } => needs_print_u64 = true,
@@ -727,6 +793,7 @@ fn assemble_ssa_x86_64_exports(
     let mmap_file_lbl = a.new_label("__flint_x64_mmap_file");
     let parse_threads_lbl = a.new_label("__flint_x64_parse_threads");
     let cpu_features_lbl = a.new_label("__flint_x64_cpu_features");
+    let fma = FmaLabels::new(&mut a, !is_object);
     if needs_clock_helper {
         a.add_symbol("__flint_x64_clock_now_ns", clock_now_ns_lbl);
     }
@@ -748,6 +815,7 @@ fn assemble_ssa_x86_64_exports(
     if needs_threads_helper {
         a.add_symbol("__flint_x64_parse_threads", parse_threads_lbl);
     }
+    needs_cpu_features |= fma.has_flag && uses_fma.contains(&true);
     if needs_cpu_features {
         a.add_symbol("__flint_x64_cpu_features", cpu_features_lbl);
     }
@@ -773,6 +841,7 @@ fn assemble_ssa_x86_64_exports(
         mmap_file: mmap_file_lbl,
         parse_threads: parse_threads_lbl,
         cpu_features: cpu_features_lbl,
+        fma,
         run_jobs: &run_jobs_callees,
         import_syms: &import_syms,
     };
@@ -807,6 +876,7 @@ fn assemble_ssa_x86_64_exports(
     if needs_cpu_features {
         emit_cpu_features(&mut a, cpu_features_lbl);
     }
+    fma.emit(&mut a, uses_fma, cpu_features_lbl);
     for (callee, (runner_lbl, tramp_lbl)) in &run_jobs_callees {
         let callee_lbl = fn_labels[callee];
         emit_run_slice_jobs(&mut a, *runner_lbl, *tramp_lbl, callee_lbl);
@@ -822,7 +892,7 @@ fn assemble_ssa_x86_64_exports(
 /// Compile all `@export fn` symbols and their reachable dependencies into a relocatable
 /// Linux x86-64 ELF64 object file (`ET_REL`, `.o`) with local-scoped internal helpers.
 pub fn compile_ssa_x86_64_object(prog: &SsaProgram) -> Result<X64ObjectArtifact, String> {
-    let (a, exports) = assemble_ssa_x86_64_exports(prog)?;
+    let (a, exports) = assemble_ssa_x86_64_exports(prog, true)?;
     let exported_syms: Vec<String> = exports.iter().map(|(ename, _)| ename.clone()).collect();
     let code_bytes = a.code.len();
     let imports = a.imports.clone();
@@ -839,11 +909,11 @@ pub fn compile_ssa_x86_64_object(prog: &SsaProgram) -> Result<X64ObjectArtifact,
 /// Compile all `@export fn` symbols and their reachable dependencies into a self-contained
 /// Linux x86-64 ELF64 shared object (`ET_DYN`, `.so`) loadable via `dlopen` / `ctypes.CDLL`.
 pub fn compile_ssa_x86_64_so(prog: &SsaProgram, soname: &str) -> Result<X64SoArtifact, String> {
-    let (a, exports) = assemble_ssa_x86_64_exports(prog)?;
+    let (a, exports) = assemble_ssa_x86_64_exports(prog, false)?;
     let exported_syms: Vec<String> = exports.iter().map(|(ename, _)| ename.clone()).collect();
     let code_bytes = a.code.len();
     let imports = a.imports.clone();
-    let extra_libs = resolve_linux_so_links(&prog.links);
+    let extra_libs = linux_so_libs(&prog.links, &imports);
     let so = Elf64Builder::build_so_with_links(a, &exports, soname, &extra_libs).map_err(|e| e.0)?;
 
     Ok(X64SoArtifact {

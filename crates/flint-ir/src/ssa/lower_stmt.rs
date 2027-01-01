@@ -528,6 +528,103 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// An aggregate value is built directly in its target. This is wrong if the expression reads the
+    /// target (`x = f(x)`, `p = P { a: p.b, b: p.a }`), because it can read a word after the new value
+    /// is there. Gives the type of the target if that can occur.
+    fn assign_reads_target(&self, target: &LValue, value: &Expr) -> Option<Ty> {
+        let var = |n: &str, span| Expr { kind: ExprKind::Var(n.to_string()), span };
+        let fld = |b: &str, f: &str, span| Expr {
+            kind: ExprKind::Field { base: Box::new(var(b, span)), field: f.to_string() },
+            span,
+        };
+        let at = |b: Expr, i: &Expr| Expr {
+            kind: ExprKind::Index { base: Box::new(b), index: Box::new(i.clone()) },
+            span: i.span,
+        };
+        let sp = value.span;
+        let place = match target {
+            LValue::Var(n, _) => var(n, sp),
+            LValue::Field { base, field, .. } => fld(base, field, sp),
+            LValue::Index { base, index, .. } => at(var(base, sp), index),
+            LValue::FieldIndex { base, field, index, .. } => at(fld(base, field, sp), index),
+            LValue::Place(e, _) => (**e).clone(),
+        };
+        let ty = self.infer_expr_ty(&place);
+        if !matches!(ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Array(_, _)) {
+            return None;
+        }
+        // A copy from one place to another: the two places are the same or do not overlap.
+        if is_plain_place(value) {
+            return None;
+        }
+        let mut reads = BTreeSet::new();
+        collect_free_vars_expr(value, &BTreeSet::new(), &mut reads);
+        let root = place_root(&place);
+        let overlap = root.is_none_or(|r| reads.contains(r))
+            || reads.iter().any(|n| {
+                self.var_tys.get(n).is_some_and(|t| self.ty_has_view(t, &mut BTreeSet::new()))
+            });
+        overlap.then_some(ty)
+    }
+
+    /// Can a value of this type point at the memory of a struct, an enum or an array that has a
+    /// different owner?
+    fn ty_has_view(&self, ty: &Ty, seen: &mut BTreeSet<String>) -> bool {
+        match ty {
+            Ty::Slice(e) => !matches!(**e, Ty::U8),
+            Ty::Array(e, _) | Ty::Buf(e) | Ty::Box(e) => self.ty_has_view(e, seen),
+            Ty::Struct(n) => {
+                seen.insert(n.clone())
+                    && self
+                        .checked
+                        .structs
+                        .get(n)
+                        .is_some_and(|s| s.fields.iter().any(|(_, t, _)| self.ty_has_view(t, seen)))
+            }
+            Ty::Enum(n) => {
+                seen.insert(n.clone())
+                    && self.checked.enums.get(n).is_some_and(|e| {
+                        e.variants.iter().any(|(_, ps, _)| ps.iter().any(|t| self.ty_has_view(t, seen)))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// `target = value` as `let tmp = value` and then `target = tmp`.
+    fn lower_assign_through_temp(
+        &mut self,
+        target: &LValue,
+        value: &Expr,
+        ty: &Ty,
+        span: flint_core::Span,
+    ) -> Result<(), String> {
+        let nwords = field_ty_word_count_checked(self.checked, ty).max(1);
+        let tmp = self.new_val();
+        self.emit(SsaInst::Alloca { dst: tmp, bytes: (nwords * 8).max(16) as u32 });
+        let slot = self.new_slot(SsaTy::Ptr);
+        self.emit(SsaInst::SlotStore { slot, val: tmp });
+        self.store_expr_into_mem(value, ty, tmp, 0)?;
+        if self.is_terminated() {
+            return Ok(());
+        }
+        let loc = match ty {
+            Ty::Struct(n) => VarLoc::StructPtr(n.clone(), slot),
+            Ty::Enum(n) => VarLoc::EnumPtr(n.clone(), slot),
+            Ty::Array(e, _) => VarLoc::ArrayPtr(slot, (**e).clone()),
+            _ => return Err(format!("no temporary for a value of type `{ty}`")),
+        };
+        // A space cannot occur in a source name.
+        let name = "assign tmp".to_string();
+        self.vars.insert(name.clone(), loc);
+        self.var_tys.insert(name.clone(), ty.clone());
+        let value = Expr { kind: ExprKind::Var(name.clone()), span: value.span };
+        let res = self.lower_stmt(&Stmt::Assign { target: target.clone(), value, span });
+        self.vars.remove(&name);
+        self.var_tys.remove(&name);
+        res
+    }
+
     pub(super) fn array_sret_bytes(&self, elem_ty: &Ty, len: usize) -> u32 {
         let words = array_word_count_checked(self.checked, elem_ty, len);
         ((words * 8).max(16)) as u32
@@ -1588,7 +1685,10 @@ impl<'a> FnBuilder<'a> {
                 Ok(())
             }
 
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign { target, value, span } => {
+                if let Some(ty) = self.assign_reads_target(target, value) {
+                    return self.lower_assign_through_temp(target, value, &ty, *span);
+                }
                 // Arbitrary nested place assignment (`a.b.c = 42`, `b[i].field = v`, `self.entries[i].sp.line = 99`, `(*bx).sp.line = 10`)
                 if let LValue::Place(place, _) = target {
                     return self.lower_place_assign(place, value);
@@ -3587,6 +3687,37 @@ impl<'a> FnBuilder<'a> {
             },
             _ => Ty::U64,
         }
+    }
+}
+
+/// The variable that holds the place `e`.
+fn place_root(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Var(n) => Some(n),
+        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } | ExprKind::SliceRange { base, .. } => {
+            place_root(base)
+        }
+        ExprKind::Deref(inner) => place_root(inner),
+        ExprKind::MethodCall { receiver, .. } => place_root(receiver),
+        _ => None,
+    }
+}
+
+/// A variable, field or element, with an index that has no side effects.
+fn is_plain_place(e: &Expr) -> bool {
+    fn plain_index(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(..) => true,
+            ExprKind::Binary { lhs, rhs, .. } => plain_index(lhs) && plain_index(rhs),
+            ExprKind::Cast { expr, .. } => plain_index(expr),
+            _ => is_plain_place(e),
+        }
+    }
+    match &e.kind {
+        ExprKind::Var(_) => true,
+        ExprKind::Field { base, .. } => is_plain_place(base),
+        ExprKind::Index { base, index } => is_plain_place(base) && plain_index(index),
+        _ => false,
     }
 }
 

@@ -224,8 +224,8 @@ fn next_word(inout rest: Slice<u8>) -> Slice<u8> {
 test "words" {
   let mut rest: Slice<u8> = "one two"
   let first = next_word(inout rest)
-  assert(first.len == 3)
-  assert(rest.len == 3)
+  check first.len == 3
+  check rest.len == 3
 }
 ```
 

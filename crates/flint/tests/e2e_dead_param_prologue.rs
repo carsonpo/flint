@@ -157,8 +157,8 @@ fn g2(s: Small, x: u64, y: u64) -> u64 {
 }
 
 test "reproducer g2 returns live y=888" {
-    assert(g2(Small::A, 777, 888) == 888)
-    assert(g2(Small::B, 111, 222) == 222)
+    check g2(Small::A, 777, 888) == 888
+    check g2(Small::B, 111, 222) == 222
 }
 "#;
     run_tests_all_backends("repro_g2", src);
@@ -300,15 +300,15 @@ fn enum_use_middle_tag(a: Small, b: u64, c: Tri, d: u64, e: Small) -> u64 {
 }
 
 test "unit enums in first, middle, last, and multiple positions" {
-    assert(enum_first(Small::A, 7, 3) == 73)
-    assert(enum_first(Small::B, 9, 4) == 94)
-    assert(enum_middle(5, Small::B, 6) == 506)
-    assert(enum_last(4, 2, Small::A) == 4002)
-    assert(enum_multi(Small::A, 12, Small::B, 345, Small::A) == 12345)
-    assert(enum_multi_keep_only_d(Small::B, 999, Tri::Z, 4242, Small::A) == 4242)
-    assert(enum_use_middle_tag(Small::A, 111, Tri::X, 5, Small::B) == 15)
-    assert(enum_use_middle_tag(Small::B, 222, Tri::Y, 7, Small::A) == 27)
-    assert(enum_use_middle_tag(Small::A, 333, Tri::Z, 9, Small::B) == 39)
+    check enum_first(Small::A, 7, 3) == 73
+    check enum_first(Small::B, 9, 4) == 94
+    check enum_middle(5, Small::B, 6) == 506
+    check enum_last(4, 2, Small::A) == 4002
+    check enum_multi(Small::A, 12, Small::B, 345, Small::A) == 12345
+    check enum_multi_keep_only_d(Small::B, 999, Tri::Z, 4242, Small::A) == 4242
+    check enum_use_middle_tag(Small::A, 111, Tri::X, 5, Small::B) == 15
+    check enum_use_middle_tag(Small::B, 222, Tri::Y, 7, Small::A) == 27
+    check enum_use_middle_tag(Small::A, 333, Tri::Z, 9, Small::B) == 39
 }
 "#;
     run_tests_all_backends("unit_enums", src);
@@ -372,11 +372,11 @@ fn mixed_dead_int_fp_enum(
 }
 
 test "dead f64, f32, and mixed int/float/unit-enum params" {
-    assert(fp64_dead_3(1.5, 2.5, 3.5, 42.25) == 42.25)
-    assert(fp64_dead_middle(1.0, 99.0, 5.0, 88.0, 10.0) == 41.0)
-    assert(fp32_dead_3(1.0 as f32, 2.0 as f32, 3.0 as f32, 7.5 as f32) == (7.5 as f32))
-    assert(fp32_dead_alt(10.0 as f32, 3.25 as f32, 20.0 as f32, 4.75 as f32, 30.0 as f32) == (8.0 as f32))
-    assert(mixed_dead_int_fp_enum(
+    check fp64_dead_3(1.5, 2.5, 3.5, 42.25) == 42.25
+    check fp64_dead_middle(1.0, 99.0, 5.0, 88.0, 10.0) == 41.0
+    check fp32_dead_3(1.0 as f32, 2.0 as f32, 3.0 as f32, 7.5 as f32) == (7.5 as f32)
+    check fp32_dead_alt(10.0 as f32, 3.25 as f32, 20.0 as f32, 4.75 as f32, 30.0 as f32) == (8.0 as f32)
+    check (mixed_dead_int_fp_enum(
         Small::A,
         111,
         9.5,
@@ -485,26 +485,26 @@ fn sret10_tail_live(
 
 test "struct-returning (__sret) functions with 5, 7, and 10 params" {
     let r5 = sret5(Small::B, 111, 555, 9.5, 12.25)
-    assert(r5.a == 555)
-    assert(r5.b == 565)
-    assert(r5.c == 12.25)
+    check r5.a == 555
+    check r5.b == 565
+    check r5.c == 12.25
 
     let r7 = sret7(Small::A, 11, 701, 1.5, 22, 702, 7.75)
-    assert(r7.a == 701)
-    assert(r7.b == 702)
-    assert(r7.c == 7.75)
+    check r7.a == 701
+    check r7.b == 702
+    check r7.c == 7.75
 
     let r10 = sret10(Small::B, 1, 1001, 1.1, 2, 3, 2002, 2.2, 4, 3003, 99.5)
-    assert(r10.a == 1001)
-    assert(r10.b == 2002)
-    assert(r10.c == 3003)
-    assert(r10.d == 99.5)
+    check r10.a == 1001
+    check r10.b == 2002
+    check r10.c == 3003
+    check r10.d == 99.5
 
     let rt = sret10_tail_live(10, 20, 30, 40, 50, 60, 707, 808, 909, 3.5)
-    assert(rt.a == 707)
-    assert(rt.b == 808)
-    assert(rt.c == 909)
-    assert(rt.d == 3.5)
+    check rt.a == 707
+    check rt.b == 808
+    check rt.c == 909
+    check rt.d == 3.5
 }
 "#;
     run_tests_all_backends("sret_5_7_10", src);
@@ -579,35 +579,35 @@ fn non_leaf_dead_and_live(s: Small, dead_x: u64, live_y: u64, dead_f: f64, live_
 
 test "parameter permutation cycles, dead params across branches, and non-leaf dead params" {
     let s = swap5(10, 20, 30, 40, 50)
-    assert(s.v0 == 20)
-    assert(s.v1 == 30)
-    assert(s.v2 == 40)
-    assert(s.v3 == 50)
-    assert(s.v4 == 10)
+    check s.v0 == 20
+    check s.v1 == 30
+    check s.v2 == 40
+    check s.v3 == 50
+    check s.v4 == 10
 
     let r = rotate5_call(10, 20, 30, 40, 50)
-    assert(r.v0 == 30)
-    assert(r.v1 == 40)
-    assert(r.v2 == 50)
-    assert(r.v3 == 10)
-    assert(r.v4 == 20)
+    check r.v0 == 30
+    check r.v1 == 40
+    check r.v2 == 50
+    check r.v3 == 10
+    check r.v4 == 20
 
     let sf = swap4_fp(1.0, 2.0, 3.0, 4.0)
-    assert(sf.f0 == 2.0)
-    assert(sf.f1 == 3.0)
-    assert(sf.f2 == 4.0)
-    assert(sf.f3 == 1.0)
+    check sf.f0 == 2.0
+    check sf.f1 == 3.0
+    check sf.f2 == 4.0
+    check sf.f3 == 1.0
 
     let rf = rotate4_fp_call(1.0, 2.0, 3.0, 4.0)
-    assert(rf.f0 == 3.0)
-    assert(rf.f1 == 4.0)
-    assert(rf.f2 == 1.0)
-    assert(rf.f3 == 2.0)
+    check rf.f0 == 3.0
+    check rf.f1 == 4.0
+    check rf.f2 == 1.0
+    check rf.f3 == 2.0
 
-    assert(dead_param_with_branch(Small::A, 777, 888, 1) == 988)
-    assert(dead_param_with_branch(Small::B, 777, 888, 0) == 888)
+    check dead_param_with_branch(Small::A, 777, 888, 1) == 988
+    check dead_param_with_branch(Small::B, 777, 888, 0) == 888
 
-    assert(non_leaf_dead_and_live(Small::B, 777, 50, 9.9, 2.5) == 152.5)
+    check non_leaf_dead_and_live(Small::B, 777, 50, 9.9, 2.5) == 152.5
 }
 "#;
     run_tests_all_backends("cycles_and_overwrite", src);
