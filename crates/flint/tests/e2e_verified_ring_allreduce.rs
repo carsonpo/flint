@@ -161,6 +161,8 @@ fn cached_ring_env() -> &'static CachedRingEnv {
         // Run `flint check --strict-termination` (cold into fresh `dir/.flint/proof_cache`) and
         // `flint explain --proof --strict-termination --emit-proof-trace` in parallel (2x12 = 24 jobs)
         // so the test binary pays only one wall-clock prove pass without oversubscription.
+        // `explain` runs with `--no-cache`: with a shared cache, `check` can find proofs that
+        // `explain` saved first, and then it is not a cold run.
         let bin = flint_bin();
         std::thread::scope(|s| {
             let h_chk = s.spawn(|| {
@@ -188,6 +190,7 @@ fn cached_ring_env() -> &'static CachedRingEnv {
                     .args([
                         "explain",
                         "--proof",
+                        "--no-cache",
                         "--strict-termination",
                         "--emit-proof-trace",
                         trace_path.to_str().unwrap(),
