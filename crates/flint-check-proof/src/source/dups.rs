@@ -104,13 +104,18 @@ impl CfgCond {
     }
 }
 
-fn target_group(flag: &str) -> Option<u8> {
-    match flag {
-        "macos" | "arm64" => Some(0),
-        "linux" | "x86_64" => Some(1),
-        "wasm32" => Some(2),
-        _ => None,
-    }
+/// Whether no target has both flags: two architectures, two systems, or a system that does not
+/// run on that architecture.
+fn no_target_has_both(a: &str, b: &str) -> bool {
+    const TARGETS: [&[&str]; 5] = [
+        &["arm64", "macos"],
+        &["arm64", "linux"],
+        &["x86_64", "linux"],
+        &["x86_64", "windows"],
+        &["wasm32"],
+    ];
+    let known = |f: &str| TARGETS.iter().any(|t| t.contains(&f));
+    known(a) && known(b) && !TARGETS.iter().any(|t| t.contains(&a) && t.contains(&b))
 }
 
 fn cfgs_mutually_exclusive(a: &CfgCond, b: &CfgCond) -> bool {
@@ -118,14 +123,8 @@ fn cfgs_mutually_exclusive(a: &CfgCond, b: &CfgCond) -> bool {
         return true;
     }
     for fa in &a.pos {
-        if let Some(ga) = target_group(fa) {
-            for fb in &b.pos {
-                if let Some(gb) = target_group(fb) {
-                    if ga != gb {
-                        return true;
-                    }
-                }
-            }
+        if b.pos.iter().any(|fb| no_target_has_both(fa, fb)) {
+            return true;
         }
     }
     false
@@ -194,8 +193,23 @@ fn parse_attr(toks: &[Tok], i: &mut usize, cfg: &mut CfgCond) -> Result<(), Stri
                     p = nend;
                     continue;
                 }
+                // `key = "value"` is one flag, and not the two flags `key` and `value`.
+                Some(Tok::Ident(k)) if toks.get(p + 1) == Some(&Tok::Eq) => {
+                    if let Some(Tok::Ident(v) | Tok::Str(v)) = toks.get(p + 2) {
+                        cfg.pos.insert(format!("{k}={v}"));
+                    }
+                    p += 3;
+                    continue;
+                }
                 Some(Tok::Ident(f)) => {
                     cfg.pos.insert(f.clone());
+                }
+                // The compiler reads `"linux"` as `linux`, and `"!linux"` as `not(linux)`.
+                Some(Tok::Str(f)) => {
+                    match f.strip_prefix('!') {
+                        Some(f) => cfg.neg.insert(f.to_string()),
+                        None => cfg.pos.insert(f.clone()),
+                    };
                 }
                 _ => {}
             }
@@ -206,7 +220,7 @@ fn parse_attr(toks: &[Tok], i: &mut usize, cfg: &mut CfgCond) -> Result<(), Stri
     Ok(())
 }
 
-fn is_item_start(toks: &[Tok], i: usize) -> bool {
+pub(super) fn is_item_start(toks: &[Tok], i: usize) -> bool {
     match toks.get(i) {
         Some(Tok::At) => true,
         Some(Tok::Ident(k)) => match k.as_str() {

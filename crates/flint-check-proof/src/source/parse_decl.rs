@@ -379,6 +379,10 @@ fn skip_fn_header_and_body(p: &mut Sp) -> bool {
             }
             break;
         }
+        // An `extern fn` has no body, and ends where the next item starts.
+        if p.eat(&Tok::Semi) || is_top_level_item_start(p) {
+            return has_contract;
+        }
         p.next();
     }
     if p.eat_kw("proof") {

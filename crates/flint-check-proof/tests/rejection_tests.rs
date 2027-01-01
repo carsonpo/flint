@@ -652,6 +652,36 @@ fn directly_rejects_duplicate_definitions_and_mixed_cfg_without_compiler() {
             "duplicate function",
         ),
         (
+            "dup_same_quoted_cfg",
+            "@cfg(\"linux\")\nfn g(n: u64) -> u64 { 99 }\n@cfg(linux)\nfn g(n: u64) -> u64 { 7 }\nfn claim(n: u64) -> u64 ensures result == 7 { 7 } proof { omega }\n",
+            "duplicate function",
+        ),
+        (
+            "dup_same_quoted_not_cfg",
+            "@cfg(\"!linux\")\nfn g(n: u64) -> u64 { 99 }\n@cfg(not(linux))\nfn g(n: u64) -> u64 { 7 }\nfn claim(n: u64) -> u64 ensures result == 7 { 7 } proof { omega }\n",
+            "duplicate function",
+        ),
+        (
+            "dup_two_quoted_nots",
+            "@cfg(\"!linux\")\nfn g(n: u64) -> u64 { 99 }\n@cfg(\"!macos\")\nfn g(n: u64) -> u64 { 7 }\nfn claim(n: u64) -> u64 ensures result == 7 { 7 } proof { omega }\n",
+            "duplicate function",
+        ),
+        (
+            "dup_linux_and_arm64",
+            "@cfg(linux)\nfn g(n: u64) -> u64 { 99 }\n@cfg(arm64)\nfn g(n: u64) -> u64 { 7 }\nfn claim(n: u64) -> u64 ensures result == 7 { 7 } proof { omega }\n",
+            "duplicate function",
+        ),
+        (
+            "dup_linux_and_not_windows",
+            "@cfg(linux)\nfn g(n: u64) -> u64 { 99 }\n@cfg(\"!windows\")\nfn g(n: u64) -> u64 { 7 }\nfn claim(n: u64) -> u64 ensures result == 7 { 7 } proof { omega }\n",
+            "duplicate function",
+        ),
+        (
+            "dup_cfg_with_a_value",
+            "@cfg(x = \"linux\")\nfn g(n: u64) -> u64 { 99 }\n@cfg(macos)\nfn g(n: u64) -> u64 { 7 }\nfn claim(n: u64) -> u64 ensures result == 7 { 7 } proof { omega }\n",
+            "duplicate function",
+        ),
+        (
             "mixed_verified_unverified_cfg",
             "@cfg(macos)\nfn claim(n: u64) -> u64 ensures result == 7 { 7 } proof { omega }\n@cfg(linux)\nfn claim(n: u64) -> u64 { 99 }\n",
             "mixed verified/unverified",

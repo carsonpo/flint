@@ -150,13 +150,18 @@ pub fn verify_program(prog: &Program, cache_dir: Option<&Path>) -> Result<ProofR
     verify_program_with_options(prog, cache_dir, VerifyOptions::default())
 }
 
-fn cfg_group(flag: &str) -> Option<u8> {
-    match flag {
-        "macos" | "arm64" => Some(0),
-        "linux" | "x86_64" => Some(1),
-        "wasm32" => Some(2),
-        _ => None,
-    }
+/// Whether no target has both flags: two architectures, two systems, or a system that does not
+/// run on that architecture.
+fn no_target_has_both(a: &str, b: &str) -> bool {
+    const TARGETS: [&[&str]; 5] = [
+        &["arm64", "macos"],
+        &["arm64", "linux"],
+        &["x86_64", "linux"],
+        &["x86_64", "windows"],
+        &["wasm32"],
+    ];
+    let known = |f: &str| TARGETS.iter().any(|t| t.contains(&f));
+    known(a) && known(b) && !TARGETS.iter().any(|t| t.contains(&a) && t.contains(&b))
 }
 
 type CfgSets = Option<(BTreeSet<String>, BTreeSet<String>)>;
@@ -195,14 +200,8 @@ fn cfgs_mutually_exclusive(a: &CfgSets, b: &CfgSets) -> bool {
         return true;
     }
     for fa in &a.0 {
-        if let Some(ga) = cfg_group(fa) {
-            for fb in &b.0 {
-                if let Some(gb) = cfg_group(fb) {
-                    if ga != gb {
-                        return true;
-                    }
-                }
-            }
+        if b.0.iter().any(|fb| no_target_has_both(fa, fb)) {
+            return true;
         }
     }
     false

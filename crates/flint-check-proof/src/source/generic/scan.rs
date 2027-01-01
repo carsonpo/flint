@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::ast::RawTy;
+use super::super::dups::is_item_start;
 use super::super::lex::{Tok, end_of_spec_without_body};
 use super::expand::{MAX_CHECKER_MONO_DEPTH, MonoState, UnprovenGenericFn, UnprovenGenericMethod};
 use super::subst::subst_raw_ty;
@@ -597,7 +598,9 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
                     }
                     let (ptys, rty) = self.parse_fn_sig_types(None);
                     self.state.fn_sigs.entry(fname).or_insert((ptys, rty));
-                    self.skip_item_body();
+                    if !is_item_start(&self.toks, self.i) {
+                        self.skip_item_body();
+                    }
                 }
                 continue;
             }
@@ -741,7 +744,9 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
         }
     }
 
+    /// Goes to the end of an item. One without a body (`extern fn`) ends where the next one starts.
     fn skip_item_body(&mut self) {
+        let start = self.i;
         while !matches!(self.peek(), Tok::Eof) {
             if self.eat_kw("with") && matches!(self.peek(), Tok::LBrace) {
                 self.skip_balanced_braces();
@@ -751,7 +756,7 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
                 self.skip_balanced_braces();
                 break;
             }
-            if self.eat(&Tok::Semi) {
+            if self.eat(&Tok::Semi) || self.i > start && is_item_start(&self.toks, self.i) {
                 break;
             }
             self.next();
@@ -805,7 +810,8 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
                 self.skip_balanced_braces();
                 continue;
             }
-            if self.eat(&Tok::Semi) {
+            // An `extern fn` has no body: what follows is the next item, with calls of its own.
+            if self.eat(&Tok::Semi) || is_item_start(&self.toks, self.i) {
                 return Ok(());
             }
             self.next();
