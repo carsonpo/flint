@@ -1063,6 +1063,24 @@ impl<'a> VcgContext<'a> {
         }
     }
 
+    /// A `bool` value that is a formula: a comparison, `&&`, `||`, `=>`, `forall`, `exists`, or `!`
+    /// of a `bool`. `!` of an integer is a different operation.
+    fn is_truth_value(&self, expr: &Expr, bound: &[String]) -> bool {
+        match &expr.kind {
+            ExprKind::Forall { .. } | ExprKind::Exists { .. } => true,
+            ExprKind::Binary { op, .. } => matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                    | BinOp::And | BinOp::Or | BinOp::Implies
+            ),
+            ExprKind::Not(inner) => {
+                self.is_truth_value(inner, bound)
+                    || self.infer_expr_int_ty_bound(inner, None, bound) == Some(IntType::Bool)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn lift_term(&self, expr: &Expr) -> Result<Term, String> {
         self.lift_term_bound(expr, &[])
     }
@@ -1123,6 +1141,9 @@ impl<'a> VcgContext<'a> {
                     | IntType::Isize
                     | IntType::Bool => Ok(t),
                 }
+            }
+            _ if self.is_truth_value(expr, bound) => {
+                Ok(Term::ite(self.lift_formula_bound(expr, bound)?, Term::int(1), Term::int(0)))
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 match op {

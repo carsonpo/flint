@@ -335,7 +335,8 @@ impl<'a> VcgContext<'a> {
                 .and_then(|arr| self.arr_elem_int_tys.get(&arr).copied()),
             ExprKind::Cast { ty, .. } => IntType::from_type_expr(ty),
             ExprKind::Neg(inner) => self.infer_expr_int_ty_bound(inner, expected, forall_bound).or(expected),
-            ExprKind::Not(_) => Some(IntType::Bool),
+            // `!` of an integer is an integer.
+            ExprKind::Not(x) => self.infer_expr_int_ty_bound(x, expected, forall_bound),
             ExprKind::Binary { op, lhs, rhs } => match op {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
                 | BinOp::And | BinOp::Or | BinOp::Implies => Some(IntType::Bool),

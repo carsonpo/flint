@@ -221,6 +221,7 @@ theorem sorted_all(xs: Slice<u64>)
 | Control | `if`, `match`, `if let`, `while`, `for`, `break`, `continue`, `return`, and loops in loops. |
 | Functions | Functions that call themselves or each other, with `decreases`. Generic functions, for each type that the program uses. The program must use the function one time or more. |
 | Conditions | `forall`, `exists`, `match`, `old`, `=>`, "and", "or", and your own `spec fn`. |
+| Comparisons as values | A comparison can be a `bool` value, for example `result == (x > 3)` or `let big = x > 3`. |
 | Effects | `Alloc`, for example to `push` to a buffer. |
 
 ### Products of variables
@@ -256,7 +257,6 @@ The compiler rejects a proof that uses one of these. It does not ignore them.
 | `f32`, `f64` and `str` | Use integers, and `Slice<u8>` for text. |
 | `?`, `defer` and `while let` | Use `match` and `while`. |
 | `Buf<T>::zeros` | Use `Buf<T>::new` and `push`. Or let the caller make the buffer, and use it as `inout`. |
-| A result that is a comparison, such as `result == (x > 3)` | Return 1 or 0, with one condition for each. |
 | Array literals, such as `[1, 2, 3]` | Use an array as a parameter. |
 | An `enum` that contains a struct or a different `enum` | Return the numbers in `inout` parameters. |
 | A condition about the field of a struct that the function returns | Change the struct as an `inout` parameter. |

@@ -804,7 +804,9 @@ impl<'a> LiftCtx<'a> {
             AstExpr::Index(base, _) => self.resolve_slice_var(base).and_then(|a| self.arr_elem_tys.get(&a).copied()),
             AstExpr::Cast(_, ty) => IntTy::from_name(ty),
             AstExpr::Neg(x) => self.infer_int_ty_bound(x, expected, forall_bound).or(expected),
-            AstExpr::Not(_) | AstExpr::Cmp(..) | AstExpr::Logic { .. } | AstExpr::Implies(..) | AstExpr::Forall { .. } | AstExpr::Exists { .. } => Some(IntTy::Bool),
+            // `!` of an integer is an integer.
+            AstExpr::Not(x) => self.infer_int_ty_bound(x, expected, forall_bound),
+            AstExpr::Cmp(..) | AstExpr::Logic { .. } | AstExpr::Implies(..) | AstExpr::Forall { .. } | AstExpr::Exists { .. } => Some(IntTy::Bool),
             AstExpr::Bin(..) if Self::is_pure_lit(e) => expected,
             AstExpr::Bin(op, lhs, rhs) => self.op_int_ty(Some(*op), lhs, rhs, expected, forall_bound),
             AstExpr::Min(a, b) | AstExpr::Max(a, b) => self.arms_int_ty(&[a, b], forall_bound),
@@ -880,6 +882,15 @@ impl<'a> LiftCtx<'a> {
         }
     }
 
+    /// A `bool` value that is a formula. `!` of an integer is a different operation.
+    fn is_truth_value(&self, e: &AstExpr, bound: &[String]) -> bool {
+        match e {
+            AstExpr::Cmp(..) | AstExpr::Logic { .. } | AstExpr::Implies(..) | AstExpr::Forall { .. } | AstExpr::Exists { .. } => true,
+            AstExpr::Not(x) => self.is_truth_value(x, bound) || self.infer_int_ty_bound(x, None, bound) == Some(IntTy::Bool),
+            _ => false,
+        }
+    }
+
     pub(super) fn lift_term(&self, e: &AstExpr) -> Result<Term, String> {
         self.lift_term_bound(e, &[])
     }
@@ -918,6 +929,9 @@ impl<'a> LiftCtx<'a> {
                     }
                 }
                 Err(format!("unsupported `old({root}.{})` in proof term", path.join(".")))
+            }
+            _ if self.is_truth_value(e, bound) => {
+                Ok(Term::ite(self.lift_formula_bound(e, bound)?, Term::Int(BigInt::one()), Term::Int(BigInt::zero())))
             }
             AstExpr::Neg(x) => Ok(Term::Bin(BinOp::Sub, Box::new(Term::Int(BigInt::zero())), Box::new(self.lift_term_bound(x, bound)?))),
             AstExpr::Field(base, f) => {
