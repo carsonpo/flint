@@ -1,7 +1,7 @@
 use super::lift::{EnumExprVal, subst_ast_expr};
 use super::simd::SimdWidthSym;
 use super::types::{
-    EnumSchema, IntType, LeafFieldKind, ResolvedFieldKind, SpecKind, SpecParamKind,
+    EnumSchema, PayTy, IntType, LeafFieldKind, ResolvedFieldKind, SpecKind, SpecParamKind,
     VcgContext, elem_type_bounds, extract_field_path,
     format_type_expr, is_enum_ctor_callee, parse_buf_ctor, parse_opaque_buf_ctor,
     resolve_enum_schema, resolve_field_path_type, ret_leaves, struct_path_var,
@@ -90,7 +90,7 @@ impl<'a> VcgContext<'a> {
                                 self.register_local_struct(name, &st);
                             }
                             other => {
-                                if let Some(es) = resolve_enum_schema(other, &self.enums) {
+                                if let Some(es) = resolve_enum_schema(other, &self.enums, &self.structs) {
                                     self.register_enum_var(name, &es);
                                 } else if let Some(it) = IntType::from_type_expr(other) {
                                     self.var_int_tys.insert(name.clone(), it);
@@ -116,7 +116,7 @@ impl<'a> VcgContext<'a> {
                                 }
                             } else if ret_leaves(&cf.ret_ty, &self.structs).is_some() {
                                 self.register_ret_leaves(name, &cf.ret_ty);
-                            } else if let Some(es) = resolve_enum_schema(&cf.ret_ty, &self.enums) {
+                            } else if let Some(es) = resolve_enum_schema(&cf.ret_ty, &self.enums, &self.structs) {
                                 self.register_enum_var(name, &es);
                             } else if let Some(it) = IntType::from_type_expr(&cf.ret_ty) {
                                 self.var_int_tys.insert(name.clone(), it);
@@ -239,9 +239,13 @@ impl<'a> VcgContext<'a> {
             MatchPat::Variant { variant, binds, .. } => {
                 if let Some(es) = scrut_enum {
                     if let Some((_, ptys)) = es.variant_info(variant) {
-                        let ptys: Vec<IntType> = ptys.to_vec();
-                        for (bp, pit) in binds.iter().zip(ptys.into_iter()) {
-                            self.collect_pat_types_with(bp, None, Some(pit));
+                        for (bp, pty) in binds.iter().zip(ptys) {
+                            match (pty, bp) {
+                                (PayTy::Int(it), _) => self.collect_pat_types_with(bp, None, Some(*it)),
+                                (PayTy::Enum(s), _) => self.collect_pat_types_with(bp, Some(s), None),
+                                (PayTy::Struct(st, _), MatchPat::Bind(n, _)) if n != "_" => self.register_local_struct(n, st),
+                                (PayTy::Struct(..), _) => {}
+                            }
                         }
                     }
                 }
@@ -612,7 +616,7 @@ impl<'a> VcgContext<'a> {
                         .or_else(|| self.infer_enum_expr_schema(rhs, None))
                     {
                         for side in [lhs, rhs] {
-                            if let Some(EnumExprVal::Ctor { schema: cs, vi, payloads }) =
+                            if let Some(EnumExprVal::Ctor { schema: cs, vi, payloads, .. }) =
                                 self.resolve_enum_expr(side, Some(&schema))?
                             {
                                 let ptys = &cs.variants[vi].1;
@@ -985,9 +989,15 @@ impl<'a> VcgContext<'a> {
                 }
             }
             ExprKind::EnumLit { enum_name, variant, payloads, .. } => {
-                let ptys: Vec<IntType> = resolve_enum_schema(&TypeExpr::Named(enum_name.clone()), &self.enums)
-                    .and_then(|s| s.variant_info(variant).map(|(_, ps)| ps.to_vec()))
-                    .unwrap_or_default();
+                let named = resolve_enum_schema(&TypeExpr::Named(enum_name.clone()), &self.enums, &self.structs);
+                let val = match named {
+                    Some(s) if s.variant_info(variant).is_some() => self.resolve_enum_expr(expr, Some(&s))?,
+                    _ => None,
+                };
+                let (payloads, ptys) = match val {
+                    Some(EnumExprVal::Ctor { schema, vi, payloads, .. }) => (payloads, schema.variants[vi].1.clone()),
+                    _ => (payloads.clone(), Vec::new()),
+                };
                 for (i, pe) in payloads.iter().enumerate() {
                     self.collect_arith_safety_bound(pe, ptys.get(i).copied(), forall_bound, out)?;
                     if let Some(&pit) = ptys.get(i) {
@@ -1002,7 +1012,7 @@ impl<'a> VcgContext<'a> {
                 } else {
                     None
                 };
-                if let Some(EnumExprVal::Ctor { schema, vi, payloads }) = &enum_val {
+                if let Some(EnumExprVal::Ctor { schema, vi, payloads, .. }) = &enum_val {
                     let ptys = &schema.variants[*vi].1;
                     for (pe, &pit) in payloads.iter().zip(ptys.iter()) {
                         self.collect_arith_safety_bound(pe, Some(pit), forall_bound, out)?;

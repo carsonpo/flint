@@ -1,9 +1,9 @@
 use super::lift::EnumExprVal;
 use super::types::{
     ENTRY_DECREASES_VAR, EnumSchema, IntType, LeafFieldKind, ParamKind, ResolvedFieldKind,
-    U64_MAX, VcgContext, conversion_goal, enum_domain_axioms, enum_domain_axioms_for, enum_payload_var,
+    U64_MAX, VcgContext, conversion_goal, enum_domain_axioms, enum_domain_axioms_for,
     enum_tag_var, expr_contains_old, extract_field_path, flatten_struct_fields,
-    old_enum_payload_var, old_enum_tag_var, old_slice_name, old_struct_path_var, old_var_name,
+    old_enum_tag_var, old_slice_name, old_struct_path_var, old_var_name,
     param_domain_info_with_types, resolve_enum_schema, resolve_field_path_type, struct_path_var,
     ret_leaves, struct_domain_axioms, subst_enum_var_to_var, subst_struct_var_to_var,
 };
@@ -161,14 +161,14 @@ impl<'a> VcgContext<'a> {
                         for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                             let mut vps = Vec::with_capacity(ptys.len());
                             for pi in 0..ptys.len() {
-                                let cpv = enum_payload_var(caller_e, vi, pi);
+                                let cpv = schema.slot_var(caller_e, vi, pi);
                                 let ppv = self.fresh_var(&cpv);
                                 inout_scalar_substs.push((
-                                    enum_payload_var(&p.name, vi, pi),
+                                    schema.slot_var(&p.name, vi, pi),
                                     cpv,
                                     ppv.clone(),
                                     None,
-                                    Some(old_enum_payload_var(&p.name, vi, pi)),
+                                    Some(schema.old_slot_var(&p.name, vi, pi)),
                                 ));
                                 vps.push(ppv);
                             }
@@ -193,11 +193,11 @@ impl<'a> VcgContext<'a> {
                                 for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                                     for pi in 0..ptys.len() {
                                         let cp = if is_old {
-                                            old_enum_payload_var(&caller_e, vi, pi)
+                                            schema.old_slot_var(&caller_e, vi, pi)
                                         } else {
-                                            enum_payload_var(&caller_e, vi, pi)
+                                            schema.slot_var(&caller_e, vi, pi)
                                         };
-                                        scalar_substs.push((enum_payload_var(&p.name, vi, pi), Term::var(&cp)));
+                                        scalar_substs.push((schema.slot_var(&p.name, vi, pi), Term::var(&cp)));
                                     }
                                 }
                             }
@@ -207,12 +207,12 @@ impl<'a> VcgContext<'a> {
                                     if vj == vi {
                                         for (pi, pe) in payloads.iter().enumerate() {
                                             let pt = self.lift_term(pe).map_err(|m| (pe.span, m))?;
-                                            scalar_substs.push((enum_payload_var(&p.name, vj, pi), pt));
+                                            scalar_substs.push((schema.slot_var(&p.name, vj, pi), pt));
                                         }
                                     } else {
                                         for pi in 0..ptys.len() {
                                             let pt = Term::var(self.fresh_var("__enum_unused"));
-                                            scalar_substs.push((enum_payload_var(&p.name, vj, pi), pt));
+                                            scalar_substs.push((schema.slot_var(&p.name, vj, pi), pt));
                                         }
                                     }
                                 }
@@ -452,7 +452,7 @@ impl<'a> VcgContext<'a> {
         for p in &callee.params {
             self.local_names.insert(p.name.clone());
         }
-        let callee_ret_enum: Option<EnumSchema> = resolve_enum_schema(&callee.ret_ty, &self.enums);
+        let callee_ret_enum: Option<EnumSchema> = resolve_enum_schema(&callee.ret_ty, &self.enums, &self.structs);
         let callee_ret_buf: Option<IntType> = match &callee.ret_ty {
             TypeExpr::Buf(elem) => IntType::from_type_expr(elem),
             _ => None,
@@ -781,8 +781,8 @@ impl<'a> VcgContext<'a> {
         let cont = Formula::implies(Formula::and(ens), post_sub);
         let mut arg_safety = Vec::new();
         for (p, a) in callee.params.iter().zip(args.iter()) {
-            if let Some(es) = resolve_enum_schema(&p.ty, &self.enums) {
-                if let Some(EnumExprVal::Ctor { schema: cs, vi, payloads }) =
+            if let Some(es) = resolve_enum_schema(&p.ty, &self.enums, &self.structs) {
+                if let Some(EnumExprVal::Ctor { schema: cs, vi, payloads, .. }) =
                     self.resolve_enum_expr(&a.expr, Some(&es)).map_err(|m| (a.span, m))?
                 {
                     let ptys = &cs.variants[vi].1;

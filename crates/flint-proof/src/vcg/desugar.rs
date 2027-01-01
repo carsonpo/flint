@@ -406,7 +406,7 @@ pub(super) fn desugar_nested_pure_calls(
                 return None;
             }
             if IntType::from_type_expr(&cf.ret_ty).is_some()
-                || resolve_enum_schema(&cf.ret_ty, self.enums).is_some()
+                || resolve_enum_schema(&cf.ret_ty, self.enums, self.structs).is_some()
                 || ret_leaves(&cf.ret_ty, self.structs).is_some()
             {
                 Some(Some(cf.ret_ty.clone()))
@@ -441,7 +441,7 @@ pub(super) fn desugar_nested_pure_calls(
                 return None;
             }
             if IntType::from_type_expr(&mf.ret_ty).is_some()
-                || resolve_enum_schema(&mf.ret_ty, self.enums).is_some()
+                || resolve_enum_schema(&mf.ret_ty, self.enums, self.structs).is_some()
                 || ret_leaves(&mf.ret_ty, self.structs).is_some()
             {
                 Some(mf.ret_ty.clone())

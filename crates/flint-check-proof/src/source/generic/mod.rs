@@ -16,7 +16,7 @@ mod scan;
 mod scan_expr;
 mod scan_primary;
 mod subst;
-mod types;
+pub(super) mod types;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

@@ -16,42 +16,151 @@ pub struct VcObligation {
     pub goal: Formula,
 }
 
+/// A value in a variant of an enum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayTy {
+    Int(IntType),
+    /// A struct that contains only numbers, with the path to each one.
+    Struct(String, Vec<(Vec<String>, IntType)>),
+    Enum(Box<EnumSchema>),
+}
+
+impl PayTy {
+    pub(super) fn from_type_expr(
+        ty: &TypeExpr,
+        enums: &BTreeMap<String, &EnumDecl>,
+        structs: &BTreeMap<String, &StructDecl>,
+    ) -> Option<Self> {
+        pay_ty(ty, enums, structs, &mut Vec::new())
+    }
+
+    fn name(&self) -> String {
+        match self {
+            PayTy::Int(t) => t.as_str().to_string(),
+            PayTy::Struct(n, _) => n.clone(),
+            PayTy::Enum(s) => s.name.clone(),
+        }
+    }
+
+    /// The numbers that hold this value: the end of the name, the type, and the largest tag.
+    fn slots(&self, out: &mut Vec<(String, IntType, Option<usize>)>, at: &str) {
+        match self {
+            PayTy::Int(t) => out.push((at.to_string(), *t, None)),
+            PayTy::Struct(_, leaves) => {
+                out.extend(leaves.iter().map(|(path, t)| (struct_path_var(at, path), *t, None)));
+            }
+            PayTy::Enum(s) => {
+                out.push((enum_tag_var(at), IntType::U64, Some(s.variants.len() - 1)));
+                for (vi, slots) in s.slots.iter().enumerate() {
+                    out.extend(slots.iter().map(|(end, t, max)| (format!("{at}__v{vi}_{end}"), *t, *max)));
+                }
+            }
+        }
+    }
+
+    pub(super) fn width(&self) -> usize {
+        let mut out = Vec::new();
+        self.slots(&mut out, "");
+        out.len()
+    }
+}
+
+/// An enum in a proof is a tag and a list of numbers (slots) for each variant. A struct or an enum
+/// in a variant becomes more slots. Its slots have the names of a variable `e__v0_p1`, so the rules
+/// for structs and enums apply to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumSchema {
     pub name: String,
     pub base_name: String,
+    /// The type of each slot.
     pub variants: Vec<(String, Vec<IntType>)>,
+    /// The values as the program declares them.
+    pub pays: Vec<Vec<PayTy>>,
+    slots: Vec<Vec<(String, IntType, Option<usize>)>>,
 }
 
 impl EnumSchema {
-    pub(super) fn option(t: IntType) -> Self {
-        Self {
-            name: format!("Option<{}>", t.as_str()),
-            base_name: "Option".to_string(),
-            variants: vec![
-                ("None".to_string(), Vec::new()),
-                ("Some".to_string(), vec![t]),
-            ],
+    fn new(name: String, base_name: &str, vs: Vec<(String, Vec<PayTy>)>) -> Self {
+        let mut out = Self { name, base_name: base_name.to_string(), variants: vec![], pays: vec![], slots: vec![] };
+        for (vn, pays) in vs {
+            let mut slots = Vec::new();
+            for (pi, p) in pays.iter().enumerate() {
+                p.slots(&mut slots, &format!("p{pi}"));
+            }
+            out.variants.push((vn, slots.iter().map(|(_, t, _)| *t).collect()));
+            out.pays.push(pays);
+            out.slots.push(slots);
         }
+        out
     }
 
-    pub(super) fn result(t: IntType, e: IntType) -> Self {
-        Self {
-            name: format!("Result<{}, {}>", t.as_str(), e.as_str()),
-            base_name: "Result".to_string(),
-            variants: vec![
-                ("Ok".to_string(), vec![t]),
-                ("Err".to_string(), vec![e]),
-            ],
-        }
+    pub(super) fn option(t: PayTy) -> Self {
+        let name = format!("Option<{}>", t.name());
+        Self::new(name, "Option", vec![("None".to_string(), Vec::new()), ("Some".to_string(), vec![t])])
     }
 
-    pub(super) fn variant_info(&self, variant: &str) -> Option<(usize, &[IntType])> {
-        self.variants
-            .iter()
-            .enumerate()
-            .find(|(_, (vn, _))| vn == variant)
-            .map(|(i, (_, ptys))| (i, ptys.as_slice()))
+    pub(super) fn result(t: PayTy, e: PayTy) -> Self {
+        let name = format!("Result<{}, {}>", t.name(), e.name());
+        Self::new(name, "Result", vec![("Ok".to_string(), vec![t]), ("Err".to_string(), vec![e])])
+    }
+
+    /// The number of a variant and the types of its values.
+    pub(super) fn variant_info(&self, variant: &str) -> Option<(usize, &[PayTy])> {
+        let vi = self.variants.iter().position(|(vn, _)| vn == variant)?;
+        Some((vi, &self.pays[vi]))
+    }
+
+    /// The name of slot `si` of variant `vi`, for the enum variable `var`.
+    pub(super) fn slot_var(&self, var: &str, vi: usize, si: usize) -> String {
+        format!("{var}__v{vi}_{}", self.slots[vi][si].0)
+    }
+
+    pub(super) fn old_slot_var(&self, var: &str, vi: usize, si: usize) -> String {
+        format!("__old_{}", self.slot_var(var, vi, si))
+    }
+
+    /// The structs and enums in this enum, as variables.
+    pub(super) fn nested_vars(&self, var: &str) -> Vec<(String, &PayTy)> {
+        let mut out = Vec::new();
+        for (vi, pays) in self.pays.iter().enumerate() {
+            for (pi, p) in pays.iter().enumerate() {
+                let name = enum_payload_var(var, vi, pi);
+                if let PayTy::Enum(s) = p {
+                    out.extend(s.nested_vars(&name));
+                }
+                if !matches!(p, PayTy::Int(_)) {
+                    out.push((name, p));
+                }
+            }
+        }
+        out
+    }
+
+    /// The facts that make the slots `a` and `b` of variant `vi` equal. The slots of a variant that
+    /// a nested enum does not have at this time have no effect.
+    pub(super) fn slots_eq(&self, vi: usize, a: &[Term], b: &[Term]) -> Vec<Formula> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for p in &self.pays[vi] {
+            let end = at + p.width();
+            let (x, y) = (&a[at..end], &b[at..end]);
+            at = end;
+            let PayTy::Enum(s) = p else {
+                out.extend(x.iter().zip(y).map(|(x, y)| Formula::Eq(x.clone(), y.clone())));
+                continue;
+            };
+            out.push(Formula::Eq(x[0].clone(), y[0].clone()));
+            let mut k = 1;
+            for (nvi, slots) in s.slots.iter().enumerate().filter(|(_, slots)| !slots.is_empty()) {
+                let r = k..k + slots.len();
+                k = r.end;
+                out.push(Formula::implies(
+                    Formula::Eq(x[0].clone(), Term::int(nvi as i128)),
+                    Formula::and(s.slots_eq(nvi, &x[r.clone()], &y[r])),
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -394,28 +503,28 @@ impl<'a> VcgContext<'a> {
         self.unsigned_vars.insert(tv);
         for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
             for (pi, &pit) in ptys.iter().enumerate() {
-                let pv = enum_payload_var(var, vi, pi);
+                let pv = schema.slot_var(var, vi, pi);
                 self.var_int_tys.insert(pv.clone(), pit);
                 if !pit.is_signed() {
                     self.unsigned_vars.insert(pv);
+                }
+            }
+        }
+        for (name, p) in schema.nested_vars(var) {
+            match p {
+                PayTy::Int(_) => {}
+                PayTy::Struct(st, _) => {
+                    self.var_struct_tys.insert(name, st.clone());
+                }
+                PayTy::Enum(s) => {
+                    self.var_enum_tys.insert(name, (**s).clone());
                 }
             }
         }
     }
 
     pub(super) fn register_old_enum_slot_tys(&mut self, var: &str, schema: &EnumSchema) {
-        let tv = old_enum_tag_var(var);
-        self.var_int_tys.insert(tv.clone(), IntType::U64);
-        self.unsigned_vars.insert(tv);
-        for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
-            for (pi, &pit) in ptys.iter().enumerate() {
-                let pv = old_enum_payload_var(var, vi, pi);
-                self.var_int_tys.insert(pv.clone(), pit);
-                if !pit.is_signed() {
-                    self.unsigned_vars.insert(pv);
-                }
-            }
-        }
+        self.register_enum_slot_tys(&format!("__old_{var}"), schema);
     }
 
     pub(super) fn enum_var_schema(&self, var: &str) -> Option<&EnumSchema> {
@@ -468,10 +577,6 @@ pub(super) fn old_enum_tag_var(var: &str) -> String {
     format!("__old_{var}__tag")
 }
 
-pub(super) fn old_enum_payload_var(var: &str, vi: usize, pi: usize) -> String {
-    format!("__old_{var}__v{vi}_p{pi}")
-}
-
 pub(super) fn enum_domain_axioms_for(
     tag_var: &str,
     payload_var: impl Fn(usize, usize) -> String,
@@ -487,7 +592,10 @@ pub(super) fn enum_domain_axioms_for(
         }
         let mut bs = Vec::with_capacity(ptys.len() * 2);
         for (pi, &pit) in ptys.iter().enumerate() {
-            let (lo, hi) = pit.bounds();
+            let (lo, mut hi) = pit.bounds();
+            if let Some(max) = schema.slots[vi][pi].2 {
+                hi = BigInt::from_u64(max as u64);
+            }
             let pv = payload_var(vi, pi);
             bs.push(Formula::Ge(Term::var(&pv), Term::big(lo)));
             bs.push(Formula::Le(Term::var(&pv), Term::big(hi)));
@@ -501,13 +609,13 @@ pub(super) fn enum_domain_axioms_for(
 }
 
 pub(super) fn enum_domain_axioms(var: &str, schema: &EnumSchema) -> Vec<Formula> {
-    enum_domain_axioms_for(&enum_tag_var(var), |vi, pi| enum_payload_var(var, vi, pi), schema)
+    enum_domain_axioms_for(&enum_tag_var(var), |vi, pi| schema.slot_var(var, vi, pi), schema)
 }
 
 pub(super) fn old_enum_domain_axioms(var: &str, schema: &EnumSchema) -> Vec<Formula> {
     enum_domain_axioms_for(
         &old_enum_tag_var(var),
-        |vi, pi| old_enum_payload_var(var, vi, pi),
+        |vi, pi| schema.old_slot_var(var, vi, pi),
         schema,
     )
 }
@@ -522,8 +630,8 @@ pub(super) fn subst_enum_var_to_var(
     for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
         for pi in 0..ptys.len() {
             f = f.subst(
-                &enum_payload_var(dst, vi, pi),
-                &Term::var(enum_payload_var(src, vi, pi)),
+                &schema.slot_var(dst, vi, pi),
+                &Term::var(schema.slot_var(src, vi, pi)),
             );
         }
     }
@@ -535,8 +643,8 @@ pub(super) fn subst_old_enum_to_var(mut f: Formula, var: &str, schema: &EnumSche
     for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
         for pi in 0..ptys.len() {
             f = f.subst(
-                &old_enum_payload_var(var, vi, pi),
-                &Term::var(enum_payload_var(var, vi, pi)),
+                &schema.old_slot_var(var, vi, pi),
+                &Term::var(schema.slot_var(var, vi, pi)),
             );
         }
     }
@@ -546,6 +654,7 @@ pub(super) fn subst_old_enum_to_var(mut f: Formula, var: &str, schema: &EnumSche
 pub(super) fn subst_enum_var_to_ctor(
     mut f: Formula,
     dst: &str,
+    schema: &EnumSchema,
     vi: usize,
     payload_terms: &[Term],
 ) -> Formula {
@@ -553,50 +662,75 @@ pub(super) fn subst_enum_var_to_ctor(
     // A payload can read the old payloads of `dst` (`e = V(<e.1>, <e.0>)`), so all the slots get
     // their new values together.
     for pi in 0..payload_terms.len() {
-        let slot = enum_payload_var(dst, vi, pi);
+        let slot = schema.slot_var(dst, vi, pi);
         f = f.subst(&slot, &Term::var(new_value_var(&slot)));
     }
     for (pi, pt) in payload_terms.iter().enumerate() {
-        f = f.subst(&new_value_var(&enum_payload_var(dst, vi, pi)), pt);
+        f = f.subst(&new_value_var(&schema.slot_var(dst, vi, pi)), pt);
     }
     f
+}
+
+fn pay_ty(
+    ty: &TypeExpr,
+    enums: &BTreeMap<String, &EnumDecl>,
+    structs: &BTreeMap<String, &StructDecl>,
+    open: &mut Vec<String>,
+) -> Option<PayTy> {
+    if let Some(t) = IntType::from_type_expr(ty) {
+        return Some(PayTy::Int(t));
+    }
+    if let TypeExpr::Named(n) = ty {
+        if structs.contains_key(n) {
+            let leaves = flatten_struct_fields(n, structs)?.into_iter().map(|(path, kind)| match kind {
+                LeafFieldKind::Scalar { ty, lo, hi, .. } => (ty.bounds() == (lo, hi)).then_some((path, ty)),
+                _ => None,
+            });
+            return Some(PayTy::Struct(n.clone(), leaves.collect::<Option<_>>()?));
+        }
+    }
+    enum_schema(ty, enums, structs, open).map(|s| PayTy::Enum(Box::new(s)))
+}
+
+/// `open` contains the enums that this one is in, because an enum cannot contain itself.
+fn enum_schema(
+    ty: &TypeExpr,
+    enums: &BTreeMap<String, &EnumDecl>,
+    structs: &BTreeMap<String, &StructDecl>,
+    open: &mut Vec<String>,
+) -> Option<EnumSchema> {
+    match ty {
+        TypeExpr::Generic { name, args } if name == "Option" && args.len() == 1 => {
+            Some(EnumSchema::option(pay_ty(&args[0], enums, structs, open)?))
+        }
+        TypeExpr::Generic { name, args } if name == "Result" && args.len() == 2 => {
+            let t = pay_ty(&args[0], enums, structs, open)?;
+            Some(EnumSchema::result(t, pay_ty(&args[1], enums, structs, open)?))
+        }
+        TypeExpr::Named(n) => {
+            let ed = enums.get(n)?;
+            if !ed.type_params.is_empty() || ed.variants.is_empty() || open.contains(n) {
+                return None;
+            }
+            open.push(n.clone());
+            let vs = ed.variants.iter().map(|v| {
+                let pays = v.payloads.iter().map(|p| pay_ty(p, enums, structs, open)).collect::<Option<_>>()?;
+                Some((v.name.clone(), pays))
+            });
+            let vs = vs.collect::<Option<_>>();
+            open.pop();
+            Some(EnumSchema::new(ed.name.clone(), &ed.name, vs?))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn resolve_enum_schema(
     ty: &TypeExpr,
     enums: &BTreeMap<String, &EnumDecl>,
+    structs: &BTreeMap<String, &StructDecl>,
 ) -> Option<EnumSchema> {
-    match ty {
-        TypeExpr::Generic { name, args } if name == "Option" && args.len() == 1 => {
-            let t = IntType::from_type_expr(&args[0])?;
-            Some(EnumSchema::option(t))
-        }
-        TypeExpr::Generic { name, args } if name == "Result" && args.len() == 2 => {
-            let t = IntType::from_type_expr(&args[0])?;
-            let e = IntType::from_type_expr(&args[1])?;
-            Some(EnumSchema::result(t, e))
-        }
-        TypeExpr::Named(n) => {
-            let ed = enums.get(n)?;
-            if !ed.type_params.is_empty() || ed.variants.is_empty() {
-                return None;
-            }
-            let mut variants = Vec::with_capacity(ed.variants.len());
-            for v in &ed.variants {
-                let mut ptys = Vec::with_capacity(v.payloads.len());
-                for pty in &v.payloads {
-                    ptys.push(IntType::from_type_expr(pty)?);
-                }
-                variants.push((v.name.clone(), ptys));
-            }
-            Some(EnumSchema {
-                name: ed.name.clone(),
-                base_name: ed.name.clone(),
-                variants,
-            })
-        }
-        _ => None,
-    }
+    enum_schema(ty, enums, structs, &mut Vec::new())
 }
 
 pub(super) fn is_enum_ctor_callee(callee: &str, enums: &BTreeMap<String, &EnumDecl>) -> bool {
@@ -1022,20 +1156,20 @@ pub(super) fn validate_verified_type(
             }
         }
         TypeExpr::Named(n) if allow_structs && enums.contains_key(n) => {
-            if resolve_enum_schema(ty, enums).is_some() {
+            if resolve_enum_schema(ty, enums, structs).is_some() {
                 Ok(())
             } else {
                 Err(format!(
-                    "enum `{n}` has non-scalar or generic payloads and is not supported in verified code"
+                    "enum `{n}` is not supported in verified code: a variant can contain integers, `bool`, structs of these, and enums of these"
                 ))
             }
         }
         TypeExpr::Generic { name, args } if allow_structs && (name == "Option" || name == "Result") => {
-            if resolve_enum_schema(ty, enums).is_some() {
+            if resolve_enum_schema(ty, enums, structs).is_some() {
                 Ok(())
             } else {
                 Err(format!(
-                    "unsupported generic enum `{}` in verified code (payloads must be scalar integers/bool)",
+                    "unsupported generic enum `{}` in verified code (it can contain integers, `bool`, structs of these, and enums of these)",
                     format_type_expr(&TypeExpr::Generic { name: name.clone(), args: args.clone() })
                 ))
             }
@@ -1131,20 +1265,20 @@ pub(super) fn validate_verified_return_type(
             }
         }
         TypeExpr::Named(n) if enums.contains_key(n) => {
-            if resolve_enum_schema(ty, enums).is_some() {
+            if resolve_enum_schema(ty, enums, structs).is_some() {
                 Ok(())
             } else {
                 Err(format!(
-                    "enum `{n}` has non-scalar or generic payloads and is not supported in verified code"
+                    "enum `{n}` is not supported in verified code: a variant can contain integers, `bool`, structs of these, and enums of these"
                 ))
             }
         }
         TypeExpr::Generic { name, args } if name == "Option" || name == "Result" => {
-            if resolve_enum_schema(ty, enums).is_some() {
+            if resolve_enum_schema(ty, enums, structs).is_some() {
                 Ok(())
             } else {
                 Err(format!(
-                    "unsupported generic enum `{}` in verified code (payloads must be scalar integers/bool)",
+                    "unsupported generic enum `{}` in verified code (it can contain integers, `bool`, structs of these, and enums of these)",
                     format_type_expr(&TypeExpr::Generic { name: name.clone(), args: args.clone() })
                 ))
             }
@@ -1235,7 +1369,7 @@ pub(super) fn param_domain_info_with_types(
             return (ParamKind::Struct(n.clone()), None);
         }
     }
-    if let Some(schema) = resolve_enum_schema(ty, enums) {
+    if let Some(schema) = resolve_enum_schema(ty, enums, structs) {
         return (ParamKind::Enum(schema), None);
     }
     param_domain_info(ty)
@@ -1402,7 +1536,7 @@ pub(crate) fn summarize_fn_contracts(
     );
     ctx.fn_ret_int_ty = IntType::from_type_expr(&f.ret_ty);
     ctx.fn_ret_is_type_param = matches!(&f.ret_ty, TypeExpr::Named(n) if f.type_params.iter().any(|tp| tp == n));
-    if let Some(es) = resolve_enum_schema(&f.ret_ty, enums) {
+    if let Some(es) = resolve_enum_schema(&f.ret_ty, enums, structs) {
         ctx.register_enum_slot_tys("result", &es);
         ctx.fn_ret_enum_ty = Some(es);
     } else if ret_leaves(&f.ret_ty, structs).is_some() {

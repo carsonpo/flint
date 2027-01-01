@@ -1,9 +1,9 @@
 use super::simd::{SIMD_U8_LANES_SYM, SimdVecSym};
 use super::spec::{subst_spec_formula, subst_spec_term};
 use super::types::{
-    EnumSchema, IntType, ResolvedFieldKind, SpecBody, SpecDef, SpecKind, SpecParamKind, U64_MAX,
+    EnumSchema, PayTy, IntType, ResolvedFieldKind, SpecBody, SpecDef, SpecKind, SpecParamKind, U64_MAX,
     VcgContext, encode_specfn_symbol, enum_payload_var, enum_tag_var, extract_field_path,
-    format_type_expr, is_power_of_two_u64, old_enum_payload_var, old_enum_tag_var,
+    format_type_expr, is_power_of_two_u64, old_enum_tag_var,
     old_struct_path_var, old_var_name, resolve_enum_schema, resolve_field_path_type,
     struct_path_var,
 };
@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone)]
 pub(super) enum EnumExprVal {
     Var { name: String, is_old: bool, schema: EnumSchema },
-    Ctor { schema: EnumSchema, vi: usize, payloads: Vec<Expr> },
+    /// `payloads` has an expression for each slot, and `args` has the expressions of the program.
+    Ctor { schema: EnumSchema, vi: usize, payloads: Vec<Expr>, args: Vec<Expr> },
 }
 
 impl EnumExprVal {
@@ -39,11 +40,29 @@ impl EnumExprVal {
                 Some(Expr { kind: ExprKind::Var(enum_payload_var(name, vi, pi)), span })
             }
             EnumExprVal::Var { name, is_old: true, .. } => {
-                Some(Expr { kind: ExprKind::Var(old_enum_payload_var(name, vi, pi)), span })
+                Some(Expr { kind: ExprKind::Var(format!("__old_{}", enum_payload_var(name, vi, pi))), span })
             }
-            EnumExprVal::Ctor { vi: cvi, payloads, .. } if *cvi == vi => payloads.get(pi).cloned(),
+            EnumExprVal::Ctor { vi: cvi, args, .. } if *cvi == vi => args.get(pi).cloned(),
             _ => None,
         }
+    }
+}
+
+/// The expression for one field of the struct `e`.
+pub(super) fn struct_leaf_expr(e: &Expr, path: &[String]) -> Result<Expr, String> {
+    let Some((first, rest)) = path.split_first() else {
+        return Ok(e.clone());
+    };
+    match &e.kind {
+        ExprKind::StructLit { fields, .. } => match fields.iter().find(|(n, _)| n == first) {
+            Some((_, fe)) => struct_leaf_expr(fe, rest),
+            None => Err(format!("the struct value has no field `{first}`")),
+        },
+        ExprKind::Var(_) | ExprKind::Field { .. } => {
+            let kind = ExprKind::Field { base: Box::new(e.clone()), field: first.clone() };
+            struct_leaf_expr(&Expr { kind, span: e.span }, rest)
+        }
+        _ => Err("put the struct in a `let` before you put it in an enum in verified code".to_string()),
     }
 }
 
@@ -347,6 +366,79 @@ pub(super) fn is_canonical_byte_count_spec(spec: &FnDecl) -> bool {
 }
 
 impl<'a> VcgContext<'a> {
+    fn pay_ty(&self, ty: &TypeExpr) -> Option<PayTy> {
+        PayTy::from_type_expr(ty, &self.enums, &self.structs)
+    }
+
+    fn infer_pay_ty(&self, e: &Expr) -> Option<PayTy> {
+        let st = match &e.kind {
+            ExprKind::StructLit { name, .. } => Some(name),
+            ExprKind::Var(n) => self.var_struct_tys.get(n),
+            _ => None,
+        };
+        if let Some(st) = st {
+            return self.pay_ty(&TypeExpr::Named(st.clone()));
+        }
+        if let Some(s) = self.infer_enum_expr_schema(e, None) {
+            return Some(PayTy::Enum(Box::new(s)));
+        }
+        self.infer_expr_int_ty(e, None).map(PayTy::Int)
+    }
+
+    fn enum_ctor(&self, schema: EnumSchema, vi: usize, args: Vec<Expr>) -> Result<EnumExprVal, String> {
+        let mut payloads = Vec::with_capacity(schema.variants[vi].1.len());
+        for (e, p) in args.iter().zip(&schema.pays[vi]) {
+            self.slot_exprs(e, p, &mut payloads)?;
+        }
+        Ok(EnumExprVal::Ctor { schema, vi, payloads, args })
+    }
+
+    /// The expression for each slot of the value `e`.
+    fn slot_exprs(&self, e: &Expr, pty: &PayTy, out: &mut Vec<Expr>) -> Result<(), String> {
+        let num = |n: usize| Expr { kind: ExprKind::Int(n as u128), span: e.span };
+        match pty {
+            PayTy::Int(_) => out.push(e.clone()),
+            PayTy::Struct(st, leaves) => {
+                let ok = match &e.kind {
+                    ExprKind::StructLit { name, .. } => name == st,
+                    _ => self.resolve_struct_expr(e).is_some_and(|(_, found)| &found == st),
+                };
+                if !ok {
+                    return Err(format!("expected a variable or a literal of the struct `{st}` in the enum"));
+                }
+                for (path, _) in leaves {
+                    out.push(struct_leaf_expr(e, path)?);
+                }
+            }
+            PayTy::Enum(s) => {
+                let Some(ev) = self.resolve_enum_expr(e, Some(s))? else {
+                    return Err(format!("expected a variable or a variant of the enum `{}`", s.name));
+                };
+                match ev {
+                    EnumExprVal::Var { name, is_old, .. } => {
+                        let name = if is_old { format!("__old_{name}") } else { name };
+                        let var = |n: String| Expr { kind: ExprKind::Var(n), span: e.span };
+                        out.push(var(enum_tag_var(&name)));
+                        for (nvi, (_, ptys)) in s.variants.iter().enumerate() {
+                            out.extend((0..ptys.len()).map(|si| var(s.slot_var(&name, nvi, si))));
+                        }
+                    }
+                    EnumExprVal::Ctor { vi, payloads, .. } => {
+                        out.push(num(vi));
+                        for (nvi, (_, ptys)) in s.variants.iter().enumerate() {
+                            if nvi == vi {
+                                out.extend(payloads.iter().cloned());
+                            } else {
+                                out.extend((0..ptys.len()).map(|_| num(0)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn infer_enum_expr_schema(
         &self,
         expr: &Expr,
@@ -364,7 +456,7 @@ impl<'a> VcgContext<'a> {
             }
             ExprKind::EnumLit { enum_name, type_args, .. } => {
                 if enum_name == "Option" {
-                    if let Some(ta) = type_args.first().and_then(IntType::from_type_expr) {
+                    if let Some(ta) = type_args.first().and_then(|t| self.pay_ty(t)) {
                         return Some(EnumSchema::option(ta));
                     }
                     return expected.filter(|s| s.base_name == "Option").cloned();
@@ -372,15 +464,15 @@ impl<'a> VcgContext<'a> {
                 if enum_name == "Result" {
                     if type_args.len() == 2 {
                         if let (Some(t), Some(e)) = (
-                            IntType::from_type_expr(&type_args[0]),
-                            IntType::from_type_expr(&type_args[1]),
+                            self.pay_ty(&type_args[0]),
+                            self.pay_ty(&type_args[1]),
                         ) {
                             return Some(EnumSchema::result(t, e));
                         }
                     }
                     return expected.filter(|s| s.base_name == "Result").cloned();
                 }
-                resolve_enum_schema(&TypeExpr::Named(enum_name.clone()), &self.enums)
+                resolve_enum_schema(&TypeExpr::Named(enum_name.clone()), &self.enums, &self.structs)
             }
             ExprKind::Call { callee, type_args, args } => {
                 if callee == "old" && args.len() == 1 {
@@ -392,10 +484,10 @@ impl<'a> VcgContext<'a> {
                     if let Some(s) = expected.filter(|s| s.base_name == "Option") {
                         return Some(s.clone());
                     }
-                    if let Some(ta) = type_args.first().and_then(IntType::from_type_expr) {
+                    if let Some(ta) = type_args.first().and_then(|t| self.pay_ty(t)) {
                         return Some(EnumSchema::option(ta));
                     }
-                    return self.infer_expr_int_ty(&args[0].expr, None).map(EnumSchema::option);
+                    return self.infer_pay_ty(&args[0].expr).map(EnumSchema::option);
                 }
                 if matches!(callee.as_str(), "Ok" | "Result::Ok" | "Err" | "Result::Err") && args.len() == 1 {
                     if let Some(s) = expected.filter(|s| s.base_name == "Result") {
@@ -403,8 +495,8 @@ impl<'a> VcgContext<'a> {
                     }
                     if type_args.len() == 2 {
                         if let (Some(t), Some(e)) = (
-                            IntType::from_type_expr(&type_args[0]),
-                            IntType::from_type_expr(&type_args[1]),
+                            self.pay_ty(&type_args[0]),
+                            self.pay_ty(&type_args[1]),
                         ) {
                             return Some(EnumSchema::result(t, e));
                         }
@@ -412,13 +504,13 @@ impl<'a> VcgContext<'a> {
                     return None;
                 }
                 if let Some((ename, _)) = callee.split_once("::") {
-                    if let Some(s) = resolve_enum_schema(&TypeExpr::Named(ename.to_string()), &self.enums) {
+                    if let Some(s) = resolve_enum_schema(&TypeExpr::Named(ename.to_string()), &self.enums, &self.structs) {
                         return Some(s);
                     }
                 }
                 self.fn_contracts
                     .get(callee)
-                    .and_then(|cf| resolve_enum_schema(&cf.ret_ty, &self.enums))
+                    .and_then(|cf| resolve_enum_schema(&cf.ret_ty, &self.enums, &self.structs))
             }
             ExprKind::MethodCall { receiver, method, .. } => {
                 if let ExprKind::Var(rv) = &receiver.kind {
@@ -426,7 +518,7 @@ impl<'a> VcgContext<'a> {
                         return self
                             .methods
                             .get(&(st.clone(), method.clone()))
-                            .and_then(|mf| resolve_enum_schema(&mf.ret_ty, &self.enums));
+                            .and_then(|mf| resolve_enum_schema(&mf.ret_ty, &self.enums, &self.structs));
                     }
                 }
                 None
@@ -491,6 +583,7 @@ impl<'a> VcgContext<'a> {
                             schema: exp.clone(),
                             vi: 0,
                             payloads: Vec::new(),
+                            args: Vec::new(),
                         }));
                     }
                     return Ok(None);
@@ -507,13 +600,13 @@ impl<'a> VcgContext<'a> {
                             ));
                         }
                         exp.clone()
-                    } else if let Some(ta) = type_args.first().and_then(IntType::from_type_expr) {
+                    } else if let Some(ta) = type_args.first().and_then(|t| self.pay_ty(t)) {
                         EnumSchema::option(ta)
                     } else {
                         return Err("cannot infer `Option<T>` payload type for `Option::None`".to_string());
                     }
                 } else {
-                    let Some(s) = resolve_enum_schema(&TypeExpr::Named(enum_name.clone()), &self.enums) else {
+                    let Some(s) = resolve_enum_schema(&TypeExpr::Named(enum_name.clone()), &self.enums, &self.structs) else {
                         return Err(format!("unsupported enum `{enum_name}` in verified code"));
                     };
                     if let Some(exp) = expected {
@@ -537,7 +630,7 @@ impl<'a> VcgContext<'a> {
                         payloads.len()
                     ));
                 }
-                Ok(Some(EnumExprVal::Ctor { schema, vi, payloads: payloads.clone() }))
+                Ok(Some(self.enum_ctor(schema, vi, payloads.clone())?))
             }
             ExprKind::Call { callee, type_args, args } => {
                 if callee == "old" && args.len() == 1 {
@@ -567,10 +660,10 @@ impl<'a> VcgContext<'a> {
                                 return Err(format!("`{callee}` does not match expected enum `{}`", exp.name));
                             }
                             exp.clone()
-                        } else if let Some(ta) = type_args.first().and_then(IntType::from_type_expr) {
+                        } else if let Some(ta) = type_args.first().and_then(|t| self.pay_ty(t)) {
                             EnumSchema::option(ta)
                         } else if let Some(a0) = args.first() {
-                            let it = self.infer_expr_int_ty(&a0.expr, None).ok_or_else(|| {
+                            let it = self.infer_pay_ty(&a0.expr).ok_or_else(|| {
                                 "cannot infer payload type for `Some(...)`; add an explicit type annotation".to_string()
                             })?;
                             EnumSchema::option(it)
@@ -586,9 +679,9 @@ impl<'a> VcgContext<'a> {
                             }
                             exp.clone()
                         } else if type_args.len() == 2 {
-                            let t = IntType::from_type_expr(&type_args[0])
+                            let t = self.pay_ty(&type_args[0])
                                 .ok_or_else(|| "unsupported `Result` Ok type".to_string())?;
-                            let e = IntType::from_type_expr(&type_args[1])
+                            let e = self.pay_ty(&type_args[1])
                                 .ok_or_else(|| "unsupported `Result` Err type".to_string())?;
                             EnumSchema::result(t, e)
                         } else {
@@ -603,9 +696,9 @@ impl<'a> VcgContext<'a> {
                             }
                             exp.clone()
                         } else if type_args.len() == 2 {
-                            let t = IntType::from_type_expr(&type_args[0])
+                            let t = self.pay_ty(&type_args[0])
                                 .ok_or_else(|| "unsupported `Result` Ok type".to_string())?;
-                            let e = IntType::from_type_expr(&type_args[1])
+                            let e = self.pay_ty(&type_args[1])
                                 .ok_or_else(|| "unsupported `Result` Err type".to_string())?;
                             EnumSchema::result(t, e)
                         } else {
@@ -615,7 +708,7 @@ impl<'a> VcgContext<'a> {
                     }
                     other => {
                         if let Some((ename, vname)) = other.split_once("::") {
-                            if let Some(s) = resolve_enum_schema(&TypeExpr::Named(ename.to_string()), &self.enums) {
+                            if let Some(s) = resolve_enum_schema(&TypeExpr::Named(ename.to_string()), &self.enums, &self.structs) {
                                 if let Some(exp) = expected {
                                     if exp != &s {
                                         return Err(format!(
@@ -652,7 +745,7 @@ impl<'a> VcgContext<'a> {
                         }
                         payloads.push(a.expr.clone());
                     }
-                    return Ok(Some(EnumExprVal::Ctor { schema, vi, payloads }));
+                    return Ok(Some(self.enum_ctor(schema, vi, payloads)?));
                 }
                 Ok(None)
             }
@@ -680,25 +773,25 @@ impl<'a> VcgContext<'a> {
                 if vl != vr {
                     Formula::False
                 } else {
-                    let mut cs = Vec::with_capacity(pl.len());
-                    for (a, b) in pl.iter().zip(pr.iter()) {
-                        cs.push(Formula::Eq(self.lift_term_bound(a, bound)?, self.lift_term_bound(b, bound)?));
+                    let (mut a, mut b) = (Vec::with_capacity(pl.len()), Vec::with_capacity(pl.len()));
+                    for (x, y) in pl.iter().zip(pr.iter()) {
+                        a.push(self.lift_term_bound(x, bound)?);
+                        b.push(self.lift_term_bound(y, bound)?);
                     }
-                    Formula::and(cs)
+                    Formula::and(schema.slots_eq(*vl, &a, &b))
                 }
             }
             (EnumExprVal::Var { name, is_old, .. }, EnumExprVal::Ctor { vi, payloads, .. })
             | (EnumExprVal::Ctor { vi, payloads, .. }, EnumExprVal::Var { name, is_old, .. }) => {
                 let tag_v = if *is_old { old_enum_tag_var(name) } else { enum_tag_var(name) };
                 let mut cs = vec![Formula::Eq(Term::var(&tag_v), Term::int(*vi as i128))];
+                let (mut a, mut b) = (Vec::with_capacity(payloads.len()), Vec::with_capacity(payloads.len()));
                 for (pi, pe) in payloads.iter().enumerate() {
-                    let pv = if *is_old {
-                        old_enum_payload_var(name, *vi, pi)
-                    } else {
-                        enum_payload_var(name, *vi, pi)
-                    };
-                    cs.push(Formula::Eq(Term::var(&pv), self.lift_term_bound(pe, bound)?));
+                    let pv = if *is_old { schema.old_slot_var(name, *vi, pi) } else { schema.slot_var(name, *vi, pi) };
+                    a.push(Term::var(&pv));
+                    b.push(self.lift_term_bound(pe, bound)?);
                 }
+                cs.extend(schema.slots_eq(*vi, &a, &b));
                 Formula::and(cs)
             }
             (
@@ -712,23 +805,13 @@ impl<'a> VcgContext<'a> {
                     if ptys.is_empty() {
                         continue;
                     }
-                    let mut peqs = Vec::with_capacity(ptys.len());
-                    for pi in 0..ptys.len() {
-                        let p1 = if *o1 {
-                            old_enum_payload_var(n1, vi, pi)
-                        } else {
-                            enum_payload_var(n1, vi, pi)
-                        };
-                        let p2 = if *o2 {
-                            old_enum_payload_var(n2, vi, pi)
-                        } else {
-                            enum_payload_var(n2, vi, pi)
-                        };
-                        peqs.push(Formula::Eq(Term::var(&p1), Term::var(&p2)));
-                    }
+                    let side = |n: &str, old: bool| -> Vec<Term> {
+                        let name = |pi| if old { s1.old_slot_var(n, vi, pi) } else { s1.slot_var(n, vi, pi) };
+                        (0..ptys.len()).map(|pi| Term::var(name(pi))).collect()
+                    };
                     cs.push(Formula::implies(
                         Formula::Eq(Term::var(&t1), Term::int(vi as i128)),
-                        Formula::and(peqs),
+                        Formula::and(s1.slots_eq(vi, &side(n1, *o1), &side(n2, *o2))),
                     ));
                 }
                 Formula::and(cs)
@@ -813,29 +896,24 @@ impl<'a> VcgContext<'a> {
                     ));
                 }
                 let mut conds = vec![Formula::Eq(ev.tag_term(), Term::int(vi as i128))];
-                for (pi, sp) in sub_pats.iter().enumerate() {
-                    let p_ast = ev.payload_ast_expr(vi, pi, *span);
-                    match sp {
-                        MatchPat::Wildcard(_) => {}
-                        MatchPat::Bind(bn, _) => {
-                            if bn != "_" {
-                                if let Some(pa) = p_ast {
-                                    binds.insert(bn.clone(), pa);
-                                }
-                            }
-                        }
-                        MatchPat::Int(val, _) => {
-                            if let Some(pa) = p_ast {
-                                conds.push(Formula::Eq(self.lift_term(&pa)?, Term::int(*val as i128)));
-                            }
-                        }
-                        MatchPat::Bool(b, _) => {
-                            if let Some(pa) = p_ast {
-                                conds.push(Formula::Eq(self.lift_term(&pa)?, Term::int(i128::from(*b))));
-                            }
-                        }
-                        _ => return Err("nested tuple/variant payload pattern not supported in verified code".to_string()),
+                for (pi, (sp, pty)) in sub_pats.iter().zip(ptys).enumerate() {
+                    if matches!(sp, MatchPat::Wildcard(_)) {
+                        continue;
                     }
+                    let Some(p_ast) = ev.payload_ast_expr(vi, pi, *span) else {
+                        continue;
+                    };
+                    let (sub_enum, sub_term) = match pty {
+                        _ if matches!(sp, MatchPat::Bind(..)) => (None, None),
+                        PayTy::Int(_) => (None, Some(self.lift_term(&p_ast)?)),
+                        PayTy::Enum(s) => (self.resolve_enum_expr(&p_ast, Some(s))?, None),
+                        PayTy::Struct(st, _) => {
+                            return Err(format!("only a name can match the struct `{st}` in a pattern"));
+                        }
+                    };
+                    let (c, b) = self.match_pat_cond_and_ast_binds(sp, &p_ast, sub_enum.as_ref(), sub_term.as_ref())?;
+                    conds.push(c);
+                    binds.extend(b);
                 }
                 Ok((Formula::and(conds), binds))
             }

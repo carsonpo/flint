@@ -4,7 +4,7 @@ use crate::CmpOp;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::{
-    AstArg, AstBin, AstBlock, AstExpr, AstMatchArm, AstPat, AstStmt, EnumSchema, IntTy, ParamKind,
+    AstArg, AstBin, AstBlock, AstExpr, AstMatchArm, AstPat, AstStmt, EnumSchema, IntTy, ParamKind, PayTy,
     ParsedStruct, REVEAL, RawTy, Step, extract_ast_field_chain,
 };
 use super::lex::Tok;
@@ -134,20 +134,20 @@ impl Sp {
             let eit = IntTy::from_name(&et).ok_or_else(|| format!("unsupported {name} element type `{et}`"))?;
             return Ok((ParamKind::Slice(eit), format!("{name}<{et}>")));
         }
-        if name == "Option" && self.eat(&Tok::Lt) {
-            let et = self.expect_ident()?;
-            self.expect_gt()?;
-            let eit = IntTy::from_name(&et).ok_or_else(|| format!("unsupported Option payload type `{et}`"))?;
-            return Ok((ParamKind::Enum(EnumSchema::option(eit)), format!("Option<{et}>")));
-        }
-        if name == "Result" && self.eat(&Tok::Lt) {
-            let tt = self.expect_ident()?;
+        if (name == "Option" || name == "Result") && self.eat(&Tok::Lt) {
+            let (pk, t) = self.parse_strict_type(structs, enums)?;
+            let value = |pk: &ParamKind, t: &str| {
+                PayTy::from_kind(pk, structs).ok_or_else(|| format!("unsupported type `{t}` in `{name}`"))
+            };
+            let pt = value(&pk, &t)?;
+            if name == "Option" {
+                self.expect_gt()?;
+                return Ok((ParamKind::Enum(EnumSchema::option(pt)), format!("Option<{t}>")));
+            }
             self.expect(&Tok::Comma)?;
-            let et = self.expect_ident()?;
+            let (ek, e) = self.parse_strict_type(structs, enums)?;
             self.expect_gt()?;
-            let tit = IntTy::from_name(&tt).ok_or_else(|| format!("unsupported Result Ok type `{tt}`"))?;
-            let eit = IntTy::from_name(&et).ok_or_else(|| format!("unsupported Result Err type `{et}`"))?;
-            return Ok((ParamKind::Enum(EnumSchema::result(tit, eit)), format!("Result<{tt}, {et}>")));
+            return Ok((ParamKind::Enum(EnumSchema::result(pt, value(&ek, &e)?)), format!("Result<{t}, {e}>")));
         }
         if self.type_params.iter().any(|tp| tp == &name) {
             return Ok((ParamKind::TypeParam(name.clone()), name));

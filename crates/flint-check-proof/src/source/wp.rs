@@ -5,15 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::analysis::collect_modified;
 use super::ast::{
-    AstBlock, AstExpr, AstMatchArm, AstPat, AstStmt, EnumSchema, FnContract, IntTy,
+    AstBlock, AstExpr, AstMatchArm, AstPat, AstStmt, EnumSchema, PayTy, FnContract, IntTy,
     ParsedTheorem, ResolvedFieldKind, RetTy, StructFieldTy, U64_MAX, enum_domain_axioms,
-    enum_domain_axioms_for, enum_payload_var, enum_tag_var, extract_ast_field_chain,
-    flatten_struct_fields, old_enum_payload_var, old_enum_tag_var, parse_buf_ctor_name,
+    enum_domain_axioms_for, enum_tag_var, extract_ast_field_chain,
+    flatten_struct_fields, old_enum_tag_var, parse_buf_ctor_name,
     new_value_var,
     parse_opaque_buf_ctor_name, resolve_field_path_type, struct_field_var, struct_path_var,
     subst_enum_var_to_ctor, subst_enum_var_to_var, subst_struct_var_to_var,
 };
-use super::lift::{EnumExprVal, LiftCtx, value_arms};
+use super::lift::{EnumExprVal, LiftCtx, struct_leaf_expr, value_arms};
 use super::replay::ReplayCtx;
 use super::simd::SimdEnvSnapshot;
 
@@ -86,7 +86,9 @@ enum AssignTarget<'t> {
 enum PatBindVal {
     Scalar(Term),
     EnumVar { src: String, is_old: bool, schema: EnumSchema },
-    EnumCtor { vi: usize, payloads: Vec<Term> },
+    EnumCtor { schema: EnumSchema, vi: usize, payloads: Vec<Term> },
+    /// The names of the fields of a struct and their values.
+    Struct(Vec<(String, Term)>),
 }
 
 fn apply_pat_binds_cp(mut f: Formula, binds: &[(String, PatBindVal)]) -> Formula {
@@ -98,14 +100,15 @@ fn apply_pat_binds_cp(mut f: Formula, binds: &[(String, PatBindVal)]) -> Formula
                     f = f.subst(&enum_tag_var(name), &Term::Var(old_enum_tag_var(src)));
                     for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                         for pi in 0..ptys.len() {
-                            f = f.subst(&enum_payload_var(name, vi, pi), &Term::Var(old_enum_payload_var(src, vi, pi)));
+                            f = f.subst(&schema.slot_var(name, vi, pi), &Term::Var(schema.old_slot_var(src, vi, pi)));
                         }
                     }
                 } else {
                     f = subst_enum_var_to_var(f, name, src, schema);
                 }
             }
-            PatBindVal::EnumCtor { vi, payloads } => { f = subst_enum_var_to_ctor(f, name, *vi, payloads); }
+            PatBindVal::EnumCtor { schema, vi, payloads } => { f = subst_enum_var_to_ctor(f, name, schema, *vi, payloads); }
+            PatBindVal::Struct(fields) => { for (field, t) in fields { f = f.subst(field, t); } }
         }
     }
     f
@@ -233,7 +236,7 @@ impl<'a> FnWpCtx<'a> {
         let enum_val = if let Some(s) = self.lctx.infer_enum_schema(scrutinee, None) {
             self.lctx.resolve_enum_expr(scrutinee, Some(&s))?
         } else { None };
-        if let Some(EnumExprVal::Ctor { schema, vi, payloads }) = &enum_val {
+        if let Some(EnumExprVal::Ctor { schema, vi, payloads, .. }) = &enum_val {
             let ptys = &schema.variants[*vi].1;
             for (pe, &pit) in payloads.iter().zip(ptys.iter()) {
                 self.lctx.collect_arith_safety(pe, Some(pit), &mut safety)?;
@@ -261,10 +264,10 @@ impl<'a> FnWpCtx<'a> {
                             EnumExprVal::Var { name: src, is_old, schema } => {
                                 binds.push((name.clone(), PatBindVal::EnumVar { src: src.clone(), is_old: *is_old, schema: schema.clone() }));
                             }
-                            EnumExprVal::Ctor { vi, payloads, .. } => {
+                            EnumExprVal::Ctor { schema, vi, payloads, .. } => {
                                 let mut pts = Vec::with_capacity(payloads.len());
                                 for pe in payloads { pts.push(self.lctx.lift_term(pe)?); }
-                                binds.push((name.clone(), PatBindVal::EnumCtor { vi: *vi, payloads: pts }));
+                                binds.push((name.clone(), PatBindVal::EnumCtor { schema: schema.clone(), vi: *vi, payloads: pts }));
                             }
                         }
                     } else if let Some(st) = scalar_term {
@@ -290,20 +293,27 @@ impl<'a> FnWpCtx<'a> {
                 let (vi, ptys) = schema.variant_info(variant).ok_or_else(|| format!("enum `{}` has no variant `{variant}`", schema.name))?;
                 if sub_pats.len() != ptys.len() { return Err(format!("`{}::{variant}` payload count mismatch", schema.name)); }
                 let mut conds = vec![Formula::Cmp(CmpOp::Eq, ev.tag_term(), Term::Int(BigInt::from_i128(vi as i128)))];
-                for (pi, sp) in sub_pats.iter().enumerate() {
-                    let p_term = match ev {
-                        EnumExprVal::Var { name: vn, is_old: false, .. } => Some(Term::Var(enum_payload_var(vn, vi, pi))),
-                        EnumExprVal::Var { name: vn, is_old: true, .. } => Some(Term::Var(old_enum_payload_var(vn, vi, pi))),
-                        EnumExprVal::Ctor { vi: cvi, payloads, .. } if *cvi == vi => Some(self.lctx.lift_term(&payloads[pi])?),
-                        _ => None,
+                for (pi, (sp, pty)) in sub_pats.iter().zip(ptys).enumerate() {
+                    if matches!(sp, AstPat::Wildcard) || matches!(sp, AstPat::Bind(n) if n == "_") { continue; }
+                    let Some(p_ast) = ev.payload_ast_expr(vi, pi) else { continue };
+                    let (sub_enum, sub_term) = match pty {
+                        PayTy::Int(_) => (None, Some(self.lctx.lift_term(&p_ast)?)),
+                        PayTy::Enum(s) => (self.lctx.resolve_enum_expr(&p_ast, Some(s))?, None),
+                        PayTy::Struct(st, leaves) => {
+                            let AstPat::Bind(bn) = sp else {
+                                return Err(format!("only a name can match the struct `{st}` in a pattern"));
+                            };
+                            let mut fields = Vec::with_capacity(leaves.len());
+                            for (path, _) in leaves {
+                                fields.push((struct_path_var(bn, path), self.lctx.lift_term(&struct_leaf_expr(&p_ast, path)?)?));
+                            }
+                            binds.push((bn.clone(), PatBindVal::Struct(fields)));
+                            continue;
+                        }
                     };
-                    match sp {
-                        AstPat::Wildcard => {}
-                        AstPat::Bind(bn) => { if bn != "_" { if let Some(pt) = p_term { binds.push((bn.clone(), PatBindVal::Scalar(pt))); } } }
-                        AstPat::Int(v) => { if let Some(pt) = p_term { conds.push(Formula::Cmp(CmpOp::Eq, pt, Term::Int(v.clone()))); } }
-                        AstPat::Bool(b) => { if let Some(pt) = p_term { conds.push(Formula::Cmp(CmpOp::Eq, pt, Term::Int(BigInt::from_i128(i128::from(*b))))); } }
-                        AstPat::Variant { .. } => return Err("nested variant pattern not supported".into()),
-                    }
+                    let (c, b) = self.match_pat_wp_cond_and_binds(sp, sub_enum.as_ref(), sub_term.as_ref())?;
+                    conds.push(c);
+                    binds.extend(b);
                 }
                 Ok((Formula::and_f(conds), binds))
             }
@@ -533,7 +543,7 @@ impl<'a> FnWpCtx<'a> {
                                 let mut sub = post.subst(&enum_tag_var(dst), &Term::Var(old_enum_tag_var(&src)));
                                 for (vi, (_, ptys)) in s.variants.iter().enumerate() {
                                     for pi in 0..ptys.len() {
-                                        sub = sub.subst(&enum_payload_var(dst, vi, pi), &Term::Var(old_enum_payload_var(&src, vi, pi)));
+                                        sub = sub.subst(&s.slot_var(dst, vi, pi), &Term::Var(s.old_slot_var(&src, vi, pi)));
                                     }
                                 }
                                 Ok(sub)
@@ -541,7 +551,7 @@ impl<'a> FnWpCtx<'a> {
                                 Ok(subst_enum_var_to_var(post, dst, &src, &s))
                             }
                         }
-                        EnumExprVal::Ctor { schema: cs, vi, payloads } => {
+                        EnumExprVal::Ctor { schema: cs, vi, payloads, .. } => {
                             let ptys = &cs.variants[vi].1;
                             let mut obs = Vec::new();
                             let mut pts = Vec::with_capacity(payloads.len());
@@ -549,7 +559,7 @@ impl<'a> FnWpCtx<'a> {
                                 self.lctx.collect_arith_safety(pe, Some(pit), &mut obs)?;
                                 pts.push(self.lctx.lift_term(pe)?);
                             }
-                            let sub = subst_enum_var_to_ctor(post, dst, vi, &pts);
+                            let sub = subst_enum_var_to_ctor(post, dst, &cs, vi, &pts);
                             if obs.is_empty() { Ok(sub) } else { obs.push(sub); Ok(Formula::and_f(obs)) }
                         }
                     }
@@ -940,7 +950,7 @@ impl<'a> FnWpCtx<'a> {
                         for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                             let mut vps = Vec::with_capacity(ptys.len());
                             for pi in 0..ptys.len() {
-                                let pv = enum_payload_var(v, vi, pi);
+                                let pv = schema.slot_var(v, vi, pi);
                                 let fpv = self.fresh_var(&pv);
                                 havoc_map.insert(pv, fpv.clone());
                                 vps.push(fpv);
@@ -1138,7 +1148,7 @@ impl<'a> FnWpCtx<'a> {
                         for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                             let mut vps = Vec::with_capacity(ptys.len());
                             for pi in 0..ptys.len() {
-                                let pv = enum_payload_var(v, vi, pi);
+                                let pv = schema.slot_var(v, vi, pi);
                                 let fpv = self.fresh_var(&pv);
                                 havoc_map.insert(pv, fpv.clone());
                                 vps.push(fpv);

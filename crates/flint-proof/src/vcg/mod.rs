@@ -1088,7 +1088,7 @@ pub(crate) fn verify_fn_vcg(
     ctx.fn_ret_int_ty = IntType::from_type_expr(&f.ret_ty);
     ctx.fn_ret_is_type_param = matches!(&f.ret_ty, TypeExpr::Named(n) if f.type_params.iter().any(|tp| tp == n));
     ctx.rec_scc = rec_scc.clone();
-    if let Some(es) = resolve_enum_schema(&f.ret_ty, enums) {
+    if let Some(es) = resolve_enum_schema(&f.ret_ty, enums, structs) {
         ctx.register_enum_slot_tys("result", &es);
         ctx.fn_ret_enum_ty = Some(es);
     } else if ret_leaves(&f.ret_ty, structs).is_some() {

@@ -1,10 +1,10 @@
-use super::lift::EnumExprVal;
+use super::lift::{EnumExprVal, struct_leaf_expr};
 use super::safety::value_arms;
 use super::simd::SimdEnvSnapshot;
 use super::types::{
-    EnumSchema, IntType, LeafFieldKind, LoopWpFrame, ResolvedFieldKind, U64_MAX, VcgContext, conversion_goal,
-    enum_domain_axioms, enum_domain_axioms_for, enum_payload_var, enum_tag_var, extract_field_path,
-    flatten_struct_fields, old_enum_payload_var, old_enum_tag_var, parse_buf_ctor,
+    EnumSchema, PayTy, IntType, LeafFieldKind, LoopWpFrame, ResolvedFieldKind, U64_MAX, VcgContext, conversion_goal,
+    enum_domain_axioms, enum_domain_axioms_for, enum_tag_var, extract_field_path,
+    flatten_struct_fields, old_enum_tag_var, parse_buf_ctor,
     new_value_var,
     parse_opaque_buf_ctor, resolve_field_path_type, struct_field_var, struct_path_var,
     subst_enum_var_to_ctor, subst_enum_var_to_var, subst_struct_var_to_var,
@@ -88,7 +88,9 @@ enum AssignTarget<'t> {
 enum PatBindVal {
     Scalar(Term),
     EnumVar { src: String, is_old: bool, schema: EnumSchema },
-    EnumCtor { vi: usize, payloads: Vec<Term> },
+    EnumCtor { schema: EnumSchema, vi: usize, payloads: Vec<Term> },
+    /// The names of the fields of a struct and their values.
+    Struct(Vec<(String, Term)>),
 }
 
 fn apply_pat_binds(mut f: Formula, binds: &[(String, PatBindVal)]) -> Formula {
@@ -103,8 +105,8 @@ fn apply_pat_binds(mut f: Formula, binds: &[(String, PatBindVal)]) -> Formula {
                     for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                         for pi in 0..ptys.len() {
                             f = f.subst(
-                                &enum_payload_var(name, vi, pi),
-                                &Term::var(old_enum_payload_var(src, vi, pi)),
+                                &schema.slot_var(name, vi, pi),
+                                &Term::var(schema.old_slot_var(src, vi, pi)),
                             );
                         }
                     }
@@ -112,8 +114,13 @@ fn apply_pat_binds(mut f: Formula, binds: &[(String, PatBindVal)]) -> Formula {
                     f = subst_enum_var_to_var(f, name, src, schema);
                 }
             }
-            PatBindVal::EnumCtor { vi, payloads } => {
-                f = subst_enum_var_to_ctor(f, name, *vi, payloads);
+            PatBindVal::EnumCtor { schema, vi, payloads } => {
+                f = subst_enum_var_to_ctor(f, name, schema, *vi, payloads);
+            }
+            PatBindVal::Struct(fields) => {
+                for (field, t) in fields {
+                    f = f.subst(field, t);
+                }
             }
         }
     }
@@ -537,7 +544,7 @@ impl<'a> VcgContext<'a> {
         } else {
             None
         };
-        if let Some(EnumExprVal::Ctor { schema, vi, payloads }) = &enum_val {
+        if let Some(EnumExprVal::Ctor { schema, vi, payloads, .. }) = &enum_val {
             let ptys = &schema.variants[*vi].1;
             for (pe, &pit) in payloads.iter().zip(ptys.iter()) {
                 self.collect_arith_safety_typed(pe, Some(pit), &mut safety)
@@ -577,14 +584,14 @@ impl<'a> VcgContext<'a> {
                                     },
                                 ));
                             }
-                            EnumExprVal::Ctor { vi, payloads, .. } => {
+                            EnumExprVal::Ctor { schema, vi, payloads, .. } => {
                                 let mut pts = Vec::with_capacity(payloads.len());
                                 for pe in payloads {
                                     pts.push(self.lift_term(pe)?);
                                 }
                                 binds.push((
                                     name.clone(),
-                                    PatBindVal::EnumCtor { vi: *vi, payloads: pts },
+                                    PatBindVal::EnumCtor { schema: schema.clone(), vi: *vi, payloads: pts },
                                 ));
                             }
                         }
@@ -606,7 +613,7 @@ impl<'a> VcgContext<'a> {
                 };
                 Ok((Formula::Eq(st.clone(), Term::int(i128::from(*b))), binds))
             }
-            MatchPat::Variant { enum_name, variant, binds: sub_pats, .. } => {
+            MatchPat::Variant { enum_name, variant, binds: sub_pats, span, .. } => {
                 let Some(ev) = enum_val else {
                     return Err(format!("variant pattern `{variant}` requires enum scrutinee"));
                 };
@@ -629,40 +636,32 @@ impl<'a> VcgContext<'a> {
                     ));
                 }
                 let mut conds = vec![Formula::Eq(ev.tag_term(), Term::int(vi as i128))];
-                for (pi, sp) in sub_pats.iter().enumerate() {
-                    let p_term = match ev {
-                        EnumExprVal::Var { name: vn, is_old: false, .. } => {
-                            Some(Term::var(enum_payload_var(vn, vi, pi)))
-                        }
-                        EnumExprVal::Var { name: vn, is_old: true, .. } => {
-                            Some(Term::var(old_enum_payload_var(vn, vi, pi)))
-                        }
-                        EnumExprVal::Ctor { vi: cvi, payloads, .. } if *cvi == vi => {
-                            Some(self.lift_term(&payloads[pi])?)
-                        }
-                        _ => None,
-                    };
-                    match sp {
-                        MatchPat::Wildcard(_) => {}
-                        MatchPat::Bind(bn, _) => {
-                            if bn != "_" {
-                                if let Some(pt) = p_term {
-                                    binds.push((bn.clone(), PatBindVal::Scalar(pt)));
-                                }
-                            }
-                        }
-                        MatchPat::Int(val, _) => {
-                            if let Some(pt) = p_term {
-                                conds.push(Formula::Eq(pt, Term::from_u128(*val)));
-                            }
-                        }
-                        MatchPat::Bool(b, _) => {
-                            if let Some(pt) = p_term {
-                                conds.push(Formula::Eq(pt, Term::int(i128::from(*b))));
-                            }
-                        }
-                        _ => return Err("nested tuple/variant payload pattern not supported in verified code".to_string()),
+                for (pi, (sp, pty)) in sub_pats.iter().zip(ptys).enumerate() {
+                    if matches!(sp, MatchPat::Wildcard(_)) || matches!(sp, MatchPat::Bind(n, _) if n == "_") {
+                        continue;
                     }
+                    let Some(p_ast) = ev.payload_ast_expr(vi, pi, *span) else {
+                        continue;
+                    };
+                    let (sub_enum, sub_term) = match pty {
+                        PayTy::Int(_) => (None, Some(self.lift_term(&p_ast)?)),
+                        PayTy::Enum(s) => (self.resolve_enum_expr(&p_ast, Some(s))?, None),
+                        PayTy::Struct(st, leaves) => {
+                            let MatchPat::Bind(bn, _) = sp else {
+                                return Err(format!("only a name can match the struct `{st}` in a pattern"));
+                            };
+                            let mut fields = Vec::with_capacity(leaves.len());
+                            for (path, _) in leaves {
+                                let t = self.lift_term(&struct_leaf_expr(&p_ast, path)?)?;
+                                fields.push((struct_path_var(bn, path), t));
+                            }
+                            binds.push((bn.clone(), PatBindVal::Struct(fields)));
+                            continue;
+                        }
+                    };
+                    let (c, b) = self.match_pat_wp_cond_and_binds(sp, sub_enum.as_ref(), sub_term.as_ref())?;
+                    conds.push(c);
+                    binds.extend(b);
                 }
                 Ok((Formula::and(conds), binds))
             }
@@ -972,8 +971,8 @@ impl<'a> VcgContext<'a> {
                                 for (vi, (_, ptys)) in s.variants.iter().enumerate() {
                                     for pi in 0..ptys.len() {
                                         sub = sub.subst(
-                                            &enum_payload_var(dst, vi, pi),
-                                            &Term::var(old_enum_payload_var(&src, vi, pi)),
+                                            &s.slot_var(dst, vi, pi),
+                                            &Term::var(s.old_slot_var(&src, vi, pi)),
                                         );
                                     }
                                 }
@@ -982,7 +981,7 @@ impl<'a> VcgContext<'a> {
                                 Ok(subst_enum_var_to_var(post, dst, &src, &s))
                             }
                         }
-                        EnumExprVal::Ctor { schema: cs, vi, payloads } => {
+                        EnumExprVal::Ctor { schema: cs, vi, payloads, .. } => {
                             let ptys = &cs.variants[vi].1;
                             let mut obligs = Vec::new();
                             let mut pts = Vec::with_capacity(payloads.len());
@@ -991,7 +990,7 @@ impl<'a> VcgContext<'a> {
                                     .map_err(|m| (pe.span, m))?;
                                 pts.push(self.lift_term(pe).map_err(|m| (pe.span, m))?);
                             }
-                            let sub = subst_enum_var_to_ctor(post, dst, vi, &pts);
+                            let sub = subst_enum_var_to_ctor(post, dst, &cs, vi, &pts);
                             if obligs.is_empty() {
                                 Ok(sub)
                             } else {
@@ -1448,7 +1447,7 @@ impl<'a> VcgContext<'a> {
                         for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                             let mut vps = Vec::with_capacity(ptys.len());
                             for pi in 0..ptys.len() {
-                                let pv = enum_payload_var(v, vi, pi);
+                                let pv = schema.slot_var(v, vi, pi);
                                 let fpv = self.fresh_var(&pv);
                                 havoc_map.insert(pv, fpv.clone());
                                 vps.push(fpv);
@@ -1763,7 +1762,7 @@ impl<'a> VcgContext<'a> {
                         for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                             let mut vps = Vec::with_capacity(ptys.len());
                             for pi in 0..ptys.len() {
-                                let pv = enum_payload_var(v, vi, pi);
+                                let pv = schema.slot_var(v, vi, pi);
                                 let fpv = self.fresh_var(&pv);
                                 havoc_map.insert(pv, fpv.clone());
                                 vps.push(fpv);

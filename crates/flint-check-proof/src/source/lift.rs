@@ -4,11 +4,11 @@ use crate::{BigInt, BinOp, CmpOp, Formula, Term};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::{
-    AstArg, AstBin, AstBlock, AstExpr, AstMatchArm, AstPat, ConstVal, EnumSchema, FnContract,
+    AstArg, AstBin, AstBlock, AstExpr, AstMatchArm, AstPat, ConstVal, EnumSchema, PayTy, FnContract,
     IntTy, LeafFieldKind, ParamKind, ParsedStruct, ResolvedFieldKind, RetTy, SpecBody, SpecDef,
     SpecInfo, SpecKind, SpecParamKind, U64_MAX, encode_specfn_symbol, enum_payload_var,
     enum_tag_var, extract_ast_field_chain, flatten_struct_fields, is_pow2_u64,
-    old_enum_payload_var, old_enum_tag_var, old_struct_path_var, resolve_field_path_type,
+    old_enum_tag_var, old_struct_path_var, resolve_field_path_type,
     struct_path_var,
 };
 use super::simd::{SIMD_U8_LANES_SYM, SimdMaskSym, SimdVecSym};
@@ -17,7 +17,8 @@ use super::spec_unfold::{subst_spec_formula, subst_spec_term};
 #[derive(Clone, Debug)]
 pub(super) enum EnumExprVal {
     Var { name: String, is_old: bool, schema: EnumSchema },
-    Ctor { schema: EnumSchema, vi: usize, payloads: Vec<AstExpr> },
+    /// `payloads` has an expression for each slot, and `args` has the expressions of the program.
+    Ctor { schema: EnumSchema, vi: usize, payloads: Vec<AstExpr>, args: Vec<AstExpr> },
 }
 
 impl EnumExprVal {
@@ -34,10 +35,25 @@ impl EnumExprVal {
     pub(super) fn payload_ast_expr(&self, vi: usize, pi: usize) -> Option<AstExpr> {
         match self {
             Self::Var { name, is_old: false, .. } => Some(AstExpr::Var(enum_payload_var(name, vi, pi))),
-            Self::Var { name, is_old: true, .. } => Some(AstExpr::Var(old_enum_payload_var(name, vi, pi))),
-            Self::Ctor { vi: cvi, payloads, .. } if *cvi == vi => payloads.get(pi).cloned(),
+            Self::Var { name, is_old: true, .. } => Some(AstExpr::Var(format!("__old_{}", enum_payload_var(name, vi, pi)))),
+            Self::Ctor { vi: cvi, args, .. } if *cvi == vi => args.get(pi).cloned(),
             _ => None,
         }
+    }
+}
+
+/// The expression for one field of the struct `e`.
+pub(super) fn struct_leaf_expr(e: &AstExpr, path: &[String]) -> Result<AstExpr, String> {
+    let Some((first, rest)) = path.split_first() else { return Ok(e.clone()) };
+    match e {
+        AstExpr::StructLit { fields, .. } => match fields.iter().find(|(n, _)| n == first) {
+            Some((_, fe)) => struct_leaf_expr(fe, rest),
+            None => Err(format!("the struct value has no field `{first}`")),
+        },
+        AstExpr::Var(_) | AstExpr::Field(..) => {
+            struct_leaf_expr(&AstExpr::Field(Box::new(e.clone()), first.clone()), rest)
+        }
+        _ => Err("unsupported struct value in an enum".into()),
     }
 }
 
@@ -234,18 +250,74 @@ impl<'a> LiftCtx<'a> {
         self.var_tys.insert(enum_tag_var(var), IntTy::U64);
         for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
             for (pi, &pit) in ptys.iter().enumerate() {
-                self.var_tys.insert(enum_payload_var(var, vi, pi), pit);
+                self.var_tys.insert(schema.slot_var(var, vi, pi), pit);
+            }
+        }
+        for (name, p) in schema.nested_vars(var) {
+            match p {
+                PayTy::Int(_) => {}
+                PayTy::Struct(st, _) => { self.var_struct_tys.insert(name, st.clone()); }
+                PayTy::Enum(s) => { self.var_enum_tys.insert(name, (**s).clone()); }
             }
         }
     }
 
     pub(super) fn register_old_enum_slot_tys(&mut self, var: &str, schema: &EnumSchema) {
-        self.var_tys.insert(old_enum_tag_var(var), IntTy::U64);
-        for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
-            for (pi, &pit) in ptys.iter().enumerate() {
-                self.var_tys.insert(old_enum_payload_var(var, vi, pi), pit);
+        self.register_enum_slot_tys(&format!("__old_{var}"), schema);
+    }
+
+    fn infer_pay_ty(&self, e: &AstExpr) -> Option<PayTy> {
+        let st = match e {
+            AstExpr::StructLit { name, .. } => Some(name),
+            AstExpr::Var(n) => self.var_struct_tys.get(n),
+            _ => None,
+        };
+        if let Some(st) = st { return PayTy::from_kind(&ParamKind::Struct(st.clone()), self.structs); }
+        if let Some(s) = self.infer_enum_schema(e, None) { return Some(PayTy::Enum(Box::new(s))); }
+        self.infer_int_ty(e, None).map(PayTy::Int)
+    }
+
+    fn enum_ctor(&self, schema: EnumSchema, vi: usize, args: Vec<AstExpr>) -> Result<EnumExprVal, String> {
+        let mut payloads = Vec::with_capacity(schema.variants[vi].1.len());
+        for (e, p) in args.iter().zip(&schema.pays[vi]) { self.slot_exprs(e, p, &mut payloads)?; }
+        Ok(EnumExprVal::Ctor { schema, vi, payloads, args })
+    }
+
+    /// The expression for each slot of the value `e`.
+    fn slot_exprs(&self, e: &AstExpr, pty: &PayTy, out: &mut Vec<AstExpr>) -> Result<(), String> {
+        let num = |n: usize| AstExpr::Int(BigInt::from_i128(n as i128));
+        match pty {
+            PayTy::Int(_) => out.push(e.clone()),
+            PayTy::Struct(st, leaves) => {
+                let ok = match e {
+                    AstExpr::StructLit { name, .. } => name == st,
+                    _ => self.resolve_struct_expr(e).is_some_and(|(_, found)| &found == st),
+                };
+                if !ok { return Err(format!("expected a variable or a literal of the struct `{st}` in the enum")); }
+                for (path, _) in leaves { out.push(struct_leaf_expr(e, path)?); }
+            }
+            PayTy::Enum(s) => {
+                let ev = self.resolve_enum_expr(e, Some(s))?
+                    .ok_or_else(|| format!("expected a variable or a variant of the enum `{}`", s.name))?;
+                match ev {
+                    EnumExprVal::Var { name, is_old, .. } => {
+                        let name = if is_old { format!("__old_{name}") } else { name };
+                        out.push(AstExpr::Var(enum_tag_var(&name)));
+                        for (nvi, (_, ptys)) in s.variants.iter().enumerate() {
+                            for si in 0..ptys.len() { out.push(AstExpr::Var(s.slot_var(&name, nvi, si))); }
+                        }
+                    }
+                    EnumExprVal::Ctor { vi, payloads, .. } => {
+                        out.push(num(vi));
+                        for (nvi, (_, ptys)) in s.variants.iter().enumerate() {
+                            if nvi == vi { out.extend(payloads.iter().cloned()); }
+                            else { out.extend((0..ptys.len()).map(|_| num(0))); }
+                        }
+                    }
+                }
             }
         }
+        Ok(())
     }
 
     pub(super) fn enum_var_schema(&self, var: &str) -> Option<&EnumSchema> {
@@ -282,7 +354,7 @@ impl<'a> LiftCtx<'a> {
             AstExpr::Call { callee, args, .. } => {
                 if matches!(callee.as_str(), "Some" | "Option::Some") && args.len() == 1 {
                     if let Some(s) = expected.filter(|s| s.base_name == "Option") { return Some(s.clone()); }
-                    return self.infer_int_ty(&args[0].expr, None).map(EnumSchema::option);
+                    return self.infer_pay_ty(&args[0].expr).map(EnumSchema::option);
                 }
                 if matches!(callee.as_str(), "Ok" | "Result::Ok" | "Err" | "Result::Err") && args.len() == 1 {
                     return expected.filter(|s| s.base_name == "Result").cloned();
@@ -323,7 +395,7 @@ impl<'a> LiftCtx<'a> {
                 if n == "None" && !self.var_tys.contains_key("None") {
                     if let Some(exp) = expected {
                         if exp.base_name != "Option" { return Err(format!("`None` does not match `{}`", exp.name)); }
-                        return Ok(Some(EnumExprVal::Ctor { schema: exp.clone(), vi: 0, payloads: Vec::new() }));
+                        return Ok(Some(EnumExprVal::Ctor { schema: exp.clone(), vi: 0, payloads: Vec::new(), args: Vec::new() }));
                     }
                 }
                 Ok(None)
@@ -351,7 +423,7 @@ impl<'a> LiftCtx<'a> {
                 };
                 let (vi, ptys) = schema.variant_info(variant).ok_or_else(|| format!("enum `{}` has no variant `{variant}`", schema.name))?;
                 if payloads.len() != ptys.len() { return Err(format!("`{}::{variant}` payload count mismatch", schema.name)); }
-                Ok(Some(EnumExprVal::Ctor { schema, vi, payloads: payloads.clone() }))
+                Ok(Some(self.enum_ctor(schema, vi, payloads.clone())?))
             }
             AstExpr::Call { callee, args, .. } => {
                 let spec: Option<(EnumSchema, &str)> = match callee.as_str() {
@@ -360,7 +432,7 @@ impl<'a> LiftCtx<'a> {
                             if exp.base_name != "Option" { return Err(format!("`{callee}` does not match `{}`", exp.name)); }
                             exp.clone()
                         } else if let Some(a0) = args.first() {
-                            let it = self.infer_int_ty(&a0.expr, None).ok_or_else(|| {
+                            let it = self.infer_pay_ty(&a0.expr).ok_or_else(|| {
                                 "cannot infer payload type for `Some(...)`".to_string()
                             })?;
                             EnumSchema::option(it)
@@ -396,7 +468,7 @@ impl<'a> LiftCtx<'a> {
                         if a.is_inout { return Err(format!("enum constructor `{callee}` cannot take `inout` args")); }
                         payloads.push(a.expr.clone());
                     }
-                    return Ok(Some(EnumExprVal::Ctor { schema, vi, payloads }));
+                    return Ok(Some(self.enum_ctor(schema, vi, payloads)?));
                 }
                 Ok(None)
             }
@@ -444,21 +516,24 @@ impl<'a> LiftCtx<'a> {
             (EnumExprVal::Ctor { vi: vl, payloads: pl, .. }, EnumExprVal::Ctor { vi: vr, payloads: pr, .. }) => {
                 if vl != vr { Formula::False }
                 else {
-                    let mut cs = Vec::with_capacity(pl.len());
-                    for (a, b) in pl.iter().zip(pr.iter()) {
-                        cs.push(Formula::Cmp(CmpOp::Eq, self.lift_term_bound(a, bound)?, self.lift_term_bound(b, bound)?));
+                    let (mut a, mut b) = (Vec::with_capacity(pl.len()), Vec::with_capacity(pl.len()));
+                    for (x, y) in pl.iter().zip(pr.iter()) {
+                        a.push(self.lift_term_bound(x, bound)?);
+                        b.push(self.lift_term_bound(y, bound)?);
                     }
-                    Formula::and_f(cs)
+                    Formula::and_f(schema.slots_eq(*vl, &a, &b))
                 }
             }
             (EnumExprVal::Var { name, is_old, .. }, EnumExprVal::Ctor { vi, payloads, .. })
             | (EnumExprVal::Ctor { vi, payloads, .. }, EnumExprVal::Var { name, is_old, .. }) => {
                 let tv = if *is_old { old_enum_tag_var(name) } else { enum_tag_var(name) };
                 let mut cs = vec![Formula::Cmp(CmpOp::Eq, Term::Var(tv), Term::Int(BigInt::from_i128(*vi as i128)))];
+                let (mut a, mut b) = (Vec::with_capacity(payloads.len()), Vec::with_capacity(payloads.len()));
                 for (pi, pe) in payloads.iter().enumerate() {
-                    let pv = if *is_old { old_enum_payload_var(name, *vi, pi) } else { enum_payload_var(name, *vi, pi) };
-                    cs.push(Formula::Cmp(CmpOp::Eq, Term::Var(pv), self.lift_term_bound(pe, bound)?));
+                    a.push(Term::Var(if *is_old { schema.old_slot_var(name, *vi, pi) } else { schema.slot_var(name, *vi, pi) }));
+                    b.push(self.lift_term_bound(pe, bound)?);
                 }
+                cs.extend(schema.slots_eq(*vi, &a, &b));
                 Formula::and_f(cs)
             }
             (EnumExprVal::Var { name: n1, is_old: o1, schema: s1 }, EnumExprVal::Var { name: n2, is_old: o2, .. }) => {
@@ -467,15 +542,13 @@ impl<'a> LiftCtx<'a> {
                 let mut cs = vec![Formula::Cmp(CmpOp::Eq, Term::Var(t1.clone()), Term::Var(t2))];
                 for (vi, (_, ptys)) in s1.variants.iter().enumerate() {
                     if ptys.is_empty() { continue; }
-                    let mut peqs = Vec::with_capacity(ptys.len());
-                    for pi in 0..ptys.len() {
-                        let p1 = if *o1 { old_enum_payload_var(n1, vi, pi) } else { enum_payload_var(n1, vi, pi) };
-                        let p2 = if *o2 { old_enum_payload_var(n2, vi, pi) } else { enum_payload_var(n2, vi, pi) };
-                        peqs.push(Formula::Cmp(CmpOp::Eq, Term::Var(p1), Term::Var(p2)));
-                    }
+                    let side = |n: &str, old: bool| -> Vec<Term> {
+                        let name = |pi| if old { s1.old_slot_var(n, vi, pi) } else { s1.slot_var(n, vi, pi) };
+                        (0..ptys.len()).map(|pi| Term::Var(name(pi))).collect()
+                    };
                     cs.push(Formula::Implies(
                         Box::new(Formula::Cmp(CmpOp::Eq, Term::Var(t1.clone()), Term::Int(BigInt::from_i128(vi as i128)))),
-                        Box::new(Formula::and_f(peqs)),
+                        Box::new(Formula::and_f(s1.slots_eq(vi, &side(n1, *o1), &side(n2, *o2)))),
                     ));
                 }
                 Formula::and_f(cs)
@@ -529,15 +602,18 @@ impl<'a> LiftCtx<'a> {
                 let (vi, ptys) = schema.variant_info(variant).ok_or_else(|| format!("enum `{}` has no variant `{variant}`", schema.name))?;
                 if sub_pats.len() != ptys.len() { return Err(format!("`{}::{variant}` payload count mismatch", schema.name)); }
                 let mut conds = vec![Formula::Cmp(CmpOp::Eq, ev.tag_term(), Term::Int(BigInt::from_i128(vi as i128)))];
-                for (pi, sp) in sub_pats.iter().enumerate() {
-                    let p_ast = ev.payload_ast_expr(vi, pi);
-                    match sp {
-                        AstPat::Wildcard => {}
-                        AstPat::Bind(bn) => { if bn != "_" { if let Some(pa) = p_ast { binds.insert(bn.clone(), pa); } } }
-                        AstPat::Int(v) => { if let Some(pa) = p_ast { conds.push(Formula::Cmp(CmpOp::Eq, self.lift_term(&pa)?, Term::Int(v.clone()))); } }
-                        AstPat::Bool(b) => { if let Some(pa) = p_ast { conds.push(Formula::Cmp(CmpOp::Eq, self.lift_term(&pa)?, Term::Int(BigInt::from_i128(i128::from(*b))))); } }
-                        AstPat::Variant { .. } => return Err("nested variant pattern not supported".into()),
-                    }
+                for (pi, (sp, pty)) in sub_pats.iter().zip(ptys).enumerate() {
+                    if matches!(sp, AstPat::Wildcard) { continue; }
+                    let Some(p_ast) = ev.payload_ast_expr(vi, pi) else { continue };
+                    let (sub_enum, sub_term) = match pty {
+                        _ if matches!(sp, AstPat::Bind(_)) => (None, None),
+                        PayTy::Int(_) => (None, Some(self.lift_term(&p_ast)?)),
+                        PayTy::Enum(s) => (self.resolve_enum_expr(&p_ast, Some(s))?, None),
+                        PayTy::Struct(st, _) => return Err(format!("only a name can match the struct `{st}` in a pattern")),
+                    };
+                    let (c, b) = self.match_pat_cond_and_ast_binds(sp, &p_ast, sub_enum.as_ref(), sub_term.as_ref())?;
+                    conds.push(c);
+                    binds.extend(b);
                 }
                 Ok((Formula::and_f(conds), binds))
             }

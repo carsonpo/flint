@@ -7,8 +7,8 @@ use super::analysis::register_ret_leaves_cp;
 use super::ast::{
     AstArg, AstExpr, ENTRY_DECREASES_VAR, FnContract, IntTy, LeafFieldKind, ParamKind,
     ResolvedFieldKind, RetTy, U64_MAX, enum_domain_axioms, enum_domain_axioms_for,
-    enum_payload_var, enum_tag_var, expr_contains_old, extract_ast_field_chain,
-    flatten_struct_fields, old_enum_payload_var, old_enum_tag_var, old_struct_path_var,
+    enum_tag_var, expr_contains_old, extract_ast_field_chain,
+    flatten_struct_fields, old_enum_tag_var, old_struct_path_var,
     resolve_field_path_type, struct_domain_axioms, struct_path_var, subst_enum_var_to_var,
     subst_struct_var_to_var,
 };
@@ -79,9 +79,9 @@ impl<'a> FnWpCtx<'a> {
                         for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                             let mut vps = Vec::with_capacity(ptys.len());
                             for pi in 0..ptys.len() {
-                                let cpv = enum_payload_var(caller_e, vi, pi);
+                                let cpv = schema.slot_var(caller_e, vi, pi);
                                 let ppv = self.fresh_var(&cpv);
-                                io_scalars.push((enum_payload_var(pn, vi, pi), cpv, ppv.clone(), None, Some(old_enum_payload_var(pn, vi, pi))));
+                                io_scalars.push((schema.slot_var(pn, vi, pi), cpv, ppv.clone(), None, Some(schema.old_slot_var(pn, vi, pi))));
                                 vps.push(ppv);
                             }
                             post_payloads.push(vps);
@@ -96,8 +96,8 @@ impl<'a> FnWpCtx<'a> {
                                 scalar_substs.push((enum_tag_var(pn), Term::Var(ct)));
                                 for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
                                     for pi in 0..ptys.len() {
-                                        let cp = if is_old { old_enum_payload_var(&caller_e, vi, pi) } else { enum_payload_var(&caller_e, vi, pi) };
-                                        scalar_substs.push((enum_payload_var(pn, vi, pi), Term::Var(cp)));
+                                        let cp = if is_old { schema.old_slot_var(&caller_e, vi, pi) } else { schema.slot_var(&caller_e, vi, pi) };
+                                        scalar_substs.push((schema.slot_var(pn, vi, pi), Term::Var(cp)));
                                     }
                                 }
                             }
@@ -107,12 +107,12 @@ impl<'a> FnWpCtx<'a> {
                                     if vj == vi {
                                         for (pi, pe) in payloads.iter().enumerate() {
                                             let pt = self.lctx.lift_term(pe)?;
-                                            scalar_substs.push((enum_payload_var(pn, vj, pi), pt));
+                                            scalar_substs.push((schema.slot_var(pn, vj, pi), pt));
                                         }
                                     } else {
                                         for pi in 0..ptys.len() {
                                             let pt = Term::Var(self.fresh_var("__enum_unused"));
-                                            scalar_substs.push((enum_payload_var(pn, vj, pi), pt));
+                                            scalar_substs.push((schema.slot_var(pn, vj, pi), pt));
                                         }
                                     }
                                 }
@@ -493,7 +493,7 @@ impl<'a> FnWpCtx<'a> {
         let mut all = Vec::new();
         for ((_, pk, _), a) in callee.params.iter().zip(args.iter()) {
             if let ParamKind::Enum(es) = pk {
-                if let Some(EnumExprVal::Ctor { schema: cs, vi, payloads }) = self.lctx.resolve_enum_expr(&a.expr, Some(es))? {
+                if let Some(EnumExprVal::Ctor { schema: cs, vi, payloads, .. }) = self.lctx.resolve_enum_expr(&a.expr, Some(es))? {
                     let ptys = &cs.variants[vi].1;
                     for (pe, &pit) in payloads.iter().zip(ptys.iter()) {
                         self.lctx.collect_arith_safety(pe, Some(pit), &mut all)?;

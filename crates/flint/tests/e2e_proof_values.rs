@@ -165,3 +165,48 @@ fn a_function_that_returns_an_array() {
                fn f(a: u8) -> u8\n  ensures result == @\n{\n  let mut t = two(a)\n  t = swap(t)\n  t[1]\n} proof { omega }\n";
     twin("array_result", src, "a", "7");
 }
+
+const NESTED: &str = "struct P { x: u32, y: u32 }\nenum In { A, B(u32), C(u32, u8) }\nenum E { Z, Pt(P), I(In), M(u8, P, In) }\n";
+
+/// A variant can contain a struct or an enum.
+#[test]
+fn an_enum_that_contains_structs_and_enums() {
+    let t = |name: &str, body: &str, good: &str, bad: &str| twin(name, &format!("{NESTED}{body}"), good, bad);
+    t("nested_make", "fn f(p: P) -> E\n  ensures result == @\n{ E::M(1, P { x: p.y, y: 2 }, In::C(p.x, 9)) } proof { omega }\n",
+      "E::M(1, P { x: p.y, y: 2 }, In::C(p.x, 9))", "E::M(1, P { x: p.x, y: 2 }, In::C(p.x, 9))");
+    t("nested_match", "fn f(e: E) -> u64\n  ensures match e { E::M(_, p, In::C(a, _)) => result == @, E::I(i) => i == In::A => result == 7, _ => true }\n\
+       {\n  match e {\n    E::Z => 0,\n    E::Pt(p) => p.x as u64,\n    E::I(In::B(n)) => n as u64,\n    E::I(i) => 7,\n    \
+       E::M(k, p, In::C(a, b)) => p.x as u64 + a as u64,\n    E::M(k, p, q) => 5\n  }\n} proof { omega }\n", "p.x + a", "p.y + a");
+    t("nested_call", "fn g(p: P) -> u32\n  requires p.x < 100\n{ p.x + 1 } proof { omega }\n\
+       fn f(e: E) -> u32\n  requires match e { E::Pt(p) => @, _ => true }\n{\n  match e { E::Pt(p) => g(p), _ => 3 }\n} proof { omega }\n",
+      "p.x < 50", "p.x < 500");
+    t("nested_swap", "fn f(a: u32) -> u32\n  ensures result == @\n{\n  let mut e = E::Pt(P { x: a, y: 5 })\n  \
+       match e {\n    E::Pt(p) => { e = E::Pt(P { x: p.y, y: p.x }) },\n    _ => { }\n  }\n  match e { E::Pt(q) => q.y, _ => 1 }\n} proof { omega }\n", "a", "5");
+    t("nested_loop", "fn f(n: u32) -> u32\n  ensures result == @\n{\n  let mut e = E::I(In::B(0))\n  let mut i: u32 = 0\n  while i < n\n    \
+       invariant i <= n\n    invariant e == E::I(In::B(i))\n    decreases n - i\n  {\n    i = i + 1\n    e = E::I(In::B(i))\n  }\n  \
+       match e { E::I(In::B(k)) => k, _ => 9 }\n} proof { omega }\n", "n", "9");
+    t("nested_inout", "fn s(inout e: E, v: u32)\n  ensures e == E::I(In::B(v))\n{ e = E::I(In::B(v)) } proof { omega }\n\
+       fn f() -> bool\n  ensures result == @\n{\n  let mut e = E::Z\n  s(inout e, 4)\n  e == E::I(In::B(4))\n} proof { omega }\n", "true", "false");
+    t("nested_safe", "fn f(a: u32) -> E\n  requires a <= @\n{ E::Pt(P { x: a + 1, y: 0 }) } proof { omega }\n", "4294967294", "4294967295");
+}
+
+/// The values of a variant that an enum does not have at this time do not change a comparison.
+#[test]
+fn a_comparison_ignores_the_values_of_other_variants() {
+    let src = format!("{NESTED}fn f() -> bool\n  ensures result == @\n{{\n  let mut e = E::I(In::C(7, 7))\n  e = E::I(In::A)\n  e == E::I(In::A)\n}} proof {{ omega }}\n");
+    twin("nested_stale", &src, "true", "false");
+    let src = format!("{NESTED}fn g(i: In) -> In\n  ensures result == i\n{{ i }} proof {{ omega }}\n\
+                       fn f() -> bool\n  ensures result == @\n{{\n  let i = g(In::A)\n  i == In::A\n}} proof {{ omega }}\n");
+    twin("nested_unused", &src, "true", "false");
+}
+
+#[test]
+fn an_option_or_a_result_that_contains_structs_and_enums() {
+    let src = format!("{NESTED}fn o(a: u32) -> Option<P>\n  ensures match result {{ Some(p) => p.x == a && p.y == 1, None => a <= 3 }}\n\
+                       {{ if a > 3 {{ Some(P {{ x: a, y: 1 }}) }} else {{ None }} }} proof {{ omega }}\n\
+                       fn f() -> u32\n  ensures result == @\n{{\n  let r = o(7)\n  if let Some(p) = r {{ p.x + p.y }} else {{ 0 }}\n}} proof {{ omega }}\n");
+    twin("option_struct", &src, "8", "9");
+    let src = format!("{NESTED}fn f(a: u32) -> Result<P, In>\n  ensures match result {{ Ok(p) => p.x == a, Err(e) => e == @ }}\n\
+                       {{ if a > 3 {{ Ok(P {{ x: a, y: 1 }}) }} else {{ Err(In::B(a)) }} }} proof {{ omega }}\n");
+    twin("result_enum", &src, "In::B(a)", "In::A");
+}

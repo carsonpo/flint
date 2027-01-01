@@ -11,7 +11,7 @@ use super::super::ast::{
 };
 use super::subst::{parse_instantiated_proof_steps, subst_ast_block, subst_ast_expr, subst_raw_ty};
 use super::types::{
-    format_raw_ty, has_unresolved_raw, int_ty_to_raw_ty, is_bare_int_ast, lower_concrete_param_ty,
+    format_raw_ty, has_unresolved_raw, pay_ty_to_raw_ty, is_bare_int_ast, lower_concrete_param_ty,
     lower_concrete_ret_ty, mangle_generic_name, normalize_raw_ty, param_kind_to_raw_ty,
     raw_ty_depth, ret_ty_to_raw_ty, unify_raw,
 };
@@ -820,7 +820,7 @@ impl<'a> MonoState<'a> {
                     if let Some(schema) = self.parsed.enums.get(en) {
                         if let Some((_, ptys)) = schema.variant_info(variant) {
                             for (b, pt) in binds.iter().zip(ptys.iter()) {
-                                self.bind_ast_pat(b, &int_ty_to_raw_ty(*pt), env);
+                                self.bind_ast_pat(b, &pay_ty_to_raw_ty(pt), env);
                             }
                         }
                     }

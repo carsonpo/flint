@@ -6,7 +6,7 @@ use super::super::ast::RawTy;
 use super::super::lex::{Tok, end_of_spec_without_body};
 use super::expand::{MAX_CHECKER_MONO_DEPTH, MonoState, UnprovenGenericFn, UnprovenGenericMethod};
 use super::subst::subst_raw_ty;
-use super::types::{int_ty_to_raw_ty, mangle_generic_name, normalize_raw_ty};
+use super::types::{pay_ty_to_raw_ty, mangle_generic_name, normalize_raw_ty};
 
 /// Lightweight token-level scanner over ALL non-generic functions, impl methods, consts,
 /// and tests in `src` (including UNVERIFIED functions such as `fn main()`, which may contain
@@ -397,7 +397,7 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
                     if let Some((_, ptys)) = schema.variant_info(&variant) {
                         for (b, pt) in binds.iter().zip(ptys.iter()) {
                             if b != "_" {
-                                env.insert(b.clone(), int_ty_to_raw_ty(*pt));
+                                env.insert(b.clone(), pay_ty_to_raw_ty(pt));
                             }
                         }
                     }

@@ -4,7 +4,7 @@ use crate::BigInt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::{
-    AstBlock, AstExpr, AstPat, AstStmt, EnumSchema, FnContract, IntTy, LeafFieldKind, ParamKind,
+    AstBlock, AstExpr, AstPat, AstStmt, EnumSchema, FnContract, IntTy, LeafFieldKind, ParamKind, PayTy,
     ParsedStruct, ResolvedFieldKind, RetTy, extract_ast_field_chain, flatten_struct_fields,
     parse_buf_ctor_name, parse_opaque_buf_ctor_name, resolve_field_path_type, struct_path_var,
 };
@@ -71,9 +71,16 @@ fn collect_pat_tys_with(
         AstPat::Variant { variant, binds, .. } => {
             if let Some(es) = scrut_enum {
                 if let Some((_, ptys)) = es.variant_info(variant) {
-                    let ptys: Vec<IntTy> = ptys.to_vec();
-                    for (bp, pit) in binds.iter().zip(ptys.into_iter()) {
-                        collect_pat_tys_with(bp, None, Some(pit), lctx);
+                    for (bp, pty) in binds.iter().zip(ptys) {
+                        match (pty, bp) {
+                            (PayTy::Int(it), _) => collect_pat_tys_with(bp, None, Some(*it), lctx),
+                            (PayTy::Enum(s), _) => collect_pat_tys_with(bp, Some(s), None, lctx),
+                            (PayTy::Struct(st, leaves), AstPat::Bind(n)) if n != "_" => {
+                                lctx.var_struct_tys.insert(n.clone(), st.clone());
+                                for (path, t) in leaves { lctx.var_tys.insert(struct_path_var(n, path), *t); }
+                            }
+                            (PayTy::Struct(..), _) => {}
+                        }
                     }
                 }
             }

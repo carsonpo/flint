@@ -217,7 +217,7 @@ theorem sorted_all(xs: Slice<u64>)
 | Part of the language | Supported in a proof |
 |---|---|
 | Numbers | All integers, from 8 to 128 bits, with and without a sign. An overflow is an error. A value that does not fit in a smaller type is also an error. |
-| Data | `Slice`, `Buf`, arrays, structs and their methods, `Option`, `Result`, and an `enum` that contains integers. |
+| Data | `Slice`, `Buf`, arrays, structs and their methods, `Option`, `Result`, and an `enum`. A variant can contain integers, structs of integers, and other enums of these. |
 | Control | `if`, `match`, `if let`, `while`, `for`, `break`, `continue`, `return`, and loops in loops. |
 | Functions | Functions that call themselves or each other, with `decreases`. Generic functions, for each type that the program uses. The program must use the function one time or more. |
 | Conditions | `forall`, `exists`, `match`, `old`, `=>`, "and", "or", and your own `spec fn`. |
@@ -261,7 +261,8 @@ The compiler rejects a proof that uses one of these. It does not ignore them.
 | `?`, `defer` and `while let` | Use `match` and `while`. |
 | `Buf<T>::zeros` | Use `Buf<T>::new` and `push`. Or let the caller make the buffer, and use it as `inout`. |
 | A `const` that is an array | Put the array in the function: `let t: [3]u8 = [1, 2, 3]`. |
-| An `enum` that contains a struct or a different `enum` | Return the numbers in `inout` parameters. |
+| An `enum` that contains a `Buf`, a `Slice`, an array or a field with a limited range | Keep these in a struct, and put only numbers in the `enum`. |
+| A struct as a parameter of a theorem | Use one parameter for each field. |
 | Input and output, such as `Fs`, and function values | Do this work in the caller. |
 
 A proof knows the value of a `const` that is an integer or a `bool`. You can use its name or its number:

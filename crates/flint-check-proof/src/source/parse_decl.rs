@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::{
     AstBlock, SpecMode,
-    ConstVal, EnumSchema, ExpectedVc, FnContract, IntTy, LeafFieldKind, ParamKind, ParsedGenericFn,
+    ConstVal, EnumSchema, ExpectedVc, FnContract, IntTy, LeafFieldKind, ParamKind, ParsedGenericFn, PayTy,
     ParsedPureFn, ParsedSource, ParsedSpecRaw, ParsedStruct, ParsedTheorem, RawTy, RetTy, SpecInfo,
     StructFieldTy, flatten_struct_fields, old_struct_path_var,
 };
 use super::consts::{RawConst, eval_raw_consts};
 use super::generic::monomorphize_and_bind_generics;
+use super::generic::types::lower_concrete_param_ty;
 use super::lex::{Tok, end_of_spec_without_body, lex};
 use super::lift::LiftCtx;
 use super::parse::Sp;
@@ -440,7 +441,7 @@ pub(super) fn parse_source_file(src: &str) -> Result<ParsedSource, String> {
     // `Buf<T>`, `Slice<T>`, `[N]T`, and nested acyclic structs thereof), scalar-payload `enum`s,
     // top-level scalar `const`s, & `spec fn` declarations first.
     let mut raw_structs: BTreeMap<String, ParsedStruct> = BTreeMap::new();
-    let mut enums: BTreeMap<String, EnumSchema> = BTreeMap::new();
+    let mut raw_enums: BTreeMap<String, Vec<(String, Vec<RawTy>)>> = BTreeMap::new();
     let mut raw_consts: BTreeMap<String, RawConst> = BTreeMap::new();
     let mut ambiguous_consts: BTreeSet<String> = BTreeSet::new();
     let mut specs: BTreeMap<String, SpecInfo> = BTreeMap::new();
@@ -591,38 +592,32 @@ pub(super) fn parse_source_file(src: &str) -> Result<ParsedSource, String> {
                     }
                     if p.eat(&Tok::LBrace) {
                         let mut variants = Vec::new();
-                        let mut all_scalar = true;
+                        let mut ok = true;
                         while !matches!(p.peek(), Tok::RBrace | Tok::Eof) {
                             if let Tok::Ident(vname) = p.next() {
                                 let mut ptys = Vec::new();
                                 if p.eat(&Tok::LParen) {
                                     while !matches!(p.peek(), Tok::RParen | Tok::Eof) {
-                                        if let Tok::Ident(tyn) = p.next() {
-                                            if let Some(it) = IntTy::from_name(&tyn) {
-                                                ptys.push(it);
-                                                if !p.eat(&Tok::Comma) { break; }
-                                                continue;
-                                            }
+                                        match p.parse_raw_type() {
+                                            Ok(ty) => ptys.push(ty),
+                                            Err(_) => ok = false,
                                         }
-                                        all_scalar = false;
-                                        while !matches!(p.peek(), Tok::RParen | Tok::Eof) { p.next(); }
-                                        break;
+                                        if !ok || !p.eat(&Tok::Comma) { break; }
                                     }
-                                    let _ = p.eat(&Tok::RParen);
+                                    ok = ok && p.eat(&Tok::RParen);
+                                    if !ok { break; }
                                 }
                                 variants.push((vname, ptys));
                                 let _ = p.eat(&Tok::Comma);
                                 continue;
                             }
-                            all_scalar = false;
-                            while !matches!(p.peek(), Tok::RBrace | Tok::Eof) { p.next(); }
+                            ok = false;
+                            break;
                         }
+                        while !matches!(p.peek(), Tok::RBrace | Tok::Eof) { p.next(); }
                         let _ = p.eat(&Tok::RBrace);
-                        if all_scalar && !variants.is_empty() {
-                            enums.insert(
-                                ename.clone(),
-                                EnumSchema { name: ename.clone(), base_name: ename, variants },
-                            );
+                        if ok && !variants.is_empty() {
+                            raw_enums.insert(ename, variants);
                         }
                     }
                 }
@@ -637,6 +632,24 @@ pub(super) fn parse_source_file(src: &str) -> Result<ParsedSource, String> {
         if flatten_struct_fields(sname, &raw_structs).is_some() {
             structs.insert(sname.clone(), ps.clone());
         }
+    }
+    // An enum can contain other enums. Each turn adds the enums for which all the parts are known, so
+    // an enum that contains itself is never added.
+    let mut enums: BTreeMap<String, EnumSchema> = BTreeMap::new();
+    loop {
+        let before = enums.len();
+        for (name, raw) in &raw_enums {
+            if enums.contains_key(name) { continue; }
+            let pay = |ty: &RawTy| {
+                let (pk, _) = lower_concrete_param_ty(ty, &structs, &enums).ok()?;
+                PayTy::from_kind(&pk, &structs)
+            };
+            let vs: Option<Vec<_>> = raw.iter()
+                .map(|(vn, tys)| Some((vn.clone(), tys.iter().map(pay).collect::<Option<Vec<_>>>()?)))
+                .collect();
+            if let Some(vs) = vs { enums.insert(name.clone(), EnumSchema::new(name.clone(), name, vs)); }
+        }
+        if enums.len() == before { break; }
     }
     let consts = eval_raw_consts(&raw_consts, &ambiguous_consts);
     let struct_names: BTreeSet<String> = structs.keys().cloned().collect();

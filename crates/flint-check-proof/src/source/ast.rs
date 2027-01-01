@@ -146,32 +146,150 @@ pub(super) fn old_struct_path_var(root: &str, path: &[String]) -> String {
 pub(super) fn enum_tag_var(v: &str) -> String { format!("{v}__tag") }
 pub(super) fn enum_payload_var(v: &str, vi: usize, pi: usize) -> String { format!("{v}__v{vi}_p{pi}") }
 pub(super) fn old_enum_tag_var(v: &str) -> String { format!("__old_{v}__tag") }
-pub(super) fn old_enum_payload_var(v: &str, vi: usize, pi: usize) -> String { format!("__old_{v}__v{vi}_p{pi}") }
 
+/// A value in a variant of an enum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PayTy {
+    Int(IntTy),
+    /// A struct that contains only numbers, with the path to each one.
+    Struct(String, Vec<(Vec<String>, IntTy)>),
+    Enum(Box<EnumSchema>),
+}
+
+impl PayTy {
+    /// `None` for a type that an enum in a proof cannot contain.
+    pub(super) fn from_kind(pk: &ParamKind, structs: &BTreeMap<String, ParsedStruct>) -> Option<Self> {
+        let int = |ty: IntTy, lo: &BigInt, hi: &BigInt| {
+            let (tlo, thi) = ty.bounds();
+            (*lo == tlo && *hi == thi).then_some(ty)
+        };
+        match pk {
+            ParamKind::Scalar { ty, lo, hi } => int(*ty, lo, hi).map(Self::Int),
+            ParamKind::Enum(s) => Some(Self::Enum(Box::new(s.clone()))),
+            ParamKind::Struct(n) => {
+                let mut out = Vec::new();
+                for (path, kind) in flatten_struct_fields(n, structs)? {
+                    let LeafFieldKind::Scalar { ty, lo, hi } = kind else { return None };
+                    out.push((path, int(ty, &lo, &hi)?));
+                }
+                Some(Self::Struct(n.clone(), out))
+            }
+            _ => None,
+        }
+    }
+    fn name(&self) -> String {
+        match self {
+            Self::Int(t) => t.as_str().to_string(),
+            Self::Struct(n, _) => n.clone(),
+            Self::Enum(s) => s.name.clone(),
+        }
+    }
+    /// The numbers that hold this value: the end of the name, the type, and the largest tag.
+    fn slots(&self, out: &mut Vec<(String, IntTy, Option<usize>)>, at: &str) {
+        match self {
+            Self::Int(t) => out.push((at.to_string(), *t, None)),
+            Self::Struct(_, leaves) => {
+                for (path, t) in leaves { out.push((struct_path_var(at, path), *t, None)); }
+            }
+            Self::Enum(s) => {
+                out.push((enum_tag_var(at), IntTy::U64, Some(s.variants.len() - 1)));
+                for (vi, slots) in s.slots.iter().enumerate() {
+                    for (end, t, max) in slots { out.push((format!("{at}__v{vi}_{end}"), *t, *max)); }
+                }
+            }
+        }
+    }
+    pub(super) fn width(&self) -> usize {
+        let mut out = Vec::new();
+        self.slots(&mut out, "");
+        out.len()
+    }
+}
+
+/// An enum in a proof is a tag and a list of numbers (slots) for each variant. A struct or an enum
+/// in a variant becomes more slots, with the names of a variable `e__v0_p1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct EnumSchema {
     pub(super) name: String,
     pub(super) base_name: String,
+    /// The type of each slot.
     pub(super) variants: Vec<(String, Vec<IntTy>)>,
+    /// The values as the program declares them.
+    pub(super) pays: Vec<Vec<PayTy>>,
+    slots: Vec<Vec<(String, IntTy, Option<usize>)>>,
 }
 
 impl EnumSchema {
-    pub(super) fn option(t: IntTy) -> Self {
-        Self {
-            name: format!("Option<{}>", t.as_str()),
-            base_name: "Option".to_string(),
-            variants: vec![("None".to_string(), Vec::new()), ("Some".to_string(), vec![t])],
+    pub(super) fn new(name: String, base_name: &str, vs: Vec<(String, Vec<PayTy>)>) -> Self {
+        let mut out = Self { name, base_name: base_name.to_string(), variants: vec![], pays: vec![], slots: vec![] };
+        for (vn, pays) in vs {
+            let mut slots = Vec::new();
+            for (pi, p) in pays.iter().enumerate() { p.slots(&mut slots, &format!("p{pi}")); }
+            out.variants.push((vn, slots.iter().map(|(_, t, _)| *t).collect()));
+            out.pays.push(pays);
+            out.slots.push(slots);
         }
+        out
     }
-    pub(super) fn result(t: IntTy, e: IntTy) -> Self {
-        Self {
-            name: format!("Result<{}, {}>", t.as_str(), e.as_str()),
-            base_name: "Result".to_string(),
-            variants: vec![("Ok".to_string(), vec![t]), ("Err".to_string(), vec![e])],
+    pub(super) fn option(t: PayTy) -> Self {
+        let name = format!("Option<{}>", t.name());
+        Self::new(name, "Option", vec![("None".to_string(), Vec::new()), ("Some".to_string(), vec![t])])
+    }
+    pub(super) fn result(t: PayTy, e: PayTy) -> Self {
+        let name = format!("Result<{}, {}>", t.name(), e.name());
+        Self::new(name, "Result", vec![("Ok".to_string(), vec![t]), ("Err".to_string(), vec![e])])
+    }
+    /// The number of a variant and the types of its values.
+    pub(super) fn variant_info(&self, variant: &str) -> Option<(usize, &[PayTy])> {
+        let vi = self.variants.iter().position(|(vn, _)| vn == variant)?;
+        Some((vi, &self.pays[vi]))
+    }
+    /// The name of slot `si` of variant `vi`, for the enum variable `v`.
+    pub(super) fn slot_var(&self, v: &str, vi: usize, si: usize) -> String {
+        format!("{v}__v{vi}_{}", self.slots[vi][si].0)
+    }
+    pub(super) fn old_slot_var(&self, v: &str, vi: usize, si: usize) -> String {
+        format!("__old_{}", self.slot_var(v, vi, si))
+    }
+    /// The structs and enums in this enum, as variables.
+    pub(super) fn nested_vars(&self, v: &str) -> Vec<(String, &PayTy)> {
+        let mut out = Vec::new();
+        for (vi, pays) in self.pays.iter().enumerate() {
+            for (pi, p) in pays.iter().enumerate() {
+                let name = enum_payload_var(v, vi, pi);
+                if let PayTy::Enum(s) = p { out.extend(s.nested_vars(&name)); }
+                if !matches!(p, PayTy::Int(_)) { out.push((name, p)); }
+            }
         }
+        out
     }
-    pub(super) fn variant_info(&self, variant: &str) -> Option<(usize, &[IntTy])> {
-        self.variants.iter().enumerate().find(|(_, (vn, _))| vn == variant).map(|(i, (_, ps))| (i, ps.as_slice()))
+    /// The facts that make the slots `a` and `b` of variant `vi` equal. The slots of a variant that
+    /// a nested enum does not have at this time have no effect.
+    pub(super) fn slots_eq(&self, vi: usize, a: &[Term], b: &[Term]) -> Vec<Formula> {
+        let eq = |x: &Term, y: &Term| Formula::Cmp(CmpOp::Eq, x.clone(), y.clone());
+        let mut out = Vec::new();
+        let mut at = 0;
+        for p in &self.pays[vi] {
+            let end = at + p.width();
+            let (x, y) = (&a[at..end], &b[at..end]);
+            at = end;
+            let PayTy::Enum(s) = p else {
+                out.extend(x.iter().zip(y).map(|(x, y)| eq(x, y)));
+                continue;
+            };
+            out.push(eq(&x[0], &y[0]));
+            let mut k = 1;
+            for (nvi, slots) in s.slots.iter().enumerate() {
+                if slots.is_empty() { continue; }
+                let (lo, hi) = (k, k + slots.len());
+                k = hi;
+                out.push(Formula::Implies(
+                    Box::new(eq(&x[0], &Term::Int(BigInt::from_i128(nvi as i128)))),
+                    Box::new(Formula::and_f(s.slots_eq(nvi, &x[lo..hi], &y[lo..hi]))),
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -188,7 +306,8 @@ pub(super) fn enum_domain_axioms_for(
         if ptys.is_empty() { continue; }
         let mut bs = Vec::with_capacity(ptys.len() * 2);
         for (pi, &pit) in ptys.iter().enumerate() {
-            let (lo, hi) = pit.bounds();
+            let (lo, mut hi) = pit.bounds();
+            if let Some(max) = schema.slots[vi][pi].2 { hi = BigInt::from_i128(max as i128); }
             let pv = payload_var(vi, pi);
             bs.push(Formula::Cmp(CmpOp::Ge, Term::Var(pv.clone()), Term::Int(lo)));
             bs.push(Formula::Cmp(CmpOp::Le, Term::Var(pv), Term::Int(hi)));
@@ -202,18 +321,18 @@ pub(super) fn enum_domain_axioms_for(
 }
 
 pub(super) fn enum_domain_axioms(v: &str, schema: &EnumSchema) -> Vec<Formula> {
-    enum_domain_axioms_for(&enum_tag_var(v), |vi, pi| enum_payload_var(v, vi, pi), schema)
+    enum_domain_axioms_for(&enum_tag_var(v), |vi, pi| schema.slot_var(v, vi, pi), schema)
 }
 
 pub(super) fn old_enum_domain_axioms(v: &str, schema: &EnumSchema) -> Vec<Formula> {
-    enum_domain_axioms_for(&old_enum_tag_var(v), |vi, pi| old_enum_payload_var(v, vi, pi), schema)
+    enum_domain_axioms_for(&old_enum_tag_var(v), |vi, pi| schema.old_slot_var(v, vi, pi), schema)
 }
 
 pub(super) fn subst_enum_var_to_var(mut f: Formula, dst: &str, src: &str, schema: &EnumSchema) -> Formula {
     f = f.subst(&enum_tag_var(dst), &Term::Var(enum_tag_var(src)));
     for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
         for pi in 0..ptys.len() {
-            f = f.subst(&enum_payload_var(dst, vi, pi), &Term::Var(enum_payload_var(src, vi, pi)));
+            f = f.subst(&schema.slot_var(dst, vi, pi), &Term::Var(schema.slot_var(src, vi, pi)));
         }
     }
     f
@@ -223,21 +342,21 @@ pub(super) fn subst_old_enum_to_var(mut f: Formula, var: &str, schema: &EnumSche
     f = f.subst(&old_enum_tag_var(var), &Term::Var(enum_tag_var(var)));
     for (vi, (_, ptys)) in schema.variants.iter().enumerate() {
         for pi in 0..ptys.len() {
-            f = f.subst(&old_enum_payload_var(var, vi, pi), &Term::Var(enum_payload_var(var, vi, pi)));
+            f = f.subst(&schema.old_slot_var(var, vi, pi), &Term::Var(schema.slot_var(var, vi, pi)));
         }
     }
     f
 }
 
-pub(super) fn subst_enum_var_to_ctor(mut f: Formula, dst: &str, vi: usize, payload_terms: &[Term]) -> Formula {
+pub(super) fn subst_enum_var_to_ctor(mut f: Formula, dst: &str, schema: &EnumSchema, vi: usize, payload_terms: &[Term]) -> Formula {
     f = f.subst(&enum_tag_var(dst), &Term::Int(BigInt::from_i128(vi as i128)));
     // All the slots get their new values together, because a payload can read the old ones.
     for pi in 0..payload_terms.len() {
-        let slot = enum_payload_var(dst, vi, pi);
+        let slot = schema.slot_var(dst, vi, pi);
         f = f.subst(&slot, &Term::Var(new_value_var(&slot)));
     }
     for (pi, pt) in payload_terms.iter().enumerate() {
-        f = f.subst(&new_value_var(&enum_payload_var(dst, vi, pi)), pt);
+        f = f.subst(&new_value_var(&schema.slot_var(dst, vi, pi)), pt);
     }
     f
 }

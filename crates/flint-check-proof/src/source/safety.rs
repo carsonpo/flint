@@ -42,7 +42,7 @@ impl<'a> LiftCtx<'a> {
                 if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                     if let Some(schema) = self.infer_enum_schema(a, None).or_else(|| self.infer_enum_schema(b, None)) {
                         for side in [a, b] {
-                            if let Some(EnumExprVal::Ctor { schema: cs, vi, payloads }) = self.resolve_enum_expr(side, Some(&schema))? {
+                            if let Some(EnumExprVal::Ctor { schema: cs, vi, payloads, .. }) = self.resolve_enum_expr(side, Some(&schema))? {
                                 let ptys = &cs.variants[vi].1;
                                 for (pe, &pit) in payloads.iter().zip(ptys.iter()) {
                                     self.collect_arith_safety_bound(pe, Some(pit), forall_bound, out)?;
@@ -327,9 +327,14 @@ impl<'a> LiftCtx<'a> {
                 }
             }
             AstExpr::EnumLit { enum_name, variant, payloads } => {
-                let ptys: Vec<IntTy> = self.enums.get(enum_name)
-                    .and_then(|s| s.variant_info(variant).map(|(_, ps)| ps.to_vec()))
-                    .unwrap_or_default();
+                let val = match self.enums.get(enum_name) {
+                    Some(s) if s.variant_info(variant).is_some() => self.resolve_enum_expr(e, Some(s))?,
+                    _ => None,
+                };
+                let (payloads, ptys) = match val {
+                    Some(EnumExprVal::Ctor { schema, vi, payloads, .. }) => (payloads, schema.variants[vi].1.clone()),
+                    _ => (payloads.clone(), Vec::new()),
+                };
                 for (i, pe) in payloads.iter().enumerate() {
                     self.collect_arith_safety_bound(pe, ptys.get(i).copied(), forall_bound, out)?;
                     if let Some(&pit) = ptys.get(i) {
@@ -340,7 +345,7 @@ impl<'a> LiftCtx<'a> {
             AstExpr::Match { scrutinee, arms } => {
                 self.check_value_arms(e, forall_bound)?;
                 let enum_val = if let Some(s) = self.infer_enum_schema(scrutinee, None) { self.resolve_enum_expr(scrutinee, Some(&s))? } else { None };
-                if let Some(EnumExprVal::Ctor { schema, vi, payloads }) = &enum_val {
+                if let Some(EnumExprVal::Ctor { schema, vi, payloads, .. }) = &enum_val {
                     let ptys = &schema.variants[*vi].1;
                     for (pe, &pit) in payloads.iter().zip(ptys.iter()) {
                         self.collect_arith_safety_bound(pe, Some(pit), forall_bound, out)?;

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::super::ast::{
-    AstExpr, EnumSchema, IntTy, ParamKind, ParsedStruct, RawTy, RetTy, StructFieldTy,
+    AstExpr, EnumSchema, IntTy, ParamKind, ParsedStruct, PayTy, RawTy, RetTy, StructFieldTy,
 };
 
 pub(super) fn mangle_raw_ty(ty: &RawTy) -> String {
@@ -78,6 +78,14 @@ pub(super) fn raw_ty_depth(ty: &RawTy) -> usize {
     }
 }
 
+pub(super) fn pay_ty_to_raw_ty(p: &PayTy) -> RawTy {
+    match p {
+        PayTy::Int(t) => int_ty_to_raw_ty(*t),
+        PayTy::Struct(st, _) => RawTy::Named(st.clone()),
+        PayTy::Enum(s) => param_kind_to_raw_ty(&ParamKind::Enum((**s).clone())),
+    }
+}
+
 pub(super) fn param_kind_to_raw_ty(pk: &ParamKind) -> RawTy {
     match pk {
         ParamKind::Scalar { ty, .. } => RawTy::Named(ty.as_str().to_string()),
@@ -85,25 +93,10 @@ pub(super) fn param_kind_to_raw_ty(pk: &ParamKind) -> RawTy {
         ParamKind::Array(n, et) => RawTy::Array(*n, Box::new(RawTy::Named(et.as_str().to_string()))),
         ParamKind::Struct(st) => RawTy::Named(st.clone()),
         ParamKind::Enum(es) => {
-            if es.base_name == "Option" && es.variants.len() == 2 && es.variants[1].1.len() == 1 {
-                RawTy::Generic {
-                    name: "Option".to_string(),
-                    args: vec![RawTy::Named(es.variants[1].1[0].as_str().to_string())],
-                }
-            } else if es.base_name == "Result"
-                && es.variants.len() == 2
-                && es.variants[0].1.len() == 1
-                && es.variants[1].1.len() == 1
-            {
-                RawTy::Generic {
-                    name: "Result".to_string(),
-                    args: vec![
-                        RawTy::Named(es.variants[0].1[0].as_str().to_string()),
-                        RawTy::Named(es.variants[1].1[0].as_str().to_string()),
-                    ],
-                }
-            } else {
-                RawTy::Named(es.name.clone())
+            let args: Vec<RawTy> = es.pays.iter().flatten().map(pay_ty_to_raw_ty).collect();
+            match (es.base_name.as_str(), args.len()) {
+                ("Option", 1) | ("Result", 2) => RawTy::Generic { name: es.base_name.clone(), args },
+                _ => RawTy::Named(es.name.clone()),
             }
         }
         ParamKind::TypeParam(tp) => RawTy::Named(tp.clone()),
@@ -156,7 +149,7 @@ pub(super) fn int_ty_to_raw_ty(ty: IntTy) -> RawTy {
 
 /// Strictly validate and lower a concrete `RawTy` to `(ParamKind, display_sig)`.
 /// Rejects `f32`/`f64`/`str`/`Box`/unsupported types.
-pub(super) fn lower_concrete_param_ty(
+pub(in crate::source) fn lower_concrete_param_ty(
     ty: &RawTy,
     structs: &BTreeMap<String, ParsedStruct>,
     enums: &BTreeMap<String, EnumSchema>,
@@ -208,24 +201,22 @@ pub(super) fn lower_concrete_param_ty(
             }
             Err(format!("unsupported array element type `{}`", format_raw_ty(inner)))
         }
-        RawTy::Generic { name, args } if name == "Option" && args.len() == 1 => {
-            if let RawTy::Named(en) = &args[0] {
-                if let Some(eit) = IntTy::from_name(en) {
-                    return Ok((ParamKind::Enum(EnumSchema::option(eit)), format!("Option<{en}>")));
-                }
+        RawTy::Generic { name, args }
+            if (name == "Option" && args.len() == 1) || (name == "Result" && args.len() == 2) =>
+        {
+            let mut pays = Vec::with_capacity(args.len());
+            let mut sigs = Vec::with_capacity(args.len());
+            for a in args {
+                let (pk, sig) = lower_concrete_param_ty(a, structs, enums)?;
+                pays.push(PayTy::from_kind(&pk, structs).ok_or_else(|| format!("unsupported type `{sig}` in `{name}`"))?);
+                sigs.push(sig);
             }
-            Err(format!("unsupported Option payload type `{}`", format_raw_ty(&args[0])))
-        }
-        RawTy::Generic { name, args } if name == "Result" && args.len() == 2 => {
-            if let (RawTy::Named(tn), RawTy::Named(en)) = (&args[0], &args[1]) {
-                if let (Some(tit), Some(eit)) = (IntTy::from_name(tn), IntTy::from_name(en)) {
-                    return Ok((
-                        ParamKind::Enum(EnumSchema::result(tit, eit)),
-                        format!("Result<{tn}, {en}>"),
-                    ));
-                }
-            }
-            Err(format!("unsupported Result type `{}`", format_raw_ty(ty)))
+            let last = pays.pop().ok_or("missing type argument")?;
+            let es = match pays.pop() {
+                Some(t) => EnumSchema::result(t, last),
+                None => EnumSchema::option(last),
+            };
+            Ok((ParamKind::Enum(es), format!("{name}<{}>", sigs.join(", "))))
         }
         other => Err(format!("unsupported type `{}` (not in strict verified allowlist)", format_raw_ty(other))),
     }
