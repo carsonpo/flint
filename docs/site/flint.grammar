@@ -45,7 +45,7 @@ token diag @constant = /\bF[0-9]{3}\b/
 
 token effect @type = /\b(?:Alloc|Fs|Clock|Env|Args|Net|Thread|Tasks|Ffi|Cuda|Unsafe)\b/
 
-token keyword @keyword = /\b(?:pub|fn|extern|use|as|const|struct|linear|enum|impl|match|let|mut|inout|move|defer|with|provide|requires|ensures|invariant|decreases|forall|theorem|lemma|use_lemma|by_cases|induction|intro|step|assert|sorry|spec|proof|while|for|in|break|continue|if|else|return|scope|spawn|test|check)\b/
+token keyword @keyword = /\b(?:pub|fn|extern|use|as|const|struct|linear|enum|impl|match|let|mut|inout|move|defer|with|provide|requires|ensures|invariant|decreases|forall|theorem|lemma|use_lemma|opaque|reveal|by_cases|induction|intro|step|assert|sorry|spec|proof|while|for|in|break|continue|if|else|return|scope|spawn|test|check)\b/
 
 token constant @constant = /\b(?:true|false|Some|None|Ok|Err|self|result|omega|simp|Target|Cpu)\b/
 

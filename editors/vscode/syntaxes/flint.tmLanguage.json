@@ -221,7 +221,7 @@
       "patterns": [
         {
           "name": "keyword.other.proof.flint",
-          "match": "\\b(?:requires|ensures|invariant|decreases|forall|theorem|lemma|use_lemma|by_cases|induction|intro|step|assert|sorry|spec|proof)\\b"
+          "match": "\\b(?:requires|ensures|invariant|decreases|forall|theorem|lemma|use_lemma|opaque|reveal|by_cases|induction|intro|step|assert|sorry|spec|proof)\\b"
         },
         {
           "name": "support.function.tactic.flint",

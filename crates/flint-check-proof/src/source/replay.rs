@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::analysis::{collect_local_tys, collect_modified};
 use super::ast::{
     AstExpr, AstPat, AstStmt, BoundFnInfo, ENTRY_DECREASES_VAR, ExpectedVc, FnContract,
-    LeafFieldKind, ParamKind, ParsedPureFn, ParsedSource, ParsedTheorem, SpecInfo, Step, U64_MAX,
+    LeafFieldKind, ParamKind, ParsedPureFn, ParsedSource, ParsedTheorem, REVEAL, SpecInfo, SpecParamKind, Step, U64_MAX,
     enum_domain_axioms, expr_contains_old, flatten_struct_fields, old_enum_domain_axioms,
     old_struct_path_var, struct_path_var, subst_old_enum_to_var,
 };
@@ -14,8 +14,14 @@ use super::desugar::{AlphaRenamer, desugar_nested_pure_calls};
 use super::lift::LiftCtx;
 use super::req_sat::{ReqSatVerdict, check_requires_sat};
 use super::simd::{SIMD_U8_LANES_SYM, block_uses_portable_u8xn};
-use super::spec_unfold::{augment_hyps_with_recursive_spec_axioms, build_requires_spec_wf_goal};
+use super::spec_unfold::{augment_hyps_with_recursive_spec_axioms, build_requires_spec_wf_goal, reveal_lemma};
 use super::wp::FnWpCtx;
+
+enum LemmaParam {
+    Scalar(BigInt, BigInt),
+    Slice,
+    Array(usize),
+}
 
 pub(super) struct ReplayCtx<'a> {
     pub(super) domain_axioms: Vec<Formula>,
@@ -27,30 +33,55 @@ pub(super) struct ReplayCtx<'a> {
 
 impl<'a> ReplayCtx<'a> {
     pub(super) fn instantiate_lemma(&self, name: &str, args: &[Term]) -> Result<(Formula, Formula), String> {
+        if let Some(spec) = name.strip_prefix(REVEAL) {
+            let (params, requires, ensures) = reveal_lemma(spec, self.specs)?;
+            let params: Vec<(String, LemmaParam)> = params.into_iter().map(|(n, k)| (n, match k {
+                SpecParamKind::Scalar { lo, hi, .. } => LemmaParam::Scalar(lo, hi),
+                SpecParamKind::Slice { .. } => LemmaParam::Slice,
+                SpecParamKind::Array { len, .. } => LemmaParam::Array(len),
+            })).collect();
+            return self.apply_lemma(name, &params, &requires, &ensures, args);
+        }
         let thm = self.verified.get(name).ok_or_else(|| format!("use_lemma `{name}` references unverified/unknown theorem"))?;
-        if args.len() != thm.params.len() { return Err(format!("use_lemma `{name}` arity mismatch")); }
+        let params: Vec<(String, LemmaParam)> = thm.params.iter().map(|(n, k)| Ok((n.clone(), match k {
+            ParamKind::Scalar { lo, hi, .. } => LemmaParam::Scalar(lo.clone(), hi.clone()),
+            ParamKind::Slice(_) => LemmaParam::Slice,
+            ParamKind::Array(len, _) => LemmaParam::Array(*len),
+            _ => return Err("struct/enum/generic parameter in `use_lemma` not supported".to_string()),
+        }))).collect::<Result<_, String>>()?;
+        self.apply_lemma(name, &params, &thm.requires, &thm.ensures, args)
+    }
+
+    fn apply_lemma(
+        &self,
+        name: &str,
+        params: &[(String, LemmaParam)],
+        requires: &[Formula],
+        ensures: &[Formula],
+        args: &[Term],
+    ) -> Result<(Formula, Formula), String> {
+        if args.len() != params.len() { return Err(format!("use_lemma `{name}` arity mismatch")); }
         let (mut checks, mut s_sub, mut a_sub) = (Vec::new(), Vec::new(), Vec::new());
-        for ((pn, pk), arg) in thm.params.iter().zip(args) {
+        for ((pn, pk), arg) in params.iter().zip(args) {
             match pk {
-                ParamKind::Scalar { lo, hi, .. } => {
+                LemmaParam::Scalar(lo, hi) => {
                     checks.push(Formula::Cmp(CmpOp::Ge, arg.clone(), Term::Int(lo.clone())));
                     checks.push(Formula::Cmp(CmpOp::Le, arg.clone(), Term::Int(hi.clone())));
                     s_sub.push((pn.clone(), arg.clone()));
                 }
-                ParamKind::Slice(_) | ParamKind::Array(_, _) => {
+                LemmaParam::Slice | LemmaParam::Array(_) => {
                     let Term::Var(arr) = arg else { return Err("lemma slice arg must be var".into()); };
-                    if let ParamKind::Array(n, _) = pk {
+                    if let LemmaParam::Array(n) = pk {
                         let lt = self.arr_lens.get(arr).map_or_else(|| Term::Len(arr.clone()), |&k| Term::Int(BigInt::from_i128(k as i128)));
                         checks.push(Formula::Cmp(CmpOp::Eq, lt, Term::Int(BigInt::from_i128(*n as i128))));
                     }
                     a_sub.push((pn.clone(), arr.clone()));
                 }
-                ParamKind::Struct(_) | ParamKind::Enum(_) | ParamKind::TypeParam(_) | ParamKind::OpaqueSlice(_) | ParamKind::OpaqueBuf(_) | ParamKind::OpaqueArray(_, _) => return Err("struct/enum/generic parameter in `use_lemma` not supported".into()),
             }
         }
         let mut used_vars = BTreeSet::new();
-        for r in &thm.requires { r.vars(&mut used_vars); }
-        for e in &thm.ensures { e.vars(&mut used_vars); }
+        for r in requires { r.vars(&mut used_vars); }
+        for e in ensures { e.vars(&mut used_vars); }
         for (_, t) in &s_sub { t.vars(&mut used_vars); }
         let mut s_tmps = Vec::with_capacity(s_sub.len());
         for i in 0..s_sub.len() {
@@ -67,8 +98,8 @@ impl<'a> ReplayCtx<'a> {
             f
         };
         let mut reqs = checks;
-        for r in &thm.requires { reqs.push(subst_all(r.clone())); }
-        let ens = Formula::and_f(thm.ensures.iter().map(|e| subst_all(e.clone())).collect());
+        for r in requires { reqs.push(subst_all(r.clone())); }
+        let ens = Formula::and_f(ensures.iter().map(|e| subst_all(e.clone())).collect());
         Ok((Formula::and_f(reqs), ens))
     }
 

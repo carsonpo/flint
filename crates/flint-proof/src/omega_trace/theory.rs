@@ -11,7 +11,7 @@ use crate::omega::{
     apply_lin_subst, atom_to_term, build_atom_const_bounds, canonicalize_atom_cond,
     collect_atoms_in_lin, eval_atomic_under_reduced, eval_formula_fast_under_bounds,
     eval_lin_interval, find_exact_quotient, lia_unsat, lin_to_term, mul_lin_expr, reduce_eqs_once,
-    term_to_lin, term_to_poly, Atom, LinExpr, ReducedLia,
+    term_to_lin, term_to_poly, uninterp_rounds, Atom, LinExpr, ReducedLia,
 };
 use crate::trace::{lia_unsat_traced, LiaProof, TheoryAxiom};
 use std::collections::{BTreeMap, BTreeSet};
@@ -789,55 +789,61 @@ pub(super) fn saturate_theory_traced(
         .cloned()
         .collect();
     if uninterp_atoms.len() >= 2 {
-        let (red, bounds) = make_red(facts);
-        if red.unsat {
-            return all_atoms;
-        }
-        let canon_us: Vec<LinExpr> = uninterp_atoms
-            .iter()
-            .map(|a| apply_lin_subst(&LinExpr::from_atom(a.clone()), &red.substs))
-            .collect();
-        let canon_args: Vec<Vec<LinExpr>> = uninterp_atoms
-            .iter()
-            .map(|a| match a {
-                Atom::Uninterp { args_lin, .. } => {
-                    args_lin.iter().map(|x| apply_lin_subst(x, &red.substs)).collect()
-                }
-                _ => Vec::new(),
-            })
-            .collect();
-        for i in 0..uninterp_atoms.len() {
-            for j in (i + 1)..uninterp_atoms.len() {
-                if canon_us[i] == canon_us[j] {
-                    continue;
-                }
-                if let (
-                    Atom::Uninterp { name: n1, args_lin: a1 },
-                    Atom::Uninterp { name: n2, args_lin: a2 },
-                ) = (&uninterp_atoms[i], &uninterp_atoms[j])
-                {
-                    if n1 == n2
-                        && a1.len() == a2.len()
-                        && canon_args[i]
-                            .iter()
-                            .zip(canon_args[j].iter())
-                            .all(|(x, y)| fast_may_eq(&red, &bounds, x, y))
+        for _ in 0..uninterp_rounds(&uninterp_atoms) {
+            let before = facts.len();
+            let (red, bounds) = make_red(facts);
+            if red.unsat {
+                return all_atoms;
+            }
+            let canon_us: Vec<LinExpr> = uninterp_atoms
+                .iter()
+                .map(|a| apply_lin_subst(&LinExpr::from_atom(a.clone()), &red.substs))
+                .collect();
+            let canon_args: Vec<Vec<LinExpr>> = uninterp_atoms
+                .iter()
+                .map(|a| match a {
+                    Atom::Uninterp { args_lin, .. } => {
+                        args_lin.iter().map(|x| apply_lin_subst(x, &red.substs)).collect()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            for i in 0..uninterp_atoms.len() {
+                for j in (i + 1)..uninterp_atoms.len() {
+                    if canon_us[i] == canon_us[j] {
+                        continue;
+                    }
+                    if let (
+                        Atom::Uninterp { name: n1, args_lin: a1 },
+                        Atom::Uninterp { name: n2, args_lin: a2 },
+                    ) = (&uninterp_atoms[i], &uninterp_atoms[j])
                     {
-                        let mut arg_eqs = Vec::with_capacity(a1.len());
-                        let mut ok = true;
-                        for (x, y) in a1.iter().zip(a2.iter()) {
-                            if let Some(eq_p) = proves_eq_p(facts, x, y) {
-                                arg_eqs.push(eq_p);
-                            } else {
-                                ok = false;
-                                break;
+                        if n1 == n2
+                            && a1.len() == a2.len()
+                            && canon_args[i]
+                                .iter()
+                                .zip(canon_args[j].iter())
+                                .all(|(x, y)| fast_may_eq(&red, &bounds, x, y))
+                        {
+                            let mut arg_eqs = Vec::with_capacity(a1.len());
+                            let mut ok = true;
+                            for (x, y) in a1.iter().zip(a2.iter()) {
+                                if let Some(eq_p) = proves_eq_p(facts, x, y) {
+                                    arg_eqs.push(eq_p);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
                             }
-                        }
-                        if ok {
-                            push_cong_if_new(&uninterp_atoms[i], &uninterp_atoms[j], arg_eqs, facts, axioms);
+                            if ok {
+                                push_cong_if_new(&uninterp_atoms[i], &uninterp_atoms[j], arg_eqs, facts, axioms);
+                            }
                         }
                     }
                 }
+            }
+            if facts.len() == before {
+                break;
             }
         }
     }

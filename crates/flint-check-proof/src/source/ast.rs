@@ -427,16 +427,37 @@ pub(super) enum SpecBody {
     Formula(Formula),
 }
 
+/// What a proof can use about a `spec fn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpecMode {
+    Open,
+    /// `opaque spec fn`: the definition is a fact only after `reveal f(..)`.
+    Opaque,
+    /// No body: a call is a symbol, and nothing is known about it but its type.
+    NoBody,
+}
+
+/// `reveal f(..)` is a lemma with this prefix. A space cannot be in a name from the source.
+pub(super) const REVEAL: &str = "reveal ";
+
 #[derive(Clone, Debug)]
 pub(super) struct SpecDef {
     pub(super) name: String,
     pub(super) params: Vec<(String, SpecParamKind)>,
     pub(super) ret_ty: IntTy,
     pub(super) is_recursive: bool,
+    pub(super) mode: SpecMode,
     pub(super) requires: Vec<Formula>,
     pub(super) ensures: Vec<Formula>,
     pub(super) decreases: Option<Term>,
     pub(super) body: SpecBody,
+}
+
+impl SpecDef {
+    /// A call stays a symbol and is not replaced with the body.
+    pub(super) fn is_symbol(&self) -> bool {
+        self.is_recursive || self.mode != SpecMode::Open
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -475,6 +496,7 @@ pub(super) fn decode_specfn_symbol(sym: &str) -> Option<(&str, Vec<&str>)> {
 #[derive(Clone, Debug)]
 pub(super) struct ParsedSpecRaw {
     pub(super) name: String,
+    pub(super) mode: SpecMode,
     pub(super) params: Vec<(String, ParamKind)>,
     pub(super) ret_ty: Option<IntTy>,
     pub(super) requires: Vec<AstExpr>,
@@ -686,6 +708,8 @@ pub(crate) struct SourceBindReport {
     pub(crate) unbound_fns: Vec<(String, String)>,
     pub(crate) warnings: Vec<String>,
     pub(crate) unproven_termination_deps: BTreeMap<String, Vec<String>>,
+    /// Each `spec fn` with no body.
+    pub(crate) undefined_specs: Vec<String>,
 }
 
 pub(super) struct ParsedSource {

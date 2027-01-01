@@ -383,6 +383,36 @@ pub(super) fn lex_with_lines(src: &str) -> Result<Vec<LexItem>, String> {
     Ok(out)
 }
 
+/// For a `spec fn` with no body, the position after it. `i` is the position of its `fn`.
+///
+/// Each pass over the tokens uses this, so that no pass takes the body of the next item for it.
+pub(super) fn end_of_spec_without_body(toks: &[Tok], i: usize) -> Option<usize> {
+    let word = |i: usize, w: &str| matches!(toks.get(i), Some(Tok::Ident(s)) if s == w);
+    if !word(i, "fn") || !matches!(toks.get(i + 1), Some(Tok::Ident(_))) || toks.get(i + 2) != Some(&Tok::LParen) {
+        return None;
+    }
+    let mut p = i + 3;
+    while toks.get(p)? != &Tok::RParen {
+        if matches!(toks.get(p), Some(Tok::LParen | Tok::LBrace | Tok::Eof)) {
+            return None;
+        }
+        p += 1;
+    }
+    if toks.get(p + 1) != Some(&Tok::Arrow) || !matches!(toks.get(p + 2), Some(Tok::Ident(_))) {
+        return None;
+    }
+    p += 3;
+    if word(p, "with") && toks.get(p + 1) == Some(&Tok::LBrace) && toks.get(p + 2) == Some(&Tok::RBrace) {
+        p += 3;
+    }
+    if toks.get(p) == Some(&Tok::Semi) {
+        return Some(p + 1);
+    }
+    let goes_on = toks.get(p) == Some(&Tok::LBrace)
+        || ["with", "requires", "ensures", "decreases"].iter().any(|w| word(p, w));
+    (!goes_on).then_some(p)
+}
+
 pub(super) fn lex(src: &str) -> Result<Vec<Tok>, String> {
     Ok(lex_with_lines(src)?.into_iter().map(|it| it.tok).collect())
 }

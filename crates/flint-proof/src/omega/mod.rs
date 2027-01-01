@@ -37,6 +37,7 @@ pub(crate) use self::lin::{
     apply_lin_subst, atom_to_term, canonicalize_atom_cond, collect_atoms_in_lin, lin_to_term,
     mul_lin_expr, simplify_formula_basic, term_to_lin, Atom, LinExpr, SortedVecMap,
 };
+pub(crate) use self::congruence::uninterp_rounds;
 pub(crate) use self::nonlinear::{has_products, open_divisions, order_to_split, plan_products, Product};
 pub(crate) use self::poly::{atom_to_poly, find_exact_quotient, poly_to_canon_term, term_to_poly};
 

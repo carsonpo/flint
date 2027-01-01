@@ -1423,7 +1423,7 @@ impl<'a> VcgContext<'a> {
                         }
                         SpecKind::General(def) if def.params.len() == args.len() => {
                             let (slice_args, scalar_args) = self.lift_spec_call_args_bound(def, args, bound)?;
-                            if def.is_recursive {
+                            if def.is_symbol() {
                                 Ok(Term::Uninterp {
                                     name: encode_specfn_symbol(&def.name, &slice_args),
                                     args: scalar_args,
@@ -1900,7 +1900,7 @@ impl<'a> VcgContext<'a> {
                         return Err(format!("arity mismatch calling spec `{callee}`"));
                     }
                     let (slice_args, scalar_args) = self.lift_spec_call_args_bound(def, args, bound)?;
-                    if def.is_recursive {
+                    if def.is_symbol() {
                         let uf = Term::Uninterp {
                             name: encode_specfn_symbol(&def.name, &slice_args),
                             args: scalar_args,

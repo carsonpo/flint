@@ -403,6 +403,7 @@ fn lower_to_ssa_opts(
                         attrs: Vec::new(),
                         is_pub: false,
                         is_spec: false,
+                        spec_mode: flint_syntax::SpecMode::Open,
                         is_extern_c: false,
                         name: fn_name.clone(),
                         name_span: t.span,

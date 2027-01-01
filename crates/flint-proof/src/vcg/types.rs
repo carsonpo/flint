@@ -94,10 +94,18 @@ pub(crate) struct SpecDef {
     pub(super) params: Vec<(String, SpecParamKind)>,
     pub(super) ret_ty: IntType,
     pub(super) is_recursive: bool,
+    pub(super) mode: flint_syntax::SpecMode,
     pub(super) requires: Vec<Formula>,
     pub(super) ensures: Vec<Formula>,
     pub(super) decreases: Option<Term>,
     pub(super) body: SpecBody,
+}
+
+impl SpecDef {
+    /// A call stays a symbol, with facts about it, and is not replaced with the body.
+    pub(super) fn is_symbol(&self) -> bool {
+        self.is_recursive || self.mode != flint_syntax::SpecMode::Open
+    }
 }
 
 #[derive(Debug, Clone)]

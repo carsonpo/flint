@@ -105,7 +105,7 @@ fn fn_text(f: &FnDecl) -> String {
 
 fn fn_head_text(f: &FnDecl) -> String {
     text_of(&(
-        (&f.attrs, f.is_spec, f.is_extern_c, &f.name, &f.type_params),
+        (&f.attrs, f.is_spec, f.spec_mode, f.is_extern_c, &f.name, &f.type_params),
         (&f.params, &f.ret_ty, &f.effects),
         (&f.requires, &f.ensures, &f.decreases),
     ))

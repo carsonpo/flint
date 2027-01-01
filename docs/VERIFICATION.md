@@ -125,6 +125,50 @@ fn sum(xs: Slice<u32>, n: usize) -> u64
 
 The limits are necessary. Without them, the sum can be larger than 64 bits, and the compiler rejects the addition.
 
+### Hide a definition
+
+A proof sees the definition of each `spec fn` that it uses. If a definition is large, this makes each proof slow. Write `opaque` to hide it:
+
+```flint
+opaque spec fn square(a: u64) -> u64
+  requires a <= 1000
+{ a * a }
+
+theorem same_input(a: u64, b: u64)
+  requires a == b && b <= 30
+  ensures square(a) == square(b)
+{ omega }
+
+theorem small(a: u64)
+  requires a <= 30
+  ensures square(a) <= 900
+{
+  reveal square(a)
+  omega
+}
+```
+
+- Without `reveal`, a proof knows that equal inputs give equal outputs, and it knows the `ensures` of the function.
+- `reveal square(a)` shows the definition for the argument `a` only. You can also use it as a statement in the body of a function.
+
+### Leave out a definition
+
+A `spec fn` with no body is a function that the proof knows nothing about:
+
+```flint
+spec fn checksum(block: u64) -> u64
+
+theorem same_block(a: u64, b: u64)
+  requires a == b
+  ensures checksum(a) == checksum(b)
+{ omega }
+```
+
+- Equal inputs give equal outputs, and the result is in the range of its type. There are no other facts.
+- It cannot have `requires`, `ensures` or `decreases`. If a theorem needs a fact about it, write that fact as a `requires` of the theorem.
+- `flint explain --proof` shows the name of each one in the line `Axioms / Unchecked`.
+- A program cannot call it.
+
 ## Use a theorem again
 
 A `theorem` or a `lemma` has a proof but makes no machine code. `use_lemma` applies one that is earlier in the file. `induction` proves a statement for 0, and then for each next number.
@@ -165,6 +209,7 @@ theorem sorted_all(xs: Slice<u64>)
 | `by_cases` | Prove each side of a condition. |
 | `witness i` | Give the value for an `exists`. |
 | `use_lemma name(...)` | Apply an earlier theorem. |
+| `reveal f(...)` | Show the definition of an `opaque spec fn` for these arguments. |
 | `sorry` | Mark a gap. The program does not compile until you remove it. |
 
 ## What you can use in a proof

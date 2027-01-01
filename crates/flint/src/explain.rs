@@ -669,8 +669,20 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
             );
         }
 
+        let no_body: Vec<&str> = prog
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                flint_syntax::Item::Fn(f) if f.spec_mode == flint_syntax::SpecMode::NoBody => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let no_body = match no_body.len() {
+            0 => String::new(),
+            n => format!(", {n} spec fn(s) with no body: {}", no_body.join(", ")),
+        };
         println!(
-            "\nAxioms / Unchecked: {} sorry, {} Unsafe, {} @trusted",
+            "\nAxioms / Unchecked: {} sorry, {} Unsafe, {} @trusted{no_body}",
             report.sorry_count, checked.unsafe_blocks, trusted_count
         );
         let mut all_unproven_term: std::collections::BTreeSet<&str> =

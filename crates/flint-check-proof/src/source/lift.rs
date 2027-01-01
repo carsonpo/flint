@@ -1058,7 +1058,7 @@ impl<'a> LiftCtx<'a> {
                         }
                         SpecKind::General(def) if args.len() == def.params.len() => {
                             let (slice_args, scalar_args) = self.lift_spec_call_args_bound(def, args, bound)?;
-                            if def.is_recursive {
+                            if def.is_symbol() {
                                 return Ok(Term::Uninterp(encode_specfn_symbol(&def.name, &slice_args), scalar_args));
                             }
                             return Ok(match &def.body {
@@ -1311,7 +1311,7 @@ impl<'a> LiftCtx<'a> {
                         return Err(format!("spec `{callee}` arity mismatch"));
                     }
                     let (slice_args, scalar_args) = self.lift_spec_call_args_bound(def, args, bound)?;
-                    if def.is_recursive {
+                    if def.is_symbol() {
                         let uf = Term::Uninterp(encode_specfn_symbol(&def.name, &slice_args), scalar_args);
                         return Ok(Formula::Cmp(CmpOp::Eq, uf, Term::Int(BigInt::one())));
                     }

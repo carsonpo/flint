@@ -26,7 +26,7 @@ syn match   flintLabel       "'[A-Za-z_][A-Za-z0-9_]*"
 syn keyword flintKeyword     fn extern use as const struct enum impl let with provide test
 syn keyword flintControl     if else while for in match return break continue defer scope spawn check
 syn keyword flintModifier    pub mut inout move linear
-syn keyword flintProof       requires ensures invariant decreases forall theorem lemma use_lemma by_cases induction intro step assert sorry spec proof omega simp
+syn keyword flintProof       requires ensures invariant decreases forall theorem lemma use_lemma opaque reveal by_cases induction intro step assert sorry spec proof omega simp
 syn keyword flintBoolean     true false
 syn keyword flintSelf        self result
 

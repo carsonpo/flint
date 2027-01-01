@@ -30,6 +30,20 @@ fn fast_may_eq(red: &ReducedLia, bounds: &AtomBounds, c1: &LinExpr, c2: &LinExpr
     })
 }
 
+/// How many times to compare the calls: more than one time only if a call is an argument of a call,
+/// because `f(a) == f(b)` must be known before `f(f(a)) == f(f(b))`.
+pub(crate) fn uninterp_rounds(calls: &[Atom]) -> usize {
+    let nested = calls.iter().any(|c| match c {
+        Atom::Uninterp { args_lin, .. } => args_lin.iter().any(|l| {
+            let mut inner = BTreeSet::new();
+            super::collect_atoms_in_lin(l, &mut inner);
+            inner.iter().any(|a| matches!(a, Atom::Uninterp { .. }))
+        }),
+        _ => false,
+    });
+    if nested { 4 } else { 1 }
+}
+
 pub(super) fn saturate_congruence(
     all_atoms: &BTreeSet<Atom>,
     eqs: &mut Vec<LinExpr>,
@@ -165,51 +179,58 @@ pub(super) fn saturate_congruence(
         .cloned()
         .collect();
     if uninterp_atoms.len() >= 2 {
-        let red = reduce_eqs_once(eqs, les);
-        if red.unsat {
-            return;
-        }
-        let bounds = build_atom_const_bounds(&red.substs, &red.red_les);
-        let canon_us: Vec<LinExpr> = uninterp_atoms
-            .iter()
-            .map(|a| apply_lin_subst(&LinExpr::from_atom(a.clone()), &red.substs))
-            .collect();
-        let canon_args: Vec<Vec<LinExpr>> = uninterp_atoms
-            .iter()
-            .map(|a| match a {
-                Atom::Uninterp { args_lin, .. } => {
-                    args_lin.iter().map(|x| apply_lin_subst(x, &red.substs)).collect()
-                }
-                _ => Vec::new(),
-            })
-            .collect();
-        for i in 0..uninterp_atoms.len() {
-            for j in (i + 1)..uninterp_atoms.len() {
-                if canon_us[i] == canon_us[j] {
-                    continue;
-                }
-                if let (
-                    Atom::Uninterp { name: n1, args_lin: a1 },
-                    Atom::Uninterp { name: n2, args_lin: a2 },
-                ) = (&uninterp_atoms[i], &uninterp_atoms[j])
-                {
-                    if n1 == n2
-                        && a1.len() == a2.len()
-                        && canon_args[i]
-                            .iter()
-                            .zip(canon_args[j].iter())
-                            .all(|(x, y)| fast_may_eq(&red, &bounds, x, y))
-                        && canon_args[i].iter().zip(canon_args[j].iter()).all(|(x, y)| {
-                            x == y || proves_lin_eq(&red.rem_eqs, &red.red_les, x, y)
-                        })
+        for _ in 0..uninterp_rounds(&uninterp_atoms) {
+            let mut round: Vec<LinExpr> = Vec::new();
+            let red = reduce_eqs_once(eqs, les);
+            if red.unsat {
+                return;
+            }
+            let bounds = build_atom_const_bounds(&red.substs, &red.red_les);
+            let canon_us: Vec<LinExpr> = uninterp_atoms
+                .iter()
+                .map(|a| apply_lin_subst(&LinExpr::from_atom(a.clone()), &red.substs))
+                .collect();
+            let canon_args: Vec<Vec<LinExpr>> = uninterp_atoms
+                .iter()
+                .map(|a| match a {
+                    Atom::Uninterp { args_lin, .. } => {
+                        args_lin.iter().map(|x| apply_lin_subst(x, &red.substs)).collect()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            for i in 0..uninterp_atoms.len() {
+                for j in (i + 1)..uninterp_atoms.len() {
+                    if canon_us[i] == canon_us[j] {
+                        continue;
+                    }
+                    if let (
+                        Atom::Uninterp { name: n1, args_lin: a1 },
+                        Atom::Uninterp { name: n2, args_lin: a2 },
+                    ) = (&uninterp_atoms[i], &uninterp_atoms[j])
                     {
-                        cong_eqs.push(
-                            LinExpr::from_atom(uninterp_atoms[i].clone())
-                                .sub(&LinExpr::from_atom(uninterp_atoms[j].clone())),
-                        );
+                        if n1 == n2
+                            && a1.len() == a2.len()
+                            && canon_args[i]
+                                .iter()
+                                .zip(canon_args[j].iter())
+                                .all(|(x, y)| fast_may_eq(&red, &bounds, x, y))
+                            && canon_args[i].iter().zip(canon_args[j].iter()).all(|(x, y)| {
+                                x == y || proves_lin_eq(&red.rem_eqs, &red.red_les, x, y)
+                            })
+                        {
+                            round.push(
+                                LinExpr::from_atom(uninterp_atoms[i].clone())
+                                    .sub(&LinExpr::from_atom(uninterp_atoms[j].clone())),
+                            );
+                        }
                     }
                 }
             }
+            if round.is_empty() {
+                break;
+            }
+            eqs.extend(round);
         }
     }
     eqs.extend(cong_eqs);

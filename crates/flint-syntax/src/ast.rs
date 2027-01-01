@@ -161,11 +161,27 @@ pub struct ExternFnDecl {
     pub span: Span,
 }
 
+/// What a proof knows about a `spec fn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpecMode {
+    /// A proof sees the definition.
+    #[default]
+    Open,
+    /// `opaque spec fn`: a proof sees the definition only after `reveal f(args)`.
+    Opaque,
+    /// A `spec fn` with no body: a proof knows only that equal inputs give equal outputs.
+    NoBody,
+}
+
+/// The name of the built-in lemma that `reveal f(args)` applies. A space cannot be in a user's name.
+pub const REVEAL_PREFIX: &str = "reveal ";
+
 #[derive(Debug, Clone)]
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
     pub is_spec: bool,
+    pub spec_mode: SpecMode,
     pub is_extern_c: bool,
     pub name: String,
     pub name_span: Span,

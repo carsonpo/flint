@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ast::{
+    SpecKind, SpecMode,
     ExpectedVc, LeafFieldKind, ParamKind, U64_MAX, enum_domain_axioms, flatten_struct_fields,
     struct_path_var,
 };
@@ -436,7 +437,14 @@ pub(crate) fn verify_against_source(
         }
     }
 
+    let undefined_specs = parsed
+        .specs
+        .iter()
+        .filter(|(_, s)| matches!(&s.kind, SpecKind::General(d) if d.mode == SpecMode::NoBody))
+        .map(|(n, _)| n.clone())
+        .collect();
     Ok(SourceBindReport {
+        undefined_specs,
         theorems: parsed.theorems,
         bound_fns,
         unbound_fns,

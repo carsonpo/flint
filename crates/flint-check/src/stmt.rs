@@ -663,6 +663,9 @@ impl<'a> Checker<'a> {
         for pd in param_drops {
             env.push_cleanup(pd);
         }
+        if f.spec_mode == SpecMode::NoBody {
+            return;
+        }
         let tail_ty = self.check_block_expected(&f.body, Some(&sig.ret), &mut env);
         // If tail expression is a linear variable being returned, mark it consumed!
         if let Some(tail) = &f.body.tail {

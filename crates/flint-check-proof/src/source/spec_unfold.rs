@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::{
     AstArg, AstBin, AstBlock, AstExpr, AstStmt, ConstVal, EnumSchema, ExpectedVc, IntTy, ParamKind,
-    ParsedSpecRaw, RetTy, SpecBody, SpecDef, SpecInfo, SpecKind, SpecParamKind, U64_MAX,
+    ParsedSpecRaw, RetTy, SpecBody, SpecDef, SpecInfo, SpecKind, SpecMode, SpecParamKind, U64_MAX,
     decode_specfn_symbol, encode_specfn_symbol,
 };
 use super::lift::LiftCtx;
@@ -490,7 +490,24 @@ pub(super) fn verify_and_classify_specs(
     let mut general_raw: BTreeMap<String, &ParsedSpecRaw> = BTreeMap::new();
     for rs in raw_specs {
         all_names.insert(rs.name.clone());
-        if rs.requires.is_empty() && rs.ensures.is_empty() && rs.decreases.is_none() {
+        if rs.mode == SpecMode::NoBody {
+            let ret_ty = rs.ret_ty.ok_or_else(|| format!("source-binding FAIL: spec fn `{}` has no return type", rs.name))?;
+            let (_, _, params) = build_spec_domain(&rs.name, &rs.params)?;
+            let def = SpecDef {
+                name: rs.name.clone(),
+                params,
+                ret_ty,
+                is_recursive: false,
+                mode: SpecMode::NoBody,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                decreases: None,
+                body: SpecBody::Term(Term::Int(BigInt::zero())),
+            };
+            specs.insert(rs.name.clone(), SpecInfo { kind: SpecKind::General(def), ret_ty: Some(ret_ty) });
+            continue;
+        }
+        if rs.mode == SpecMode::Open && rs.requires.is_empty() && rs.ensures.is_empty() && rs.decreases.is_none() {
             if let Some(legacy) = try_classify_legacy_spec(&rs.params, rs.ret_ty, &rs.body) {
                 specs.insert(rs.name.clone(), legacy);
                 continue;
@@ -675,6 +692,7 @@ pub(super) fn verify_and_classify_specs(
                         params: hdr.params.clone(),
                         ret_ty: hdr.ret_ty,
                         is_recursive: true,
+                        mode: SpecMode::Open,
                         requires: hdr.requires.clone(),
                         ensures: hdr.ensures.clone(),
                         decreases: hdr.decreases.clone(),
@@ -829,6 +847,7 @@ pub(super) fn verify_and_classify_specs(
                 params: hdr.params.clone(),
                 ret_ty: hdr.ret_ty,
                 is_recursive,
+                mode: rs.mode,
                 requires: hdr.requires.clone(),
                 ensures: hdr.ensures.clone(),
                 decreases: hdr.decreases.clone(),
@@ -928,7 +947,7 @@ fn collect_rec_in_term(
             for a in args { collect_rec_in_term(a, specs, binders, out); }
             if let Some((sname, sargs)) = decode_specfn_symbol(name) {
                 if let Some(SpecInfo { kind: SpecKind::General(def), .. }) = specs.get(sname) {
-                    if def.is_recursive {
+                    if def.is_symbol() {
                         let nb = filter_needed_binders(binders, args);
                         out.insert((nb, sname.to_string(), sargs.into_iter().map(|s| s.to_string()).collect(), args.clone()));
                     }
@@ -968,12 +987,52 @@ fn collect_rec_in_formula(
     }
 }
 
+/// `uf`, the symbol of `def` for these arguments, is equal to the body of `def`.
+fn definition_fact(def: &SpecDef, uf: &Term, slice_args: &[String], scalar_args: &[Term]) -> Formula {
+    match &def.body {
+        SpecBody::Term(bt) => {
+            Formula::Cmp(CmpOp::Eq, uf.clone(), subst_spec_term(bt, &def.params, slice_args, scalar_args))
+        }
+        SpecBody::Formula(bf) => {
+            let bf_inst = subst_spec_formula(bf, &def.params, slice_args, scalar_args);
+            let uf_true = Formula::Cmp(CmpOp::Eq, uf.clone(), Term::Int(BigInt::one()));
+            Formula::and_f(vec![
+                Formula::Implies(Box::new(uf_true.clone()), Box::new(bf_inst.clone())),
+                Formula::Implies(Box::new(bf_inst), Box::new(uf_true)),
+            ])
+        }
+    }
+}
+
+/// The parameters, conditions and conclusion of `reveal name(..)`: the definition of an opaque
+/// `spec fn`. `verify_and_classify_specs` made obligations for that definition.
+#[allow(clippy::type_complexity)]
+pub(super) fn reveal_lemma(
+    name: &str,
+    specs: &BTreeMap<String, SpecInfo>,
+) -> Result<(Vec<(String, SpecParamKind)>, Vec<Formula>, Vec<Formula>), String> {
+    let def = match specs.get(name) {
+        Some(SpecInfo { kind: SpecKind::General(def), .. }) if def.mode == SpecMode::Opaque => def,
+        _ => return Err(format!("source-binding FAIL: `reveal {name}`: not an opaque spec fn")),
+    };
+    let (mut slices, mut scalars) = (Vec::new(), Vec::new());
+    for (p, kind) in &def.params {
+        match kind {
+            SpecParamKind::Scalar { .. } => scalars.push(Term::Var(p.clone())),
+            SpecParamKind::Slice { .. } | SpecParamKind::Array { .. } => slices.push(p.clone()),
+        }
+    }
+    let uf = Term::Uninterp(encode_specfn_symbol(name, &slices), scalars.clone());
+    let fact = definition_fact(def, &uf, &slices, &scalars);
+    Ok((def.params.clone(), def.requires.clone(), vec![fact]))
+}
+
 pub(super) fn augment_hyps_with_recursive_spec_axioms(
     hyps: &[Formula],
     goal: &Formula,
     specs: &BTreeMap<String, SpecInfo>,
 ) -> Vec<Formula> {
-    let has_rec = specs.values().any(|si| matches!(&si.kind, SpecKind::General(d) if d.is_recursive));
+    let has_rec = specs.values().any(|si| matches!(&si.kind, SpecKind::General(d) if d.is_symbol()));
     if !has_rec {
         return hyps.to_vec();
     }
@@ -999,27 +1058,12 @@ pub(super) fn augment_hyps_with_recursive_spec_axioms(
         let reqs_inst: Vec<Formula> = def.requires.iter()
             .map(|r| subst_spec_formula(r, &def.params, &slice_args, &scalar_args))
             .collect();
-        let body_eq = match &def.body {
-            SpecBody::Term(bt) => Formula::Cmp(
-                CmpOp::Eq,
-                uf.clone(),
-                subst_spec_term(bt, &def.params, &slice_args, &scalar_args),
-            ),
-            SpecBody::Formula(bf) => {
-                let bf_inst = subst_spec_formula(bf, &def.params, &slice_args, &scalar_args);
-                let uf_true = Formula::Cmp(CmpOp::Eq, uf.clone(), Term::Int(BigInt::one()));
-                Formula::and_f(vec![
-                    Formula::Implies(Box::new(uf_true.clone()), Box::new(bf_inst.clone())),
-                    Formula::Implies(Box::new(bf_inst), Box::new(uf_true)),
-                ])
-            }
-        };
+        // The definition is a fact here only if the spec fn is open.
+        let body_eq = (def.mode == SpecMode::Open).then(|| definition_fact(def, &uf, &slice_args, &scalar_args));
         let (rlo, rhi) = def.ret_ty.bounds();
-        let mut concl_parts = vec![
-            body_eq.clone(),
-            Formula::Cmp(CmpOp::Ge, uf.clone(), Term::Int(rlo)),
-            Formula::Cmp(CmpOp::Le, uf.clone(), Term::Int(rhi)),
-        ];
+        let mut concl_parts: Vec<Formula> = body_eq.iter().cloned().collect();
+        concl_parts.push(Formula::Cmp(CmpOp::Ge, uf.clone(), Term::Int(rlo)));
+        concl_parts.push(Formula::Cmp(CmpOp::Le, uf.clone(), Term::Int(rhi)));
         for ef in &def.ensures {
             let inst = subst_spec_formula(ef, &def.params, &slice_args, &scalar_args);
             concl_parts.push(inst.subst("result", &uf));
@@ -1035,6 +1079,7 @@ pub(super) fn augment_hyps_with_recursive_spec_axioms(
         }
         out_hyps.push(axiom);
 
+        let Some(body_eq) = body_eq else { continue };
         let parent_dec_const = def.decreases.as_ref().and_then(|d| {
             eval_const_term(&subst_spec_term(d, &def.params, &slice_args, &scalar_args))
         });

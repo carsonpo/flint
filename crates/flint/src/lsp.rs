@@ -3607,6 +3607,8 @@ const FLINT_KEYWORDS: &[&str] = &[
     "lemma",
     "assert",
     "use_lemma",
+    "opaque",
+    "reveal",
     "by_cases",
     "induction",
     "sorry",

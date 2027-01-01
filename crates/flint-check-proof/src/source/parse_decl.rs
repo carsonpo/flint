@@ -4,13 +4,14 @@ use crate::Formula;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::{
+    AstBlock, SpecMode,
     ConstVal, EnumSchema, ExpectedVc, FnContract, IntTy, LeafFieldKind, ParamKind, ParsedGenericFn,
     ParsedPureFn, ParsedSource, ParsedSpecRaw, ParsedStruct, ParsedTheorem, RawTy, RetTy, SpecInfo,
     StructFieldTy, flatten_struct_fields, old_struct_path_var,
 };
 use super::consts::{RawConst, eval_raw_consts};
 use super::generic::monomorphize_and_bind_generics;
-use super::lex::{Tok, lex};
+use super::lex::{Tok, end_of_spec_without_body, lex};
 use super::lift::LiftCtx;
 use super::parse::Sp;
 use super::spec_unfold::{build_requires_spec_wf_goal, verify_and_classify_specs};
@@ -641,6 +642,8 @@ pub(super) fn parse_source_file(src: &str) -> Result<ParsedSource, String> {
             if p.eat_kw("pub") { continue; }
             if p.eat_kw("const") { skip_const_rest(&mut p); continue; }
             if p.eat_kw("spec") {
+                let opaque = p.i >= 2 && matches!(&p.toks[p.i - 2], Tok::Ident(w) if w == "opaque");
+                let end_without_body = end_of_spec_without_body(&p.toks, p.i);
                 if p.eat_kw("fn") {
                     let sname = p.expect_ident()?;
                     p.expect(&Tok::LParen)?;
@@ -671,6 +674,16 @@ pub(super) fn parse_source_file(src: &str) -> Result<ParsedSource, String> {
                             return Err(format!("source-binding FAIL: spec fn `{sname}` must be pure (`with {{}}`)"));
                         }
                     }
+                    if let Some(end) = end_without_body {
+                        if opaque {
+                            return Err(format!("source-binding FAIL: opaque spec fn `{sname}` has no body"));
+                        }
+                        p.i = end;
+                        let body = AstBlock { stmts: Vec::new(), tail: None };
+                        raw_specs.push(ParsedSpecRaw { name: sname, mode: SpecMode::NoBody, params, ret_ty, requires: Vec::new(), ensures: Vec::new(), decreases: None, body });
+                        continue;
+                    }
+                    let mode = if opaque { SpecMode::Opaque } else { SpecMode::Open };
                     let (mut requires, mut ensures, mut decreases) = (Vec::new(), Vec::new(), None);
                     while !matches!(p.peek(), Tok::LBrace | Tok::Eof) {
                         if p.eat_kw("requires") { requires.push(p.parse_expr(&structs)?); }
@@ -688,7 +701,7 @@ pub(super) fn parse_source_file(src: &str) -> Result<ParsedSource, String> {
                     if p.eat_kw("proof") {
                         return Err(format!("source-binding FAIL: spec fn `{sname}` cannot have a `proof` block"));
                     }
-                    raw_specs.push(ParsedSpecRaw { name: sname, params, ret_ty, requires, ensures, decreases, body });
+                    raw_specs.push(ParsedSpecRaw { name: sname, mode, params, ret_ty, requires, ensures, decreases, body });
                 }
                 continue;
             }
@@ -708,6 +721,10 @@ pub(super) fn parse_source_file(src: &str) -> Result<ParsedSource, String> {
         if p.eat_kw("pub") { continue; }
         if p.eat_kw("const") { skip_const_rest(&mut p); continue; }
         if p.eat_kw("spec") {
+            if let Some(end) = end_of_spec_without_body(&p.toks, p.i) {
+                p.i = end;
+                continue;
+            }
             while !matches!(p.peek(), Tok::LBrace | Tok::Eof) {
                 if p.eat_kw("with") { p.skip_balanced_braces(); continue; }
                 p.next();

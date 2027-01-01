@@ -421,6 +421,9 @@ impl Parser {
                     self.eat(&TokenKind::Semi);
                     items.push(Item::Use { attrs, path, alias, span: start.merge(end) });
                 }
+                TokenKind::Ident(_) if self.at_opaque_spec() => {
+                    items.push(Item::Fn(self.parse_fn(attrs, is_pub, None)?))
+                }
                 TokenKind::Spec | TokenKind::Fn => {
                     items.push(Item::Fn(self.parse_fn(attrs, is_pub, None)?))
                 }
@@ -620,6 +623,7 @@ impl Parser {
                 attrs,
                 is_pub,
                 is_spec: false,
+                spec_mode: SpecMode::Open,
                 is_extern_c: true,
                 name,
                 name_span,
@@ -783,6 +787,10 @@ impl Parser {
         self_type: Option<&TypeExpr>,
     ) -> Result<FnDecl, Diag> {
         let start = self.peek().span;
+        let opaque = self.at_opaque_spec();
+        if opaque {
+            self.advance();
+        }
         let is_spec = self.eat(&TokenKind::Spec);
         self.expect(&TokenKind::Fn, "`fn`")?;
         let (name, name_span) = self.expect_member_ident("function name")?;
@@ -833,9 +841,36 @@ impl Parser {
             }
         }
 
+        let no_body = is_spec && *self.peek_kind() != TokenKind::LBrace;
+        let spec_mode = match (no_body, opaque) {
+            (true, _) => SpecMode::NoBody,
+            (false, true) => SpecMode::Opaque,
+            (false, false) => SpecMode::Open,
+        };
+        if no_body {
+            let why = if opaque {
+                Some("an `opaque spec fn` needs a body: `reveal` shows it")
+            } else if !requires.is_empty() || !ensures.is_empty() || decreases.is_some() {
+                // Nothing proves such a condition, so it would be an axiom.
+                Some("a `spec fn` with no body cannot have `requires`, `ensures` or `decreases`")
+            } else if self_type.is_some() {
+                Some("a `spec fn` with no body cannot be in an `impl`")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                return Err(Diag::error("F101", sig_span, why)
+                    .with_help("give the facts about it as the `requires` of a theorem"));
+            }
+        }
         let prev_proven = self.in_proven_fn;
-        self.in_proven_fn = self.block_followed_by_proof();
-        let body = self.parse_block();
+        self.in_proven_fn = !no_body && self.block_followed_by_proof();
+        let body = if no_body {
+            self.eat(&TokenKind::Semi);
+            Ok(Block { stmts: Vec::new(), tail: None, span: sig_span })
+        } else {
+            self.parse_block()
+        };
         self.in_proven_fn = prev_proven;
         let body = body?;
         let mut end_span = body.span;
@@ -852,6 +887,7 @@ impl Parser {
             attrs,
             is_pub,
             is_spec,
+            spec_mode,
             is_extern_c: false,
             name,
             name_span,
@@ -871,6 +907,19 @@ impl Parser {
             proof,
             span: start.merge(end_span),
         })
+    }
+
+    /// `opaque spec fn`. `opaque` is not a reserved word.
+    fn at_opaque_spec(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(w) if w == "opaque")
+            && self.tokens.get(self.pos + 1).is_some_and(|t| t.kind == TokenKind::Spec)
+    }
+
+    /// `reveal f(..)`. `reveal` is not a reserved word.
+    fn at_reveal(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(w) if w == "reveal")
+            && self.tokens.get(self.pos + 1).is_some_and(|t| matches!(t.kind, TokenKind::Ident(_)))
+            && self.tokens.get(self.pos + 2).is_some_and(|t| t.kind == TokenKind::LParen)
     }
 
     fn parse_theorem(&mut self) -> Result<TheoremDecl, Diag> {
@@ -937,6 +986,14 @@ impl Parser {
                 let expr = self.parse_expr()?;
                 let span = start.merge(expr.span);
                 Ok(ProofStep::Witness { expr, span })
+            }
+            TokenKind::Ident(_) if self.at_reveal() => {
+                let start = self.advance().span;
+                let (name, _) = self.expect_ident("spec function name")?;
+                let (call_args, end) = self.parse_call_args()?;
+                let args = call_args.into_iter().map(|a| a.expr).collect();
+                let name = format!("{REVEAL_PREFIX}{name}");
+                Ok(ProofStep::UseLemma { name, args, span: start.merge(end) })
             }
             TokenKind::UseLemma => {
                 let start = self.advance().span;
@@ -1293,6 +1350,15 @@ impl Parser {
                     stmts.push(self.parse_witness()?)
                 }
                 TokenKind::UseLemma => stmts.push(self.parse_use_lemma()?),
+                TokenKind::Ident(_) if self.at_reveal() => {
+                    let start = self.advance().span;
+                    let (name, _) = self.expect_ident("spec function name")?;
+                    let (call_args, end) = self.parse_call_args()?;
+                    self.eat(&TokenKind::Semi);
+                    let args = call_args.into_iter().map(|a| a.expr).collect();
+                    let name = format!("{REVEAL_PREFIX}{name}");
+                    stmts.push(Stmt::UseLemma { name, args, span: start.merge(end) });
+                }
                 TokenKind::Return => stmts.push(self.parse_return()?),
                 TokenKind::Break => {
                     let start = self.advance().span;

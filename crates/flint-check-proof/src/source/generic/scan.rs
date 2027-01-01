@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::ast::RawTy;
-use super::super::lex::Tok;
+use super::super::lex::{Tok, end_of_spec_without_body};
 use super::expand::{MAX_CHECKER_MONO_DEPTH, MonoState, UnprovenGenericFn, UnprovenGenericMethod};
 use super::subst::subst_raw_ty;
 use super::types::{int_ty_to_raw_ty, mangle_generic_name, normalize_raw_ty};
@@ -420,6 +420,9 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
             if self.eat_kw("pub") || self.eat_kw("linear") || self.eat_kw("extern") {
                 continue;
             }
+            if self.skip_spec_without_body() {
+                continue;
+            }
             if self.eat_kw("spec") || self.eat_kw("theorem") || self.eat_kw("lemma") || self.eat_kw("struct") || self.eat_kw("enum") {
                 self.skip_item_body();
                 continue;
@@ -516,6 +519,9 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
         self.i = 0;
         while !matches!(self.peek(), Tok::Eof) {
             if self.eat_kw("pub") || self.eat_kw("linear") || self.eat_kw("extern") {
+                continue;
+            }
+            if self.skip_spec_without_body() {
                 continue;
             }
             if self.eat_kw("spec") || self.eat_kw("theorem") || self.eat_kw("lemma") || self.eat_kw("enum") {
@@ -712,6 +718,19 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
                 Tok::RBrace => d -= 1,
                 _ => {}
             }
+        }
+    }
+
+    fn skip_spec_without_body(&mut self) -> bool {
+        if !matches!(self.peek(), Tok::Ident(w) if w == "spec") {
+            return false;
+        }
+        match end_of_spec_without_body(&self.toks, self.i + 1) {
+            Some(end) => {
+                self.i = end;
+                true
+            }
+            None => false,
         }
     }
 

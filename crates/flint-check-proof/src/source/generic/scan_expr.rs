@@ -133,6 +133,13 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
                 last_ty = None;
                 continue;
             }
+            if matches!(self.peek(), Tok::Ident(s) if s == "reveal") && matches!(self.peek_at(1), Tok::Ident(_)) {
+                self.next();
+                let _ = self.scan_expr(env, None)?;
+                let _ = self.eat(&Tok::Semi);
+                last_ty = None;
+                continue;
+            }
             if self.eat_kw("assert") || self.eat_kw("check") || self.eat_kw("use_lemma") {
                 let _ = self.scan_expr(env, None)?;
                 let _ = self.eat(&Tok::Semi);

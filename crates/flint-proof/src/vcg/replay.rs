@@ -1,4 +1,5 @@
 use super::{prove_vc_maybe_traced, prove_vc_with_witnesses_maybe_traced};
+use super::spec::reveal_lemma;
 use super::types::{ParamKind, VcgContext};
 use crate::logic::{Formula, Term};
 use crate::trace::VcTrace;
@@ -316,6 +317,10 @@ impl<'a> VcgContext<'a> {
                     let (req_goal, ens_fact) = self
                         .instantiate_lemma(name, args, *span)
                         .map_err(|(sp, m)| Diag::error("F401", sp, m))?;
+                    let what = match name.strip_prefix(REVEAL_PREFIX) {
+                        Some(spec) => format!("reveal {spec}"),
+                        None => format!("use_lemma {name}"),
+                    };
                     let ob_label = format!("{label_prefix}::use_lemma({name})");
                     match prove_vc_maybe_traced(
                         &hyps,
@@ -337,7 +342,7 @@ impl<'a> VcgContext<'a> {
                             return Err(Diag::error(
                                 "F401",
                                 *span,
-                                format!("`use_lemma {name}` precondition failed: {reason}"),
+                                format!("`{what}` precondition failed: {reason}"),
                             )
                             .with_note(format!("required: {req_goal}")));
                         }
@@ -640,7 +645,14 @@ impl<'a> VcgContext<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<(Formula, Formula), (Span, String)> {
-        let Some(thm) = self.theorems.get(name) else {
+        let revealed;
+        let thm = if let Some(spec) = name.strip_prefix(REVEAL_PREFIX) {
+            revealed = reveal_lemma(spec, &self.specs).map_err(|m| (span, m))?;
+            Some(&revealed)
+        } else {
+            self.theorems.get(name)
+        };
+        let Some(thm) = thm else {
             return Err((
                 span,
                 format!("unknown or forward/circular lemma `{name}` (lemmas must be declared and proven before use)"),
@@ -661,9 +673,13 @@ impl<'a> VcgContext<'a> {
         let mut scalar_substs: Vec<(String, Term)> = Vec::new();
         let mut slice_substs: Vec<(String, String)> = Vec::new();
 
-        for ((pname, pkind), arg_expr) in thm.params.iter().zip(args.iter()) {
+        // First the conditions of the spec calls in all arguments, then the ranges. `flint-check-proof`
+        // makes them in this order.
+        for arg_expr in args {
             self.collect_spec_call_reqs(arg_expr, &mut domain_checks)
                 .map_err(|m| (arg_expr.span, m))?;
+        }
+        for ((pname, pkind), arg_expr) in thm.params.iter().zip(args.iter()) {
             match pkind {
                 ParamKind::Scalar { lo, hi, .. } => {
                     let t = self.lift_term(arg_expr).map_err(|m| (arg_expr.span, m))?;

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::{
     AstArg, AstBin, AstBlock, AstExpr, AstMatchArm, AstPat, AstStmt, EnumSchema, IntTy, ParamKind,
-    ParsedStruct, RawTy, Step, extract_ast_field_chain,
+    ParsedStruct, REVEAL, RawTy, Step, extract_ast_field_chain,
 };
 use super::lex::Tok;
 use super::lift::LiftCtx;
@@ -28,6 +28,12 @@ impl Sp {
     }
     pub(super) fn expect(&mut self, t: &Tok) -> Result<(), String> {
         if self.eat(t) { Ok(()) } else { Err(format!("source parse: expected `{t:?}`, got `{:?}`", self.peek())) }
+    }
+    /// `reveal f(..)`. `reveal` is not a reserved word.
+    fn at_reveal(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(w) if w == "reveal")
+            && matches!(self.peek_at(1), Tok::Ident(_))
+            && matches!(self.peek_at(2), Tok::LParen)
     }
     pub(super) fn expect_ident(&mut self) -> Result<String, String> {
         match self.next() { Tok::Ident(s) => Ok(s), o => Err(format!("source parse: expected ident, got `{o:?}`")) }
@@ -686,8 +692,10 @@ impl Sp {
                 let c = self.parse_expr_with_enums(structs, enums)?;
                 let _ = self.eat(&Tok::Semi);
                 stmts.push(AstStmt::Check(c));
-            } else if self.eat_kw("use_lemma") {
-                let name = self.expect_ident()?;
+            } else if self.at_reveal() || matches!(self.peek(), Tok::Ident(w) if w == "use_lemma") {
+                let prefix = if self.at_reveal() { REVEAL } else { "" };
+                self.next();
+                let name = format!("{prefix}{}", self.expect_ident()?);
                 self.expect(&Tok::LParen)?;
                 let mut args = Vec::new();
                 if !self.eat(&Tok::RParen) {
@@ -826,8 +834,9 @@ impl Sp {
                     let req_opt = if reqs.is_empty() { None } else { Some(crate::Formula::and_f(reqs)) };
                     steps.push(Step::Assert(lctx.lift_formula(&e)?, ws, req_opt));
                 }
-                "use_lemma" => {
-                    let lname = self.expect_ident()?;
+                "use_lemma" | "reveal" => {
+                    let prefix = if kw == "reveal" { REVEAL } else { "" };
+                    let lname = format!("{prefix}{}", self.expect_ident()?);
                     self.expect(&Tok::LParen)?;
                     let mut args = Vec::new();
                     let mut reqs = Vec::new();

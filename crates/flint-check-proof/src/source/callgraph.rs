@@ -222,6 +222,36 @@ fn is_simd_vec(name: &str) -> bool {
     )
 }
 
+/// The same as `lex::end_of_spec_without_body`, for the tokens of this module.
+fn end_of_spec_without_body(toks: &[TokItem], i: usize) -> Option<usize> {
+    let at = |i: usize| toks.get(i).map(|t| &t.tok);
+    let word = |i: usize, w: &str| matches!(at(i), Some(CgTok::Ident(s)) if s == w);
+    if !word(i, "fn") || !matches!(at(i + 1), Some(CgTok::Ident(_))) || at(i + 2) != Some(&CgTok::LParen) {
+        return None;
+    }
+    let mut p = i + 3;
+    while at(p)? != &CgTok::RParen {
+        if matches!(at(p), Some(CgTok::LParen | CgTok::LBrace)) {
+            return None;
+        }
+        p += 1;
+    }
+    // `->` is an `Op` here.
+    if at(p + 1) != Some(&CgTok::Op) || !matches!(at(p + 2), Some(CgTok::Ident(_))) {
+        return None;
+    }
+    p += 3;
+    if word(p, "with") && at(p + 1) == Some(&CgTok::LBrace) && at(p + 2) == Some(&CgTok::RBrace) {
+        p += 3;
+    }
+    if at(p) == Some(&CgTok::Semi) {
+        return Some(p + 1);
+    }
+    let goes_on = at(p) == Some(&CgTok::LBrace)
+        || ["with", "requires", "ensures", "decreases"].iter().any(|w| word(p, w));
+    (!goes_on).then_some(p)
+}
+
 fn skip_balanced(
     toks: &[TokItem],
     start: usize,
@@ -1427,6 +1457,13 @@ pub(super) fn check_callgraph_and_termination(
             }
             CgTok::Ident(k) if k == "spec" || k == "theorem" || k == "lemma" || k == "test" => {
                 if k == "spec" {
+                    if let Some(end) = end_of_spec_without_body(&toks, i + 1) {
+                        if let Some(CgTok::Ident(sname)) = toks.get(i + 2).map(|t| &t.tok) {
+                            non_callable_decls.insert(sname.clone());
+                        }
+                        i = end;
+                        continue;
+                    }
                     if matches!(toks.get(i + 1).map(|t| &t.tok), Some(CgTok::Ident(f)) if f == "fn")
                     {
                         if let Some(CgTok::Ident(sname)) = toks.get(i + 2).map(|t| &t.tok) {
@@ -1558,6 +1595,11 @@ pub(super) fn check_callgraph_and_termination(
                     match &toks[mi].tok {
                         CgTok::Ident(k) if k == "pub" => mi += 1,
                         CgTok::Ident(k) if k == "spec" => {
+                            if end_of_spec_without_body(&toks, mi + 1).is_some() {
+                                return Err(format!(
+                                    "source-binding FAIL: a `spec fn` with no body cannot be in `impl {ty_name}`"
+                                ));
+                            }
                             mi += 1;
                             while mi < mlim && toks[mi].tok != CgTok::LBrace {
                                 mi += 1;

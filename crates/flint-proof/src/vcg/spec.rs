@@ -3,7 +3,7 @@
 use super::consts::ConstVal;
 use super::lift::{is_canonical_byte_count_spec, is_canonical_range_prod_spec};
 use super::types::{
-    IntType, SpecBody, SpecDef, SpecKind, SpecParamKind, decode_specfn_symbol,
+    IntType, ParamKind, SpecBody, SpecDef, SpecKind, SpecParamKind, VerifiedTheorem, decode_specfn_symbol,
     encode_specfn_symbol, extract_slice_var, validate_verified_type,
 };
 use super::{check_item_requires_sat, make_base_ctx, prove_vc_maybe_traced, requires_warning};
@@ -600,7 +600,11 @@ fn spec_decls_pass<'a>(
             ));
             continue;
         }
-        if spec.requires.is_empty() && spec.ensures.is_empty() && spec.decreases.is_none() {
+        if spec.spec_mode == SpecMode::Open
+            && spec.requires.is_empty()
+            && spec.ensures.is_empty()
+            && spec.decreases.is_none()
+        {
             if is_canonical_byte_count_spec(spec) {
                 verified.insert(name.clone(), SpecKind::ByteCount);
                 continue;
@@ -610,7 +614,7 @@ fn spec_decls_pass<'a>(
                 continue;
             }
         }
-        if !spec.body.stmts.is_empty() || spec.body.tail.is_none() {
+        if spec.spec_mode != SpecMode::NoBody && (!spec.body.stmts.is_empty() || spec.body.tail.is_none()) {
             diags.push(Diag::error(
                 "F401",
                 spec.name_span,
@@ -662,6 +666,22 @@ fn spec_decls_pass<'a>(
                 spec.name_span,
                 format!("spec fn `{name}` rejected: return type must be a scalar integer or `bool`"),
             ));
+            continue;
+        }
+        if spec.spec_mode == SpecMode::NoBody {
+            // There is nothing to prove: no body, and the parser does not allow a contract.
+            let params = spec.params.iter().map(|p| (p.name.clone(), spec_param_kind(p).unwrap())).collect();
+            verified.insert(name.clone(), SpecKind::General(SpecDef {
+                name: name.clone(),
+                params,
+                ret_ty: IntType::from_type_expr(&spec.ret_ty).unwrap(),
+                is_recursive: false,
+                mode: SpecMode::NoBody,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                decreases: None,
+                body: SpecBody::Term(Term::int(0)),
+            }));
             continue;
         }
         general_specs.insert(name.clone(), *spec);
@@ -988,6 +1008,7 @@ fn spec_decls_pass<'a>(
                         params: hdr.params.clone(),
                         ret_ty: hdr.ret_ty,
                         is_recursive: true,
+                        mode: SpecMode::Open,
                         requires: hdr.requires.clone(),
                         ensures: hdr.ensures.clone(),
                         decreases: hdr.decreases.clone(),
@@ -1242,6 +1263,7 @@ fn spec_decls_pass<'a>(
                 params: hdr.params.clone(),
                 ret_ty: hdr.ret_ty,
                 is_recursive,
+                mode: spec.spec_mode,
                 requires: hdr.requires.clone(),
                 ensures: hdr.ensures.clone(),
                 decreases: hdr.decreases.clone(),
@@ -1387,7 +1409,7 @@ fn collect_rec_spec_terms_in_term(
             }
             if let Some((sname, sargs)) = decode_specfn_symbol(name) {
                 if let Some(SpecKind::General(def)) = verified_specs.get(sname) {
-                    if def.is_recursive {
+                    if def.is_symbol() {
                         let nb = filter_needed_binders(binders, args);
                         out.insert((
                             nb,
@@ -1439,6 +1461,65 @@ fn collect_rec_spec_terms_in_formula(
     }
 }
 
+/// `uf`, the symbol of `def` for these arguments, is equal to the body of `def`.
+fn definition_fact(def: &SpecDef, uf: &Term, slice_args: &[String], scalar_args: &[Term]) -> Formula {
+    match &def.body {
+        SpecBody::Term(bt) => {
+            Formula::Eq(uf.clone(), subst_spec_term(bt, &def.params, slice_args, scalar_args))
+        }
+        SpecBody::Formula(bf) => {
+            let bf_inst = subst_spec_formula(bf, &def.params, slice_args, scalar_args);
+            let uf_true = Formula::Eq(uf.clone(), Term::int(1));
+            Formula::and(vec![
+                Formula::implies(uf_true.clone(), bf_inst.clone()),
+                Formula::implies(bf_inst, uf_true),
+            ])
+        }
+    }
+}
+
+/// The lemma that `reveal f(..)` applies: `f(params)` is equal to the body of `f`. The checks of the
+/// body (overflow, termination) are proofs about `f`, and the lemma exists only if they passed.
+pub(super) fn reveal_lemma(
+    name: &str,
+    specs: &BTreeMap<String, SpecKind>,
+) -> Result<VerifiedTheorem, String> {
+    let def = match specs.get(name) {
+        Some(SpecKind::General(def)) if def.mode == SpecMode::Opaque => def,
+        Some(SpecKind::General(def)) if def.mode == SpecMode::NoBody => {
+            return Err(format!("cannot reveal `{name}`: this spec fn has no body"));
+        }
+        Some(_) => return Err(format!("`reveal {name}` is not necessary: the spec fn is not `opaque`")),
+        None => return Err(format!("cannot reveal `{name}`: no verified spec fn has this name")),
+    };
+    let (mut params, mut slices, mut scalars) = (Vec::new(), Vec::new(), Vec::new());
+    for (p, kind) in &def.params {
+        params.push((p.clone(), match kind {
+            SpecParamKind::Scalar { lo, hi, .. } => {
+                scalars.push(Term::var(p));
+                ParamKind::Scalar { lo: lo.clone(), hi: hi.clone(), is_unsigned: !lo.is_neg() }
+            }
+            SpecParamKind::Slice { .. } => {
+                slices.push(p.clone());
+                ParamKind::Slice
+            }
+            SpecParamKind::Array { len, .. } => {
+                slices.push(p.clone());
+                ParamKind::Array(*len)
+            }
+        }));
+    }
+    let uf = Term::Uninterp { name: encode_specfn_symbol(name, &slices), args: scalars.clone() };
+    Ok(VerifiedTheorem {
+        name: format!("{REVEAL_PREFIX}{name}"),
+        is_lemma: true,
+        params,
+        requires: def.requires.clone(),
+        ensures: vec![definition_fact(def, &uf, &slices, &scalars)],
+        sorry_count: 0,
+    })
+}
+
 /// Append guarded 1-step definitional unfolding axioms (plus bounded depth-4 unfolding for
 /// concrete constant-argument calls) for every verified recursive `spec fn` referenced in
 /// `(hyps, goal)`. Deterministic order matches `flint-check-proof`'s independent implementation.
@@ -1449,7 +1530,7 @@ pub(super) fn augment_hyps_with_recursive_spec_axioms(
 ) -> Vec<Formula> {
     let has_rec = verified_specs
         .values()
-        .any(|sk| matches!(sk, SpecKind::General(d) if d.is_recursive));
+        .any(|sk| matches!(sk, SpecKind::General(d) if d.is_symbol()));
     if !has_rec {
         return hyps.to_vec();
     }
@@ -1484,25 +1565,12 @@ pub(super) fn augment_hyps_with_recursive_spec_axioms(
             .iter()
             .map(|r| subst_spec_formula(r, &def.params, &slice_args, &scalar_args))
             .collect();
-        let body_eq = match &def.body {
-            SpecBody::Term(bt) => {
-                Formula::Eq(uf.clone(), subst_spec_term(bt, &def.params, &slice_args, &scalar_args))
-            }
-            SpecBody::Formula(bf) => {
-                let bf_inst = subst_spec_formula(bf, &def.params, &slice_args, &scalar_args);
-                let uf_true = Formula::Eq(uf.clone(), Term::int(1));
-                Formula::and(vec![
-                    Formula::implies(uf_true.clone(), bf_inst.clone()),
-                    Formula::implies(bf_inst, uf_true),
-                ])
-            }
-        };
+        // Only an open definition is a fact here. An opaque one needs `reveal`.
+        let body_eq = (def.mode == SpecMode::Open).then(|| definition_fact(def, &uf, &slice_args, &scalar_args));
         let (rlo, rhi) = def.ret_ty.bounds();
-        let mut concl_parts = vec![
-            body_eq.clone(),
-            Formula::Ge(uf.clone(), Term::big(rlo)),
-            Formula::Le(uf.clone(), Term::big(rhi)),
-        ];
+        let mut concl_parts: Vec<Formula> = body_eq.iter().cloned().collect();
+        concl_parts.push(Formula::Ge(uf.clone(), Term::big(rlo)));
+        concl_parts.push(Formula::Le(uf.clone(), Term::big(rhi)));
         for ef in &def.ensures {
             let inst = subst_spec_formula(ef, &def.params, &slice_args, &scalar_args);
             concl_parts.push(inst.subst("result", &uf));
@@ -1520,6 +1588,7 @@ pub(super) fn augment_hyps_with_recursive_spec_axioms(
 
         // Bounded depth-4 unfolding whenever the call's `decreases` measure is a concrete constant
         // (supports mixed constant/symbolic args such as `all_le(b, 2, lim)` as well as `is_even(4)`).
+        let Some(body_eq) = body_eq else { continue };
         let parent_dec_const = def.decreases.as_ref().and_then(|d| {
             eval_const_term(&subst_spec_term(d, &def.params, &slice_args, &scalar_args))
         });

@@ -536,6 +536,9 @@ pub(crate) fn print_report(
                 let _ = writeln!(out, "    ends only if these unproven functions end: {}", deps.join(", "));
             }
         }
+        if !rep.undefined_specs.is_empty() {
+            let _ = writeln!(out, "Not defined: {} spec fn(s) with no body: {}", rep.undefined_specs.len(), rep.undefined_specs.join(", "));
+        }
         if !rep.unproven_termination_deps.is_empty() {
             let mut all_deps: BTreeSet<&str> = BTreeSet::new();
             for deps in rep.unproven_termination_deps.values() {
