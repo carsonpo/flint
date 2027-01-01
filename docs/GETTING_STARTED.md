@@ -4,7 +4,7 @@ Download or build the compiler, then write, test and run a program.
 
 ## Download the compiler
 
-Each [release](https://github.com/carsonpo/flint/releases) has one file for macOS on Apple silicon and one for Linux on x86-64:
+Each [release](https://github.com/carsonpo/flint/releases) has one file for macOS on Apple silicon and one for Linux on x86-64. The two files can appear some minutes apart:
 
 ```bash
 version=v0.1.0

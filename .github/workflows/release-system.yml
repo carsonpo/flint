@@ -1,0 +1,102 @@
+# The release of one system: build, check, and for a tag publish. `release.yml` calls it.
+name: Release of one system
+
+on:
+  workflow_call:
+    inputs:
+      system:
+        type: string
+        required: true
+      os:
+        type: string
+        required: true
+      container:
+        type: string
+        default: ""
+      check:
+        description: The machines that test the file, as a JSON list of `os` and `container`.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.89.0"
+
+jobs:
+  build:
+    runs-on: ${{ inputs.os }}
+    container: ${{ inputs.container }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      FLINT_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        if: ${{ !inputs.container }}
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Build
+        run: cargo build --release --locked -p flint -p flint-check-proof
+      - name: Pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "the tag is $GITHUB_REF_NAME, but Cargo.toml has $version"; exit 1
+          fi
+          name="flint-$version-${{ inputs.system }}"
+          mkdir "$name"
+          cp target/release/flint target/release/flint-check-proof LICENSE "$name/"
+          cp -R std "$name/std"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flint-${{ inputs.system }}
+          path: flint-v*.tar.gz
+          if-no-files-found: error
+
+  check:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.check) }}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: source
+      - uses: actions/download-artifact@v8
+        with:
+          name: flint-${{ inputs.system }}
+      - name: Use the release
+        run: |
+          tar xzf flint-v*.tar.gz && rm flint-v*.tar.gz
+          dir="$(echo flint-v*)"
+          version="${dir#flint-v}"
+          sh source/tools/check_release.sh "$dir" "${version%-${{ inputs.system }}}"
+
+  publish:
+    needs: check
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    # One system at a time: each one adds its line to the same `SHA256SUMS`.
+    concurrency:
+      group: publish-${{ github.ref_name }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: source
+      - uses: actions/download-artifact@v8
+        with:
+          name: flint-${{ inputs.system }}
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: sh source/tools/publish_release.sh "$GITHUB_REF_NAME" flint-v*.tar.gz
