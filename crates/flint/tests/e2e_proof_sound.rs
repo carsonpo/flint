@@ -53,3 +53,20 @@ fn a_parameter_cannot_have_the_name_result() {
     let src = "fn g(@: u64) -> u64\n  ensures result == 3\n{ 3 } proof { omega }\nfn f(a: u64) -> u64\n  ensures result == 3\n{ g(7) } proof { omega }\n";
     twin("name_result", src, "q", "result");
 }
+
+/// `b = a` replaces the contents and the length of `b`, in a loop also.
+#[test]
+fn an_assignment_replaces_a_whole_array() {
+    let once = "fn f(inout b: [2]u8, a: [2]u8)\n  requires a[0] == 1 && b[0] == 2\n  ensures b[0] == @\n{ b = a } proof { omega }\n";
+    twin("array_assign", once, "1", "2");
+    let in_loop = "fn f(inout b: [2]u8, a: [2]u8)\n  requires a[0] == 1 && b[0] == 2\n  ensures b[0] <= @\n\
+                   {\n  for i in 0..3\n    invariant b[0] <= 2\n  { b = a }\n} proof { omega }\n";
+    twin("array_loop", in_loop, "2", "1");
+    let len = "fn f(a: Slice<u8>, c: Slice<u8>) -> usize\n  requires a.len == 1 && c.len == 2\n  ensures result <= @\n\
+               {\n  let mut b = c\n  for i in 0..3\n    invariant b.len <= 2\n  { b = a }\n  b.len\n} proof { omega }\n";
+    twin("slice_loop", len, "2", "1");
+    let generic = "fn f<T>(a: Slice<T>, c: Slice<T>) -> usize\n  requires a.len == 1 && c.len == 2\n  ensures result <= @\n\
+                   {\n  let mut b = c\n  for i in 0..3\n    invariant b.len <= 2\n  { b = a }\n  b.len\n} proof { omega }\n\
+                   fn g(a: Slice<u8>, c: Slice<u8>) -> usize\n  requires a.len == 1 && c.len == 2\n{ f::<u8>(a, c) }\n";
+    twin("slice_loop_generic", generic, "2", "1");
+}

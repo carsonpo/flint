@@ -137,6 +137,10 @@ pub(super) fn collect_modified(
                 mod_vars.insert(name.clone());
                 if let Some(st) = var_struct_tys.get(name) {
                     mark_struct_leaves_modified(name, st, structs, mod_vars, mod_arrays, mod_arrays_by_call);
+                } else {
+                    // If `name` is an array or a slice, its contents and its length change.
+                    mod_arrays.insert(name.clone());
+                    mod_arrays_by_call.insert(name.clone());
                 }
                 collect_modified_expr(value, structs, methods, var_struct_tys, mod_vars, mod_arrays, mod_arrays_by_call);
             }
@@ -1052,6 +1056,12 @@ impl<'a> VcgContext<'a> {
                         expr.span,
                         format!("unsupported `Buf` initializer/assignment expression for `{dst}`"),
                     ))
+                }
+                AssignTarget::Scalar(dst, _) if self.array_lens.contains_key(*dst) => {
+                    match self.extract_slice_var(expr).filter(|a| self.array_lens.contains_key(a)) {
+                        Some(src) => Ok(post.subst_slice(dst, &src)),
+                        None => Err((expr.span, format!("unsupported array value for `{dst}` in verified code"))),
+                    }
                 }
                 AssignTarget::Scalar(dst, expected) => {
                     let t = self.lift_term(expr).map_err(|m| (expr.span, m))?;

@@ -594,6 +594,12 @@ impl<'a> FnWpCtx<'a> {
                     }
                     Err(format!("unsupported `Buf` initializer/assignment expression for `{dst}`"))
                 }
+                AssignTarget::Scalar(dst, _) if self.lctx.arr_lens.contains_key(*dst) => {
+                    match self.lctx.resolve_slice_var(e).filter(|a| self.lctx.arr_lens.contains_key(a)) {
+                        Some(src) => Ok(post.subst_slice(dst, &src)),
+                        None => Err(format!("unsupported array value for `{dst}`")),
+                    }
+                }
                 AssignTarget::Scalar(dst, exp) => {
                     let t = self.lctx.lift_term(e)?;
                     let sub = post.subst(dst, &t);

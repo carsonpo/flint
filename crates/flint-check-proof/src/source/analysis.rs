@@ -334,6 +334,10 @@ pub(super) fn collect_modified(
                 mod_vars.insert(name.clone());
                 if let Some(st) = var_struct_tys.get(name) {
                     mark_struct_leaves_mod(name, st, structs, mod_vars, mod_arrs, mod_arrs_by_call);
+                } else {
+                    // If `name` is an array or a slice, its contents and its length change.
+                    mod_arrs.insert(name.clone());
+                    mod_arrs_by_call.insert(name.clone());
                 }
                 collect_modified_expr(val, structs, methods, var_struct_tys, mod_vars, mod_arrs, mod_arrs_by_call);
             }
