@@ -102,6 +102,13 @@ fn a_variable_with_the_name_of_a_moved_one_is_dropped() {
     prints("shadowed_drops", "101 2 103 4 105 6 107 8 120 121 30 0");
 }
 
+/// An assignment to a field or to an element did not record the move, so the value was dropped again.
+#[test]
+fn a_value_that_moves_to_another_place_is_dropped_one_time() {
+    let want: Vec<String> = (1..30).chain([0]).map(|n| n.to_string()).collect();
+    prints("moves_into_places", &want.join(" "));
+}
+
 #[test]
 fn assert_without_a_proof_is_an_error() {
     let check = |name: &str, src: &str| {

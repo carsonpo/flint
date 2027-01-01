@@ -1,0 +1,217 @@
+// A linear value that moves to another place is dropped one time, by the new owner. Each function
+// prints the id of each value when the program drops it.
+
+linear struct Item { id: u64 }
+impl Item { fn drop(move self) with { Fs } { Fs.print_u64(self.id) } }
+
+linear struct Holder { item: Item, n: u64 }
+impl Holder {
+  fn drop(move self) with { Fs } { self.item.drop() }
+}
+
+linear struct Outer { holder: Holder, last: u64 }
+impl Outer { fn drop(move self) with { Fs } { self.holder.drop() } }
+
+linear struct Shelf { items: Buf<Item> }
+impl Shelf { fn drop(move self) with { Fs, Alloc } { drop_all(move self.items) } }
+
+enum Slot { Full(Item), Empty }
+
+fn make(id: u64) -> Item { Item { id: id } }
+fn open(id: u64) -> Option<Item> { if id == 0 { return None } Some(Item { id: id }) }
+fn take(move i: Item) with { Fs } { i.drop() }
+fn drop_all(move items: Buf<Item>) with { Fs, Alloc } {
+  let mut b = items
+  while b.len > 0 { if let Some(i) = b.pop() { i.drop() } }
+  b.free()
+}
+
+// 1 2
+fn field_from_if_let() with { Fs } {
+  let mut h = Holder { item: make(1), n: 0 }
+  defer { h.drop() }
+  if let Some(c) = open(2) {
+    h.item.drop()
+    h.item = c
+  }
+}
+
+// 3 4
+fn field_from_match() with { Fs } {
+  let mut h = Holder { item: make(3), n: 0 }
+  match open(4) {
+    Some(c) => {
+      h.item.drop()
+      h.item = c
+    }
+    None => {}
+  }
+  h.drop()
+}
+
+// 5 6
+fn field_from_let() with { Fs } {
+  let mut h = Holder { item: make(5), n: 0 }
+  {
+    let c = make(6)
+    h.item.drop()
+    h.item = c
+  }
+  h.drop()
+}
+
+fn with_item(move old: Holder, move next: Item) -> Holder with { Fs } {
+  let mut h = old
+  h.item.drop()
+  h.item = next
+  h
+}
+
+// 7 8
+fn field_from_parameter() with { Fs } {
+  let h = with_item(move Holder { item: make(7), n: 0 }, move make(8))
+  h.drop()
+}
+
+// 9 10
+fn nested_field() with { Fs } {
+  let mut o = Outer { holder: Holder { item: make(9), n: 0 }, last: 0 }
+  {
+    let c = make(10)
+    o.holder.item.drop()
+    o.holder.item = c
+  }
+  o.drop()
+}
+
+// 11 12
+fn whole_field() with { Fs } {
+  let mut o = Outer { holder: Holder { item: make(11), n: 0 }, last: 0 }
+  {
+    let c = Holder { item: make(12), n: 1 }
+    o.holder.drop()
+    o.holder = c
+  }
+  o.drop()
+}
+
+// 13 14
+fn field_in_one_branch(n: u64) with { Fs } {
+  let mut h = Holder { item: make(13), n: n }
+  {
+    let c = make(14)
+    if h.n == 0 {
+      h.item.drop()
+      h.item = c
+    } else {
+      c.drop()
+    }
+  }
+  h.drop()
+}
+
+// 15 16 17
+fn field_in_a_loop() with { Fs } {
+  let mut h = Holder { item: make(15), n: 0 }
+  for k in 16..18 {
+    let c = make(k as u64)
+    h.item.drop()
+    h.item = c
+  }
+  h.drop()
+}
+
+// 18
+fn element() with { Fs, Alloc } {
+  let mut b = Buf<Item>::new()
+  b.push(move make(0))
+  take(move make(18))
+  {
+    let c = make(19)
+    b[0] = c
+  }
+  drop_all(move b)
+}
+
+// 20
+fn element_of_a_field() with { Fs, Alloc } {
+  let mut s = Shelf { items: Buf<Item>::new() }
+  s.items.push(move make(0))
+  {
+    let c = make(20)
+    s.items[0] = c
+  }
+  s.drop()
+}
+
+// 21
+fn literal_field() with { Fs } {
+  let c = make(21)
+  let h = Holder { item: c, n: 0 }
+  h.drop()
+}
+
+// 22 23
+fn payloads() with { Fs } {
+  let c = make(22)
+  let e = Slot::Full(c)
+  match e { Slot::Full(i) => i.drop(), Slot::Empty => {} }
+  let d = make(23)
+  let o = Some(d)
+  if let Some(i) = o { i.drop() }
+}
+
+// 24 25 26
+fn values_of_blocks(n: u64) with { Fs } {
+  let a = make(24)
+  let b = { a }
+  b.drop()
+  let c = make(25)
+  let d = if n == 0 { c } else {
+    c.drop()
+    make(0)
+  }
+  d.drop()
+  let e = make(26)
+  let f = match n {
+    0 => e,
+    _ => {
+      e.drop()
+      make(0)
+    }
+  }
+  f.drop()
+}
+
+// 27 28
+fn push_and_rename() with { Fs, Alloc } {
+  let mut b = Buf<Item>::new()
+  let c = make(27)
+  b.push(move c)
+  drop_all(move b)
+  let d = make(28)
+  let e = d
+  e.drop()
+}
+
+// 29
+fn result() -> Item { let c = make(29) c }
+
+fn main() -> i32 with { Fs, Alloc } {
+  field_from_if_let()
+  field_from_match()
+  field_from_let()
+  field_from_parameter()
+  nested_field()
+  whole_field()
+  field_in_one_branch(0)
+  field_in_a_loop()
+  element()
+  element_of_a_field()
+  literal_field()
+  payloads()
+  values_of_blocks(0)
+  push_and_rename()
+  take(move result())
+  0
+}

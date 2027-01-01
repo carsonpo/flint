@@ -329,6 +329,8 @@ impl<'a> FnBuilder<'a> {
                     self.emit(SsaInst::SlotLoad { dst: src_ptr, slot: src_slot, ty: SsaTy::Ptr });
                     let nwords = struct_word_count_checked(self.checked, sname);
                     self.emit_copy_words(dst_ptr, src_ptr, nwords);
+                    // The copy is the owner now: a field, an element, a variable or a result.
+                    self.mark_moved(vname);
                     Ok(())
                 }
                 _ => Err(format!("`{vname}` is not a struct")),
