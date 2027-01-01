@@ -435,8 +435,11 @@ impl RupChecker {
         false
     }
 
-    fn add_clause(&mut self, cl: Vec<i32>) {
-        if self.unsat { return; }
+    /// Each value at this point follows from the clauses alone. Thus a true literal makes the clause
+    /// redundant, and a false literal can go. A watch on a false literal would never wake up.
+    fn add_clause(&mut self, mut cl: Vec<i32>) {
+        if self.unsat || cl.iter().any(|&l| self.val(l) > 0) { return; }
+        cl.retain(|&l| self.val(l) == 0);
         if cl.is_empty() { self.unsat = true; return; }
         if cl.len() == 1 {
             let qh = self.trail.len();

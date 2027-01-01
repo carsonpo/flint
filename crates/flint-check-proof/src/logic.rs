@@ -325,7 +325,7 @@ impl Term {
             Term::Select(a, i) => Term::Select(a.clone(), s(i)),
             Term::RangeCount(a, n, l, h) => Term::RangeCount(a.clone(), s(n), s(l), s(h)),
             Term::RangeProd(a, l, h) => Term::RangeProd(a.clone(), s(l), s(h)),
-            Term::Ite(c, t, e) => Term::Ite(Box::new(c.subst(v, r)), s(t), s(e)),
+            Term::Ite(c, t, e) => Term::ite(c.subst(v, r), *s(t), *s(e)),
             Term::Bin(op, a, b) => Term::Bin(*op, s(a), s(b)),
             Term::Uninterp(n, args) => Term::Uninterp(n.clone(), args.iter().map(|x| x.subst(v, r)).collect()),
         }
@@ -339,7 +339,7 @@ impl Term {
             Term::Select(a, i) => Term::Select(rn(a), s(i)),
             Term::RangeCount(a, n, l, h) => Term::RangeCount(rn(a), s(n), s(l), s(h)),
             Term::RangeProd(a, l, h) => Term::RangeProd(rn(a), s(l), s(h)),
-            Term::Ite(c, t, e) => Term::Ite(Box::new(c.subst_slice(old_a, new_a)), s(t), s(e)),
+            Term::Ite(c, t, e) => Term::ite(c.subst_slice(old_a, new_a), *s(t), *s(e)),
             Term::Bin(op, a, b) => Term::Bin(*op, s(a), s(b)),
             Term::Uninterp(n, args) => {
                 let n2 = if let Some(r) = n.strip_prefix("__load_u64_le_") {
@@ -373,11 +373,7 @@ impl Term {
                     if &i2 == store_idx {
                         store_val.clone()
                     } else {
-                        Term::Ite(
-                            Box::new(Formula::Cmp(CmpOp::Eq, i2.clone(), store_idx.clone())),
-                            Box::new(store_val.clone()),
-                            Box::new(Term::Select(a.clone(), Box::new(i2))),
-                        )
+                        Term::ite(Formula::Cmp(CmpOp::Eq, i2.clone(), store_idx.clone()), store_val.clone(), Term::Select(a.clone(), Box::new(i2)))
                     }
                 } else {
                     Term::Select(a.clone(), Box::new(i2))
@@ -441,7 +437,7 @@ impl Term {
                     old_prod
                 }
             }
-            Term::Ite(c, t, e) => Term::Ite(Box::new(c.subst_select(arr, store_idx, store_val, rp_havoc)), s(t), s(e)),
+            Term::Ite(c, t, e) => Term::ite(c.subst_select(arr, store_idx, store_val, rp_havoc), *s(t), *s(e)),
             Term::Bin(op, a, b) => Term::Bin(*op, s(a), s(b)),
             Term::Uninterp(n, args) => {
                 let n2 = if let Some(r) = n.strip_prefix("__load_u64_le_") {
@@ -484,11 +480,7 @@ impl Term {
                     if i2 == old_len {
                         pushed_val.clone()
                     } else {
-                        Term::Ite(
-                            Box::new(Formula::Cmp(CmpOp::Eq, i2.clone(), old_len)),
-                            Box::new(pushed_val.clone()),
-                            Box::new(Term::Select(a.clone(), Box::new(i2))),
-                        )
+                        Term::ite(Formula::Cmp(CmpOp::Eq, i2.clone(), old_len), pushed_val.clone(), Term::Select(a.clone(), Box::new(i2)))
                     }
                 } else {
                     Term::Select(a.clone(), Box::new(i2))
@@ -496,7 +488,7 @@ impl Term {
             }
             Term::RangeCount(a, n, l, h) => Term::RangeCount(stale(a), s(n), s(l), s(h)),
             Term::RangeProd(a, l, h) => Term::RangeProd(stale(a), s(l), s(h)),
-            Term::Ite(c, t, e) => Term::Ite(Box::new(c.subst_push(arr, pushed_val)), s(t), s(e)),
+            Term::Ite(c, t, e) => Term::ite(c.subst_push(arr, pushed_val), *s(t), *s(e)),
             Term::Bin(op, a, b) => Term::Bin(*op, s(a), s(b)),
             Term::Uninterp(n, args) => {
                 let st = format!("{arr}__push_havoc");
@@ -530,7 +522,7 @@ impl Term {
             Term::Select(a, i) => Term::Select(a.clone(), s(i)),
             Term::RangeCount(a, n, l, h) => Term::RangeCount(stale(a), s(n), s(l), s(h)),
             Term::RangeProd(a, l, h) => Term::RangeProd(stale(a), s(l), s(h)),
-            Term::Ite(c, t, e) => Term::Ite(Box::new(c.subst_len(arr, new_len)), s(t), s(e)),
+            Term::Ite(c, t, e) => Term::ite(c.subst_len(arr, new_len), *s(t), *s(e)),
             Term::Bin(op, a, b) => Term::Bin(*op, s(a), s(b)),
             Term::Uninterp(n, args) => {
                 let st = format!("{arr}__len_havoc");

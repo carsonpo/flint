@@ -1034,11 +1034,11 @@ impl<'a> LiftCtx<'a> {
             }
             AstExpr::Min(a, b) => {
                 let (at, bt) = (self.lift_term_bound(a, bound)?, self.lift_term_bound(b, bound)?);
-                Ok(Term::Ite(Box::new(Formula::Cmp(CmpOp::Le, at.clone(), bt.clone())), Box::new(at), Box::new(bt)))
+                Ok(Term::ite(Formula::Cmp(CmpOp::Le, at.clone(), bt.clone()), at, bt))
             }
             AstExpr::Max(a, b) => {
                 let (at, bt) = (self.lift_term_bound(a, bound)?, self.lift_term_bound(b, bound)?);
-                Ok(Term::Ite(Box::new(Formula::Cmp(CmpOp::Ge, at.clone(), bt.clone())), Box::new(at), Box::new(bt)))
+                Ok(Term::ite(Formula::Cmp(CmpOp::Ge, at.clone(), bt.clone()), at, bt))
             }
             AstExpr::MethodCall { recv, method, args } if method == "load_u32_le" && args.len() == 1 => {
                 let arr = self.resolve_slice_var(recv).ok_or("`.load_u32_le()` requires named slice/array variable")?;
@@ -1079,11 +1079,7 @@ impl<'a> LiftCtx<'a> {
                 let mut sum = Term::Int(BigInt::zero());
                 for k in 0..16i128 {
                     let sel = Term::Select(arr.clone(), Box::new(Term::Bin(BinOp::Add, Box::new(idx.clone()), Box::new(Term::Int(BigInt::from_i128(k))))));
-                    let lane = Term::Ite(
-                        Box::new(Formula::Cmp(CmpOp::Eq, sel, needle.clone())),
-                        Box::new(Term::Int(BigInt::one())),
-                        Box::new(Term::Int(BigInt::zero())),
-                    );
+                    let lane = Term::ite(Formula::Cmp(CmpOp::Eq, sel, needle.clone()), Term::Int(BigInt::one()), Term::Int(BigInt::zero()));
                     sum = Term::Bin(BinOp::Add, Box::new(sum), Box::new(lane));
                 }
                 Ok(sum)

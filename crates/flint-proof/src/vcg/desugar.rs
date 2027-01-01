@@ -924,41 +924,35 @@ pub(super) fn desugar_nested_pure_calls(
                 }
             }
             let tail = b.tail.as_ref().map(|t| match &t.kind {
-                ExprKind::If { cond, then_blk, else_blk } => {
-                    if let ExprKind::Binary { op: BinOp::And, lhs, rhs } = &cond.kind {
-                        if self.contains_hoistable_pure_call(rhs) {
-                            let inner_if = Expr {
-                                kind: ExprKind::If {
-                                    cond: rhs.clone(),
-                                    then_blk: then_blk.clone(),
-                                    else_blk: else_blk.clone(),
-                                },
-                                span: t.span,
-                            };
-                            let outer = Expr {
-                                kind: ExprKind::If {
-                                    cond: lhs.clone(),
-                                    then_blk: Block { stmts: Vec::new(), tail: Some(Box::new(inner_if)), span: t.span },
-                                    else_blk: else_blk.clone(),
-                                },
-                                span: t.span,
-                            };
-                            return Box::new(self.desugar_tail_expr(&outer, &mut out));
-                        }
-                    }
-                    Box::new(self.desugar_tail_expr(t, &mut out))
-                }
                 ExprKind::Block(inner) => Box::new(Expr {
                     kind: ExprKind::Block(self.desugar_block(inner)),
                     span: t.span,
                 }),
-                _ => Box::new(self.hoist_top_expr(t, &mut out)),
+                _ => Box::new(self.desugar_tail_expr(t, &mut out)),
             });
             Block { stmts: out, tail, span: b.span }
         }
 
         fn desugar_tail_expr(&mut self, t: &Expr, out: &mut Vec<Stmt>) -> Expr {
             match &t.kind {
+                // `a && b` and `a || b`: the program calculates `b` only if `a` does not decide.
+                ExprKind::If { cond, then_blk, else_blk }
+                    if matches!(&cond.kind, ExprKind::Binary { op: BinOp::And | BinOp::Or, rhs, .. } if self.contains_hoistable_pure_call(rhs)) =>
+                {
+                    let ExprKind::Binary { op, lhs, rhs } = &cond.kind else { unreachable!() };
+                    let make = |cond: &Expr, then_blk: Block, else_blk: Option<Block>| Expr {
+                        kind: ExprKind::If { cond: Box::new(cond.clone()), then_blk, else_blk },
+                        span: t.span,
+                    };
+                    let inner = make(rhs, then_blk.clone(), else_blk.clone());
+                    let inner = Block { stmts: Vec::new(), tail: Some(Box::new(inner)), span: t.span };
+                    let outer = if *op == BinOp::And {
+                        make(lhs, inner, else_blk.clone())
+                    } else {
+                        make(lhs, then_blk.clone(), Some(inner))
+                    };
+                    self.desugar_tail_expr(&outer, out)
+                }
                 ExprKind::If { cond, then_blk, else_blk } => {
                     let c2 = self.hoist_subexpr(cond, out);
                     Expr {

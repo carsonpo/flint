@@ -210,3 +210,67 @@ fn an_option_or_a_result_that_contains_structs_and_enums() {
                        {{ if a > 3 {{ Ok(P {{ x: a, y: 1 }}) }} else {{ Err(In::B(a)) }} }} proof {{ omega }}\n");
     twin("result_enum", &src, "In::B(a)", "In::A");
 }
+
+/// The program calculates the right side of `&&` and `||` only if the left side does not decide.
+/// This is also true for an `if` at the end of a block, with or without `else`.
+#[test]
+fn a_call_in_the_right_side_of_a_condition() {
+    let g = "fn g(p: Slice<u64>, x: usize) -> u64\n  requires x < p.len\n  ensures result == p[x]\n{ p[x] } proof { omega }\n\
+             fn f(p: Slice<u64>, x: usize, y: usize) -> u64\n  requires p.len == 9\n";
+    for (name, ensures, body, yes, no) in [
+        (
+            "or_last_statement",
+            "ensures result == 1 => (x >= 9 || p[x] == 1)",
+            "if x < 9 { if g(p, x) != 1 @ g(p, x) > 7 { return 0 } }\n  1",
+            "||",
+            "&&",
+        ),
+        (
+            "and_last_statement",
+            "ensures result == 1 => (x >= 9 || p[x] != 5)",
+            "if x < 9 { if y < 3 && g(p, x) == 5 || g(p, x) == @ { return 0 } }\n  1",
+            "5",
+            "6",
+        ),
+        ("or_tail", "ensures result == (if x >= 9 || p[x] == 5 { 1 } else { 0 })", "if x @ 9 || g(p, x) == 5 { 1 } else { 0 }", ">=", ">"),
+        (
+            "or_in_and",
+            "ensures result == 1 => p[0] == 1 && (p[1] == 2 || p[2] == 3)",
+            "if g(p, 0) == 1 && (g(p, 1) == 2 || g(p, 2) == @) { 1 } else { 0 }",
+            "3",
+            "4",
+        ),
+        (
+            "else_if",
+            "ensures result == 2 => p[1] == 5 || p[2] == 5",
+            "if y < 5 { return 0 } else if g(p, 1) == 5 || g(p, @) == 5 { return 2 }\n  1",
+            "2",
+            "3",
+        ),
+    ] {
+        twin(name, &format!("{g}  {ensures}\n{{\n  {body}\n}} proof {{ omega }}\n"), yes, no);
+    }
+}
+
+#[test]
+fn masks_and_remainders_are_the_same() {
+    for bits in [8, 10, 12, 16, 18, 31] {
+        let src = format!(
+            "theorem t(a: u64, b: u64)\n  requires b == {} && a <= 4294967295\n  ensures a & b == a % @\n{{ omega }}\n",
+            (1u64 << bits) - 1
+        );
+        twin(&format!("mask_{bits}"), &src, &(1u64 << bits).to_string(), &(1u64 << (bits - 1)).to_string());
+    }
+}
+
+/// An element that the program changes, then reads in an array literal.
+#[test]
+fn an_array_literal_after_an_assignment_to_an_element() {
+    twin(
+        "literal_after_store",
+        "fn f(a: i64) -> i64\n  requires a >= 0 && a <= 5\n  ensures result == 2 + a\n{\n  let mut v: [3]i64 = [a, 1, 2]\n\
+         \x20 v[0] = v[@] + a\n  v = [v[2], v[1], v[0]]\n  v[2] + v[1] - 1 + v[0] - v[0]\n} proof { omega }\n",
+        "2",
+        "1",
+    );
+}

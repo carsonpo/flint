@@ -636,7 +636,7 @@ impl Sp {
                         } else { Some(self.parse_block_with_enums(structs, enums)?) }
                     } else { None };
                     let had_semi = self.eat(&Tok::Semi);
-                    if !had_semi && matches!(self.peek(), Tok::RBrace) {
+                    if else_b.is_some() && !had_semi && matches!(self.peek(), Tok::RBrace) {
                         tail = Some(Box::new(AstExpr::IfLet { pat, scrutinee: Box::new(scrutinee), then_b, else_b }));
                         break;
                     }
@@ -652,7 +652,7 @@ impl Sp {
                     } else { Some(self.parse_block_with_enums(structs, enums)?) }
                 } else { None };
                 let had_semi = self.eat(&Tok::Semi);
-                if !had_semi && matches!(self.peek(), Tok::RBrace) {
+                if else_b.is_some() && !had_semi && matches!(self.peek(), Tok::RBrace) {
                     tail = Some(Box::new(AstExpr::If { cond: Box::new(cond), then_b, else_b }));
                     break;
                 }

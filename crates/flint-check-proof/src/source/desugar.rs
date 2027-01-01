@@ -460,23 +460,21 @@ pub(super) fn desugar_nested_pure_calls(
                 }
             }
             let tail = b.tail.as_ref().map(|t| match t.as_ref() {
-                AstExpr::If { cond, then_b, else_b } => {
-                    if let AstExpr::Logic { is_and: true, a, b } = cond.as_ref() {
-                        if self.contains_hoistable(b) {
-                            let inner = AstExpr::If { cond: b.clone(), then_b: then_b.clone(), else_b: else_b.clone() };
-                            let outer = AstExpr::If { cond: a.clone(), then_b: AstBlock { stmts: Vec::new(), tail: Some(Box::new(inner)) }, else_b: else_b.clone() };
-                            return Box::new(self.desugar_tail(&outer, &mut out));
-                        }
-                    }
-                    Box::new(self.desugar_tail(t, &mut out))
-                }
                 AstExpr::Block(inner) => Box::new(AstExpr::Block(self.desugar_block(inner))),
-                _ => Box::new(self.hoist_top(t, &mut out)),
+                _ => Box::new(self.desugar_tail(t, &mut out)),
             });
             AstBlock { stmts: out, tail }
         }
         fn desugar_tail(&mut self, t: &AstExpr, out: &mut Vec<AstStmt>) -> AstExpr {
             match t {
+                // `a && b` and `a || b`: the program calculates `b` only if `a` does not decide.
+                AstExpr::If { cond, then_b, else_b } if matches!(cond.as_ref(), AstExpr::Logic { b, .. } if self.contains_hoistable(b)) => {
+                    let AstExpr::Logic { is_and, a, b } = cond.as_ref() else { unreachable!() };
+                    let inner = AstExpr::If { cond: b.clone(), then_b: then_b.clone(), else_b: else_b.clone() };
+                    let inner = AstBlock { stmts: Vec::new(), tail: Some(Box::new(inner)) };
+                    let (then_b, else_b) = if *is_and { (inner, else_b.clone()) } else { (then_b.clone(), Some(inner)) };
+                    self.desugar_tail(&AstExpr::If { cond: a.clone(), then_b, else_b }, out)
+                }
                 AstExpr::If { cond, then_b, else_b } => AstExpr::If {
                     cond: Box::new(self.hoist_subexpr(cond, out)),
                     then_b: self.desugar_block(then_b),
