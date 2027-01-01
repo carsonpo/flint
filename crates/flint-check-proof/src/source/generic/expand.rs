@@ -48,6 +48,8 @@ pub(super) struct MonoState<'a> {
     pub(super) struct_fields: BTreeMap<String, Vec<(String, RawTy)>>,
     /// All generic struct definitions: `name -> (type_params, fields)`.
     pub(super) generic_structs: BTreeMap<String, RawGenericStructDef>,
+    /// The names of the types with a `linear` declaration.
+    pub(super) linear_types: BTreeSet<String>,
     /// Top-level `const` types.
     pub(super) const_tys: BTreeMap<String, RawTy>,
     /// Generic verified templates (or templates transitively calling them).
@@ -64,6 +66,27 @@ pub(super) struct MonoState<'a> {
 }
 
 impl<'a> MonoState<'a> {
+    fn is_linear(&self, ty: &RawTy) -> bool {
+        match ty {
+            RawTy::Buf(_) => true,
+            RawTy::Named(n) => self.linear_types.contains(n),
+            RawTy::Generic { name, args } => {
+                name == "Box" || self.linear_types.contains(name) || args.iter().any(|a| self.is_linear(a))
+            }
+            _ => false,
+        }
+    }
+
+    /// The type of `.pop()` on a buffer of `elem`: an `Option` for a linear element, because an
+    /// empty buffer has no such value to give.
+    pub(super) fn popped_ty(&self, elem: &RawTy) -> RawTy {
+        if self.is_linear(elem) {
+            RawTy::Generic { name: "Option".to_string(), args: vec![elem.clone()] }
+        } else {
+            elem.clone()
+        }
+    }
+
     /// The type of `whole`, a value that `parts` give together: operands of an operator (the wider
     /// integer type wins; at equal width, the signed one) or, for `arms`, the type that contains
     /// them all. An expression of literals only has no type unless `bare` is set.
@@ -292,7 +315,7 @@ impl<'a> MonoState<'a> {
                     ("as_slice" | "slice", RawTy::Buf(et) | RawTy::Slice(et) | RawTy::Array(_, et)) => {
                         Some(RawTy::Slice(et.clone()))
                     }
-                    ("pop", RawTy::Buf(et)) => Some((**et).clone()),
+                    ("pop", RawTy::Buf(et)) => Some(self.popped_ty(et)),
                     ("pop_opt", RawTy::Buf(et)) => {
                         Some(RawTy::Generic { name: "Option".to_string(), args: vec![(**et).clone()] })
                     }

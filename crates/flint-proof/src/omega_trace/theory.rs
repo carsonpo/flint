@@ -145,9 +145,15 @@ pub(super) fn saturate_theory_traced(
                 }
                 let (_, ired, ibounds) = cached_ite_red.as_ref().unwrap();
                 let cond_likely = ired.unsat
-                    || eval_formula_fast_under_bounds(&ired.substs, ibounds, cond).is_some()
-                    || (!matches!(cond, Formula::And(_) | Formula::Or(_) | Formula::Implies(_, _))
-                        && eval_atomic_under_reduced(&ired.substs, &ired.rem_eqs, &ired.red_les, cond).is_some());
+                    || cond_may_have_value(cond, &|f| {
+                        eval_formula_fast_under_bounds(&ired.substs, ibounds, f).or_else(|| {
+                            if matches!(f, Formula::And(_) | Formula::Or(_) | Formula::Implies(_, _)) {
+                                None
+                            } else {
+                                eval_atomic_under_reduced(&ired.substs, &ired.rem_eqs, &ired.red_les, f)
+                            }
+                        })
+                    });
                 if cond_likely {
                     if let Some((truth, c_pf)) = eval_ite_cond_traced(cond, facts) {
                         axioms.push(TheoryAxiom::IteEval {
@@ -1182,6 +1188,39 @@ pub(super) fn saturate_theory_traced(
     }
 
     all_atoms
+}
+
+/// A fast test before the exact one: `false` only if the parts of `cond` with a known value cannot
+/// give `cond` a value.
+fn cond_may_have_value(cond: &Formula, value: &dyn Fn(&Formula) -> Option<bool>) -> bool {
+    fn eval(f: &Formula, value: &dyn Fn(&Formula) -> Option<bool>) -> Option<bool> {
+        if let Some(v) = value(f) {
+            return Some(v);
+        }
+        let join = |parts: &[Formula], stop: bool| {
+            let mut all = true;
+            for p in parts {
+                match eval(p, value) {
+                    Some(v) if v == stop => return Some(stop),
+                    Some(_) => {}
+                    None => all = false,
+                }
+            }
+            all.then_some(!stop)
+        };
+        match f {
+            Formula::Not(inner) => eval(inner, value).map(|v| !v),
+            Formula::And(parts) => join(parts, false),
+            Formula::Or(parts) => join(parts, true),
+            Formula::Implies(a, b) => match (eval(a, value), eval(b, value)) {
+                (Some(false), _) | (_, Some(true)) => Some(true),
+                (Some(true), b) => b,
+                (None, _) => None,
+            },
+            _ => None,
+        }
+    }
+    eval(cond, value).is_some()
 }
 
 pub(super) fn push_cong_if_new(

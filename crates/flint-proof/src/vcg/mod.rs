@@ -361,7 +361,14 @@ fn prove_vc_with_witnesses_maybe_traced(
             Err(e) => Err(e),
         }
     } else {
-        omega::prove_with_bounds_and_witnesses(&aug_hyps, goal, witnesses, arr_bounds)
+        // The search that writes a trace takes other splits, and it can find a proof that the fast
+        // search does not find. Try it before a failure, so that `check` and `build` prove all
+        // that `explain --proof` proves.
+        omega::prove_with_bounds_and_witnesses(&aug_hyps, goal, witnesses, arr_bounds).or_else(|e| {
+            omega_trace::prove_with_bounds_and_witnesses_traced(&aug_hyps, goal, witnesses, arr_bounds)
+                .map(|(cert, _)| cert)
+                .map_err(|_| e)
+        })
     };
     if let (Some(thresh), Some(start)) = (slow_vc_ms, t0) {
         let ms = start.elapsed().as_millis();

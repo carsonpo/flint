@@ -517,6 +517,13 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
 
     pub(super) fn prescan_signatures(&mut self) {
         self.i = 0;
+        for w in self.toks.windows(3) {
+            if let [Tok::Ident(l), Tok::Ident(k), Tok::Ident(name)] = w {
+                if l == "linear" && (k == "struct" || k == "enum") {
+                    self.state.linear_types.insert(name.clone());
+                }
+            }
+        }
         while !matches!(self.peek(), Tok::Eof) {
             if self.eat_kw("pub") || self.eat_kw("linear") || self.eat_kw("extern") {
                 continue;

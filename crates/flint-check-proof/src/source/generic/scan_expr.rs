@@ -294,7 +294,7 @@ impl<'a, 'b> TokenCallScanner<'a, 'b> {
                         ("as_slice" | "slice", Some(RawTy::Buf(et) | RawTy::Slice(et) | RawTy::Array(_, et))) => {
                             Some(RawTy::Slice(et.clone()))
                         }
-                        ("pop", Some(RawTy::Buf(et))) => Some((**et).clone()),
+                        ("pop", Some(RawTy::Buf(et))) => Some(self.state.popped_ty(et)),
                         ("pop_opt", Some(RawTy::Buf(et))) => Some(RawTy::Generic {
                             name: "Option".to_string(),
                             args: vec![(**et).clone()],

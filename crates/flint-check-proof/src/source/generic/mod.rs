@@ -86,6 +86,7 @@ pub(super) fn monomorphize_and_bind_generics(src: &str, parsed: &mut ParsedSourc
         method_sigs,
         struct_fields,
         generic_structs: BTreeMap::new(),
+        linear_types: BTreeSet::new(),
         const_tys: BTreeMap::new(),
         verified_templates: verified_templates.clone(),
         unproven_generic_fns: BTreeMap::new(),
