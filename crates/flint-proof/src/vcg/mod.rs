@@ -53,7 +53,7 @@ use self::types::{
     flatten_struct_fields, is_allowed_verified_effects, old_enum_domain_axioms, old_slice_name,
     old_struct_path_var, old_var_name, param_domain_info_with_types, resolve_enum_schema,
     struct_path_var, subst_old_enum_to_var, validate_local_types_block,
-    struct_ret_name, validate_verified_return_type, validate_verified_type,
+    ret_leaves, validate_verified_return_type, validate_verified_type,
 };
 use self::wp::collect_modified;
 use crate::bigint::BigInt;
@@ -1091,8 +1091,8 @@ pub(crate) fn verify_fn_vcg(
     if let Some(es) = resolve_enum_schema(&f.ret_ty, enums) {
         ctx.register_enum_slot_tys("result", &es);
         ctx.fn_ret_enum_ty = Some(es);
-    } else if let Some(st) = struct_ret_name(&f.ret_ty, structs) {
-        ctx.register_local_struct("result", st);
+    } else if ret_leaves(&f.ret_ty, structs).is_some() {
+        ctx.register_ret_leaves("result", &f.ret_ty);
     } else if let TypeExpr::Buf(elem) = &f.ret_ty {
         if let Some(et) = IntType::from_type_expr(elem) {
             ctx.fn_ret_buf_elem_ty = Some(et);

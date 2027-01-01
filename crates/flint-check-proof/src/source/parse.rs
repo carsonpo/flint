@@ -445,6 +445,20 @@ impl Sp {
                 } else { None };
                 Ok(AstExpr::If { cond, then_b, else_b })
             }
+            Tok::LBracket => {
+                let mut elems = Vec::new();
+                while !self.eat(&Tok::RBracket) {
+                    elems.push(self.parse_expr(structs)?);
+                    if elems.len() == 1 && self.eat(&Tok::Semi) {
+                        let Tok::Int(n) = self.next() else { return Err("expected the length of an array".into()) };
+                        self.expect(&Tok::RBracket)?;
+                        let n = n.to_i128().and_then(|n| usize::try_from(n).ok()).ok_or("bad array length")?;
+                        return Ok(AstExpr::ArrayRepeat(Box::new(elems.remove(0)), n));
+                    }
+                    if !self.eat(&Tok::Comma) { self.expect(&Tok::RBracket)?; break; }
+                }
+                Ok(AstExpr::ArrayLit(elems))
+            }
             Tok::LBrace => {
                 self.i -= 1;
                 Ok(AstExpr::Block(self.parse_block(structs)?))

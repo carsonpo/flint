@@ -345,7 +345,8 @@ fn check_shadowed_calls_expr(e: &AstExpr, bound: &BTreeSet<String>, fn_name: &st
             }
             Ok(())
         }
-        AstExpr::EnumLit { payloads, .. } => {
+        AstExpr::ArrayRepeat(v, _) => check_shadowed_calls_expr(v, bound, fn_name),
+        AstExpr::EnumLit { payloads, .. } | AstExpr::ArrayLit(payloads) => {
             for pe in payloads { check_shadowed_calls_expr(pe, bound, fn_name)?; }
             Ok(())
         }
@@ -588,8 +589,8 @@ pub(super) fn generate_pure_fn_vcs(
     let mut ab = BTreeMap::new();
     if let super::ast::RetTy::Buf(et) = pf.ret_ty {
         ab.insert("result".to_string(), et.bounds());
-    } else if let super::ast::RetTy::Struct(st) = &pf.ret_ty {
-        super::analysis::register_local_struct_cp("result", st, &mut lctx, &mut ab);
+    } else if pf.ret_ty.leaves(&parsed.structs).is_some() {
+        super::analysis::register_ret_leaves_cp("result", &pf.ret_ty, &mut lctx, &mut ab);
     }
     for (pn, pk, is_inout) in &pf.params {
         super::ast::check_fn_param_name(pn)?;

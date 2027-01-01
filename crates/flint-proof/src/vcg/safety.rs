@@ -2,9 +2,9 @@ use super::lift::{EnumExprVal, subst_ast_expr};
 use super::simd::SimdWidthSym;
 use super::types::{
     EnumSchema, IntType, LeafFieldKind, ResolvedFieldKind, SpecKind, SpecParamKind,
-    VcgContext, elem_type_bounds, extract_field_path, flatten_struct_fields,
+    VcgContext, elem_type_bounds, extract_field_path,
     format_type_expr, is_enum_ctor_callee, parse_buf_ctor, parse_opaque_buf_ctor,
-    resolve_enum_schema, resolve_field_path_type, struct_path_var, struct_ret_name,
+    resolve_enum_schema, resolve_field_path_type, ret_leaves, struct_path_var,
 };
 use super::spec::subst_spec_formula;
 use crate::bigint::BigInt;
@@ -15,8 +15,15 @@ use flint_syntax::*;
 impl<'a> VcgContext<'a> {
     /// Register a local variable of struct type `st_name` (including nested structs and `Buf`/`Slice`/`[N]T` fields).
     pub(super) fn register_local_struct(&mut self, var: &str, st_name: &str) {
-        self.var_struct_tys.insert(var.to_string(), st_name.to_string());
-        if let Some(fields) = flatten_struct_fields(st_name, &self.structs) {
+        self.register_ret_leaves(var, &TypeExpr::Named(st_name.to_string()));
+    }
+
+    /// Register a variable with a type that has more than one value: a struct or an array.
+    pub(super) fn register_ret_leaves(&mut self, var: &str, ty: &TypeExpr) {
+        if let TypeExpr::Named(st_name) = ty {
+            self.var_struct_tys.insert(var.to_string(), st_name.clone());
+        }
+        if let Some(fields) = ret_leaves(ty, &self.structs) {
             for (path, fkind) in fields {
                 let fv = struct_path_var(var, &path);
                 match fkind {
@@ -40,14 +47,13 @@ impl<'a> VcgContext<'a> {
         }
     }
 
-    /// The struct that the method call `expr` returns.
-    fn method_ret_struct(&self, expr: &Expr) -> Option<String> {
+    /// The type that the method call `expr` returns.
+    fn method_ret_ty(&self, expr: &Expr) -> Option<&'a TypeExpr> {
         let ExprKind::MethodCall { receiver, method, .. } = &expr.kind else {
             return None;
         };
         let (_, st) = self.resolve_struct_expr(receiver)?;
-        let mf = self.methods.get(&(st, method.clone()))?;
-        struct_ret_name(&mf.ret_ty, &self.structs).map(str::to_string)
+        self.methods.get(&(st, method.clone())).map(|mf| &mf.ret_ty)
     }
 
     /// Collect exact `IntType`, struct types, and array metadata for all alpha-renamed local `let` bindings.
@@ -108,8 +114,8 @@ impl<'a> VcgContext<'a> {
                                 } else if matches!(elem.as_ref(), TypeExpr::Named(n) if cf.type_params.iter().any(|tp| tp == n)) {
                                     self.opaque_buf_vars.insert(name.clone());
                                 }
-                            } else if let Some(st) = struct_ret_name(&cf.ret_ty, &self.structs) {
-                                self.register_local_struct(name, st);
+                            } else if ret_leaves(&cf.ret_ty, &self.structs).is_some() {
+                                self.register_ret_leaves(name, &cf.ret_ty);
                             } else if let Some(es) = resolve_enum_schema(&cf.ret_ty, &self.enums) {
                                 self.register_enum_var(name, &es);
                             } else if let Some(it) = IntType::from_type_expr(&cf.ret_ty) {
@@ -131,8 +137,8 @@ impl<'a> VcgContext<'a> {
                             let st = st.clone();
                             self.register_local_struct(name, &st);
                         }
-                    } else if let Some(st) = self.method_ret_struct(init) {
-                        self.register_local_struct(name, &st);
+                    } else if let Some(t) = self.method_ret_ty(init).filter(|t| ret_leaves(t, &self.structs).is_some()) {
+                        self.register_ret_leaves(name, t);
                     } else if let Some(es) = self.infer_enum_expr_schema(init, None) {
                         self.register_enum_var(name, &es);
                     } else if let ExprKind::Var(src) = &init.kind {
@@ -304,6 +310,12 @@ impl<'a> VcgContext<'a> {
                     self.collect_local_types_expr(fe);
                 }
             }
+            ExprKind::ArrayLit(es) => {
+                for x in es {
+                    self.collect_local_types_expr(x);
+                }
+            }
+            ExprKind::ArrayRepeat { val, .. } => self.collect_local_types_expr(val),
             _ => {}
         }
     }
@@ -1230,7 +1242,8 @@ impl<'a> VcgContext<'a> {
                     }
                 }
             }
-            ExprKind::EnumLit { payloads, .. } => {
+            ExprKind::ArrayRepeat { val, .. } => self.collect_contract_shift_safety_bound(val, bound, out)?,
+            ExprKind::EnumLit { payloads, .. } | ExprKind::ArrayLit(payloads) => {
                 for p in payloads {
                     self.collect_contract_shift_safety_bound(p, bound, out)?;
                 }

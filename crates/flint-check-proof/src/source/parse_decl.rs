@@ -240,6 +240,7 @@ impl Sp {
                     ParamKind::Scalar { ty, .. } => (RetTy::Scalar(ty), sig),
                     ParamKind::Enum(es) => (RetTy::Enum(es), sig),
                     ParamKind::Struct(st) => (RetTy::Struct(st), sig),
+                    ParamKind::Array(n, et) => (RetTy::Array(n, et), sig),
                     ParamKind::Slice(et) if sig.starts_with("Buf<") => (RetTy::Buf(et), sig),
                     _ => return Err(format!("unsupported return type `{sig}`")),
                 }

@@ -214,6 +214,7 @@ impl<'a> MonoState<'a> {
             }
             AstExpr::StructLit { name, .. } => Some(RawTy::Named(name.clone())),
             AstExpr::EnumLit { enum_name, .. } => Some(RawTy::Named(enum_name.clone())),
+            AstExpr::ArrayLit(_) | AstExpr::ArrayRepeat(..) => None,
             AstExpr::Call { callee, type_args, args } => match callee.as_str() {
                 "cmp_ord" => Some(RawTy::Named("i32".to_string())),
                 "u8xN::lanes" => Some(RawTy::Named("usize".to_string())),
@@ -647,7 +648,8 @@ impl<'a> MonoState<'a> {
                     self.rewrite_ast_expr(fe, env, None)?;
                 }
             }
-            AstExpr::EnumLit { payloads, .. } => {
+            AstExpr::ArrayRepeat(v, _) => self.rewrite_ast_expr(v, env, None)?,
+            AstExpr::EnumLit { payloads, .. } | AstExpr::ArrayLit(payloads) => {
                 for pe in payloads {
                     self.rewrite_ast_expr(pe, env, None)?;
                 }

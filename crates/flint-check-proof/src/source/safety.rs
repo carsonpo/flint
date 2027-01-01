@@ -661,7 +661,8 @@ impl<'a> LiftCtx<'a> {
                     if !bobs.is_empty() { out.push(Formula::Implies(Box::new(arm_hit), Box::new(Formula::and_f(bobs)))); }
                 }
             }
-            AstExpr::EnumLit { payloads, .. } => { for p in payloads { self.collect_contract_shift_safety_bound(p, bound, out)?; } }
+            AstExpr::ArrayRepeat(v, _) => self.collect_contract_shift_safety_bound(v, bound, out)?,
+            AstExpr::EnumLit { payloads, .. } | AstExpr::ArrayLit(payloads) => { for p in payloads { self.collect_contract_shift_safety_bound(p, bound, out)?; } }
             AstExpr::Block(b) => {
                 if let Some(t) = &b.tail { self.collect_contract_shift_safety_bound(t, bound, out)?; }
             }

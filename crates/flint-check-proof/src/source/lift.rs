@@ -76,6 +76,8 @@ pub(super) fn subst_ast_expr_cp(e: &AstExpr, binds: &BTreeMap<String, AstExpr>) 
             method: method.clone(),
             args: args.iter().map(|a| AstArg { is_inout: a.is_inout, expr: subst_ast_expr_cp(&a.expr, binds) }).collect(),
         },
+        AstExpr::ArrayLit(es) => AstExpr::ArrayLit(es.iter().map(|x| subst_ast_expr_cp(x, binds)).collect()),
+        AstExpr::ArrayRepeat(v, n) => AstExpr::ArrayRepeat(Box::new(subst_ast_expr_cp(v, binds)), *n),
         AstExpr::EnumLit { enum_name, variant, payloads } => AstExpr::EnumLit {
             enum_name: enum_name.clone(),
             variant: variant.clone(),
@@ -186,8 +188,8 @@ impl<'a> LiftCtx<'a> {
             ctx.register_enum_slot_tys("result", es);
         } else if let RetTy::Buf(et) = ret_ty {
             ctx.arr_elem_tys.insert("result".to_string(), et);
-        } else if let RetTy::Struct(ref st) = ret_ty {
-            super::analysis::register_local_struct_cp("result", st, &mut ctx, &mut BTreeMap::new());
+        } else if ret_ty.leaves(structs).is_some() {
+            super::analysis::register_ret_leaves_cp("result", &ret_ty, &mut ctx, &mut BTreeMap::new());
         } else if matches!(ret_ty, RetTy::OpaqueBuf(_)) {
             ctx.opaque_buf_vars.insert("result".to_string());
         }
@@ -1493,7 +1495,8 @@ impl<'a> LiftCtx<'a> {
                     if !bobs.is_empty() { out.push(Formula::Implies(Box::new(arm_hit), Box::new(Formula::and_f(bobs)))); }
                 }
             }
-            AstExpr::EnumLit { payloads, .. } => { for p in payloads { self.collect_spec_call_reqs_bound(p, bound, out)?; } }
+            AstExpr::ArrayRepeat(v, _) => self.collect_spec_call_reqs_bound(v, bound, out)?,
+            AstExpr::EnumLit { payloads, .. } | AstExpr::ArrayLit(payloads) => { for p in payloads { self.collect_spec_call_reqs_bound(p, bound, out)?; } }
             AstExpr::Block(b) if b.stmts.is_empty() => {
                 if let Some(t) = &b.tail { self.collect_spec_call_reqs_bound(t, bound, out)?; }
             }

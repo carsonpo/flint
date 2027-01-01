@@ -135,6 +135,10 @@ pub(super) fn subst_ast_expr(expr: &Expr, binds: &BTreeMap<String, Expr>) -> Exp
                 })
                 .collect(),
         },
+        ExprKind::ArrayLit(es) => ExprKind::ArrayLit(es.iter().map(|x| subst_ast_expr(x, binds)).collect()),
+        ExprKind::ArrayRepeat { val, len } => {
+            ExprKind::ArrayRepeat { val: Box::new(subst_ast_expr(val, binds)), len: *len }
+        }
         ExprKind::EnumLit { enum_name, type_args, variant, payloads } => ExprKind::EnumLit {
             enum_name: enum_name.clone(),
             type_args: type_args.clone(),
@@ -1494,6 +1498,9 @@ impl<'a> VcgContext<'a> {
                 };
                 self.lift_term_bound(tail, bound)
             }
+            ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. } => Err(
+                "an array value needs a name and a type in verified code, for example `let t: [3]u8 = [1, 2, 3]`".to_string(),
+            ),
             other => Err(format!("unsupported expression in proof term: `{other:?}`")),
         }
     }
@@ -1684,6 +1691,12 @@ impl<'a> VcgContext<'a> {
                     }
                 }
             }
+            ExprKind::ArrayLit(es) => {
+                for x in es {
+                    self.collect_spec_call_reqs_bound(x, bound, out)?;
+                }
+            }
+            ExprKind::ArrayRepeat { val, .. } => self.collect_spec_call_reqs_bound(val, bound, out)?,
             ExprKind::EnumLit { payloads, .. } => {
                 for p in payloads {
                     self.collect_spec_call_reqs_bound(p, bound, out)?;

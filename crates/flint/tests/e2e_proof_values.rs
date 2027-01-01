@@ -137,3 +137,31 @@ fn a_struct_from_a_function_with_no_proof() {
                fn f(x: u8) -> u64\n  ensures result <= @\n{\n  let s = g(x)\n  s.a as u64\n} proof { omega }\n";
     twin("struct_no_proof", src, "255", "254");
 }
+
+#[test]
+fn the_elements_of_an_array_literal() {
+    let list = "fn f(a: u64, i: usize) -> u64\n  requires a < 100 && i < 3\n  ensures result == @\n\
+                {\n  let mut t: [3]u64 = [a, 7, a + 1]\n  t = [t[2], t[0], t[1]]\n  t[0] * 100 + t[1]\n} proof { omega }\n";
+    twin("array_list", list, "101 * a + 100", "101 * a + 1");
+    let range = "fn f(i: usize) -> u64\n  requires i < 3\n  ensures result <= @\n{\n  let t: [3]u64 = [5, 9, 7]\n  t[i]\n} proof { omega }\n";
+    twin("array_range", range, "9", "8");
+    let fill = "struct S { k: [64]u8, n: u64 }\nfn f(inout s: S, v: u8, i: usize) -> u8\n  requires i < 64\n  \
+                ensures result == v && s.k[3] == @ && forall j in 0..64: s.k[j] <= v\n\
+                {\n  s.k = [v; 64]\n  let r = s.k[i]\n  s.k[3] = 0\n  r\n} proof { omega }\n";
+    twin("array_fill", fill, "0", "v");
+}
+
+/// A value that is not in the range of the element type is an error.
+#[test]
+fn the_elements_of_an_array_literal_are_checked() {
+    let src = "fn f(a: u64) -> u8\n  requires a <= @\n  ensures result as u64 == a + 1\n{\n  let t: [2]u8 = [0, (a + 1) as u8]\n  t[1]\n} proof { omega }\n";
+    twin("array_safe", src, "254", "255");
+}
+
+#[test]
+fn a_function_that_returns_an_array() {
+    let src = "fn two(a: u8) -> [2]u8\n  ensures result[0] == a && result[1] == 7\n{ [a, 7] } proof { omega }\n\
+               fn swap(x: [2]u8) -> [2]u8\n  ensures result[0] == x[1] && result[1] == x[0]\n{ [x[1], x[0]] } proof { omega }\n\
+               fn f(a: u8) -> u8\n  ensures result == @\n{\n  let mut t = two(a)\n  t = swap(t)\n  t[1]\n} proof { omega }\n";
+    twin("array_result", src, "a", "7");
+}

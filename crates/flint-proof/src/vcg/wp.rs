@@ -77,6 +77,7 @@ type MatchScrutineeInfo = (Option<EnumExprVal>, Option<Term>, Vec<Formula>);
 
 #[derive(Clone)]
 enum AssignTarget<'t> {
+    Array(&'t str),
     None,
     Scalar(&'t str, Option<IntType>),
     Struct(&'t str, String),
@@ -443,6 +444,8 @@ impl<'a> VcgContext<'a> {
             AssignTarget::Scalar("result", None)
         } else if let Some(st) = self.var_struct_tys.get("result") {
             AssignTarget::Struct("result", st.clone())
+        } else if self.array_lens.contains_key("result") {
+            AssignTarget::Array("result")
         } else {
             AssignTarget::None
         }
@@ -454,11 +457,10 @@ impl<'a> VcgContext<'a> {
         } else if let Some(st) = self.var_struct_tys.get(name) {
             AssignTarget::Struct(name, st.clone())
         } else if let Some(&et) = self.arr_elem_int_tys.get(name) {
-            if !self.array_lens.contains_key(name) {
-                return AssignTarget::Buf(name, Some(et));
-            }
-            AssignTarget::Scalar(name, self.var_int_tys.get(name).copied())
-        } else if self.opaque_buf_vars.contains(name) && !self.array_lens.contains_key(name) {
+            if self.array_lens.contains_key(name) { AssignTarget::Array(name) } else { AssignTarget::Buf(name, Some(et)) }
+        } else if self.array_lens.contains_key(name) {
+            AssignTarget::Array(name)
+        } else if self.opaque_buf_vars.contains(name) {
             AssignTarget::Buf(name, None)
         } else {
             AssignTarget::Scalar(name, self.var_int_tys.get(name).copied())
@@ -787,6 +789,7 @@ impl<'a> VcgContext<'a> {
                     AssignTarget::None => None,
                     AssignTarget::Scalar(n, _)
                     | AssignTarget::Struct(n, _)
+                    | AssignTarget::Array(n)
                     | AssignTarget::Enum(n, _)
                     | AssignTarget::Buf(n, _) => {
                         if is_void { None } else { Some(*n) }
@@ -803,6 +806,7 @@ impl<'a> VcgContext<'a> {
                     AssignTarget::None => None,
                     AssignTarget::Scalar(n, _)
                     | AssignTarget::Struct(n, _)
+                    | AssignTarget::Array(n)
                     | AssignTarget::Enum(n, _)
                     | AssignTarget::Buf(n, _) => {
                         if is_void { None } else { Some(*n) }
@@ -1007,6 +1011,12 @@ impl<'a> VcgContext<'a> {
                         Ok(Formula::and(obligs))
                     }
                 }
+                AssignTarget::Array(dst) => {
+                    let mut obligs = Vec::new();
+                    let sub = self.wp_array_value(dst, expr, post, &mut obligs)?;
+                    obligs.push(sub);
+                    Ok(Formula::and(obligs))
+                }
                 AssignTarget::Buf(dst, et_opt) => {
                     if let ExprKind::Call { callee, type_args, args } = &expr.kind {
                         let ctor_info: Option<(Option<IntType>, &'static str)> =
@@ -1058,12 +1068,6 @@ impl<'a> VcgContext<'a> {
                         expr.span,
                         format!("unsupported `Buf` initializer/assignment expression for `{dst}`"),
                     ))
-                }
-                AssignTarget::Scalar(dst, _) if self.array_lens.contains_key(*dst) => {
-                    match self.extract_slice_var(expr).filter(|a| self.array_lens.contains_key(a)) {
-                        Some(src) => Ok(post.subst_slice(dst, &src)),
-                        None => Err((expr.span, format!("unsupported array value for `{dst}` in verified code"))),
-                    }
                 }
                 AssignTarget::Scalar(dst, expected) => {
                     let t = self.lift_term(expr).map_err(|m| (expr.span, m))?;
@@ -2014,6 +2018,58 @@ impl<'a> VcgContext<'a> {
         self.wp_struct_init(&new_dst, st_name, init, post, obligs)
     }
 
+    /// Put the array `init` in `dst`. A literal becomes a new array with the values as known facts.
+    fn wp_array_value(
+        &mut self,
+        dst: &str,
+        init: &Expr,
+        post: Formula,
+        obligs: &mut Vec<Formula>,
+    ) -> Result<Formula, (Span, String)> {
+        let (elems, len) = match &init.kind {
+            ExprKind::ArrayLit(es) => (es.iter().collect::<Vec<_>>(), es.len()),
+            ExprKind::ArrayRepeat { val, len } => (vec![val.as_ref()], *len),
+            _ => {
+                return match self.extract_slice_var(init).filter(|a| self.array_lens.contains_key(a)) {
+                    Some(src) => Ok(post.subst_slice(dst, &src)),
+                    None => Err((init.span, "unsupported array value in verified code".to_string())),
+                };
+            }
+        };
+        let name = dst.strip_prefix("__new_").unwrap_or(dst).to_string();
+        let Some(&et) = self.arr_elem_int_tys.get(&name) else {
+            return Err((init.span, "the elements of an array literal must be integers in verified code".to_string()));
+        };
+        let mut vals = Vec::with_capacity(elems.len());
+        for e in &elems {
+            self.collect_arith_safety_typed(e, Some(et), obligs).map_err(|m| (e.span, m))?;
+            vals.push(self.lift_term(e).map_err(|m| (e.span, m))?);
+        }
+        let fresh = self.fresh_var(&name);
+        self.array_lens.insert(fresh.clone(), len);
+        self.arr_bounds.insert(fresh.clone(), et.bounds());
+        self.arr_elem_int_tys.insert(fresh.clone(), et);
+        let cell = |idx| Term::Select { arr: fresh.clone(), idx: Box::new(idx) };
+        let mut facts = vec![Formula::Eq(Term::Len(fresh.clone()), Term::int(len as i128))];
+        if let ExprKind::ArrayRepeat { .. } = &init.kind {
+            let k = self.fresh_var("__fill_k");
+            let body = Formula::Eq(cell(Term::var(&k)), vals.remove(0));
+            facts.push(Formula::forall(k, Term::int(0), Term::int(len as i128), body));
+        } else {
+            // With constants only, each element is between the smallest and the largest one. This is
+            // useful for an index that is not a constant.
+            let nums: Option<Vec<_>> = vals.iter().map(|v| if let Term::Int(n) = v { Some(n) } else { None }).collect();
+            if let Some((lo, hi)) = nums.and_then(|n| Some(((*n.iter().min()?).clone(), (*n.iter().max()?).clone()))) {
+                let k = self.fresh_var("__elem_k");
+                let v = cell(Term::var(&k));
+                let body = Formula::and(vec![Formula::Ge(v.clone(), Term::Int(lo)), Formula::Le(v, Term::Int(hi))]);
+                facts.push(Formula::forall(k, Term::int(0), Term::int(len as i128), body));
+            }
+            facts.extend(vals.into_iter().enumerate().map(|(i, v)| Formula::Eq(cell(Term::int(i as i128)), v)));
+        }
+        Ok(Formula::implies(Formula::and(facts), post.subst_slice(dst, &fresh)))
+    }
+
     fn wp_struct_init(
         &mut self,
         target_prefix: &str,
@@ -2094,11 +2150,12 @@ impl<'a> VcgContext<'a> {
                         };
                         sub = sub.subst_slice(&fprefix, &src_arr);
                     }
-                    TypeExpr::Slice(_) | TypeExpr::Array(_, _) => {
+                    TypeExpr::Array(_, _) => sub = self.wp_array_value(&fprefix, fexpr, sub, obligs)?,
+                    TypeExpr::Slice(_) => {
                         let Some(src_arr) = self.extract_slice_var(fexpr) else {
                             return Err((
                                 fexpr.span,
-                                format!("buffer/slice/array field `{st_name}.{fname}` initializer must be a named variable or field"),
+                                format!("slice field `{st_name}.{fname}` initializer must be a named variable or field"),
                             ));
                         };
                         sub = sub.subst_slice(&fprefix, &src_arr);
@@ -2168,11 +2225,12 @@ impl<'a> VcgContext<'a> {
             ResolvedFieldKind::Struct(sub_st) => {
                 self.wp_assign_expr(&AssignTarget::Struct(&fv, sub_st), value, post)
             }
-            ResolvedFieldKind::Slice | ResolvedFieldKind::Array => {
+            ResolvedFieldKind::Array => self.wp_assign_expr(&AssignTarget::Array(&fv), value, post),
+            ResolvedFieldKind::Slice => {
                 let Some(src_arr) = self.extract_slice_var(value) else {
                     return Err((
                         fspan,
-                        format!("unsupported assignment to buffer/slice/array field `{}.{}`", root, path.join(".")),
+                        format!("unsupported assignment to buffer/slice field `{}.{}`", root, path.join(".")),
                     ));
                 };
                 Ok(post.subst_slice(&fv, &src_arr))

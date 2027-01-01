@@ -16,8 +16,20 @@ pub(super) fn register_local_struct_cp(
     lctx: &mut LiftCtx,
     arr_bounds: &mut BTreeMap<String, (BigInt, BigInt)>,
 ) {
-    lctx.var_struct_tys.insert(name.to_string(), st.to_string());
-    if let Some(leaves) = flatten_struct_fields(st, lctx.structs) {
+    register_ret_leaves_cp(name, &RetTy::Struct(st.to_string()), lctx, arr_bounds);
+}
+
+/// Register a variable with a type that has more than one value: a struct or an array.
+pub(super) fn register_ret_leaves_cp(
+    name: &str,
+    ty: &RetTy,
+    lctx: &mut LiftCtx,
+    arr_bounds: &mut BTreeMap<String, (BigInt, BigInt)>,
+) {
+    if let RetTy::Struct(st) = ty {
+        lctx.var_struct_tys.insert(name.to_string(), st.clone());
+    }
+    if let Some(leaves) = ty.leaves(lctx.structs) {
         for (path, fkind) in leaves {
             let fv = struct_path_var(name, &path);
             match fkind {
@@ -114,8 +126,8 @@ pub(super) fn collect_local_tys(
                         lctx.arr_elem_tys.insert(name.clone(), et);
                     } else if parse_opaque_buf_ctor_name(callee, &lctx.type_params).is_some() {
                         lctx.opaque_buf_vars.insert(name.clone());
-                    } else if let Some(st) = lctx.fn_contracts.get(callee).and_then(|cf| cf.ret_ty.as_struct()) {
-                        register_local_struct_cp(name, st, lctx, arr_bounds);
+                    } else if let Some(st) = lctx.fn_contracts.get(callee).map(|cf| &cf.ret_ty).filter(|t| t.leaves(lctx.structs).is_some()) {
+                        register_ret_leaves_cp(name, st, lctx, arr_bounds);
                     } else if let Some(et) = lctx.fn_contracts.get(callee).and_then(|cf| cf.ret_ty.as_buf()) {
                         arr_bounds.insert(name.clone(), et.bounds());
                         lctx.arr_elem_tys.insert(name.clone(), et);
@@ -128,8 +140,8 @@ pub(super) fn collect_local_tys(
                     }
                 } else if let AstExpr::MethodCall { recv, method, .. } = init {
                     let mf = lctx.resolve_struct_expr(recv).and_then(|(_, st)| lctx.methods.get(&(st, method.clone())));
-                    if let Some(st) = mf.and_then(|mf| mf.ret_ty.as_struct()) {
-                        register_local_struct_cp(name, st, lctx, arr_bounds);
+                    if let Some(st) = mf.map(|mf| &mf.ret_ty).filter(|t| t.leaves(lctx.structs).is_some()) {
+                        register_ret_leaves_cp(name, st, lctx, arr_bounds);
                     } else if let Some(et) = mf.and_then(|mf| mf.ret_ty.as_buf()) {
                         arr_bounds.insert(name.clone(), et.bounds());
                         lctx.arr_elem_tys.insert(name.clone(), et);
@@ -218,7 +230,8 @@ fn collect_local_tys_expr(
                 collect_local_tys_expr(&arm.body, lctx, arr_bounds);
             }
         }
-        AstExpr::EnumLit { payloads, .. } => for pe in payloads { collect_local_tys_expr(pe, lctx, arr_bounds); }
+        AstExpr::EnumLit { payloads, .. } | AstExpr::ArrayLit(payloads) => for pe in payloads { collect_local_tys_expr(pe, lctx, arr_bounds); }
+        AstExpr::ArrayRepeat(v, _) => collect_local_tys_expr(v, lctx, arr_bounds),
         AstExpr::Block(inner) => collect_local_tys(inner, lctx, arr_bounds),
         AstExpr::Bin(_, a, b) | AstExpr::Cmp(_, a, b) | AstExpr::Logic { a, b, .. } | AstExpr::Implies(a, b) | AstExpr::Min(a, b) | AstExpr::Max(a, b) => {
             collect_local_tys_expr(a, lctx, arr_bounds); collect_local_tys_expr(b, lctx, arr_bounds);
@@ -439,7 +452,8 @@ fn collect_modified_expr(
                 collect_modified_expr(&arm.body, structs, methods, var_struct_tys, mod_vars, mod_arrs, mod_arrs_by_call);
             }
         }
-        AstExpr::EnumLit { payloads, .. } => {
+        AstExpr::ArrayRepeat(v, _) => collect_modified_expr(v, structs, methods, var_struct_tys, mod_vars, mod_arrs, mod_arrs_by_call),
+        AstExpr::EnumLit { payloads, .. } | AstExpr::ArrayLit(payloads) => {
             for pe in payloads { collect_modified_expr(pe, structs, methods, var_struct_tys, mod_vars, mod_arrs, mod_arrs_by_call); }
         }
         AstExpr::Block(b) => collect_modified(b, structs, methods, var_struct_tys, mod_vars, mod_arrs, mod_arrs_by_call),

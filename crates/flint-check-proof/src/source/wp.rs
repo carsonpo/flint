@@ -75,6 +75,7 @@ type MatchScrutineeInfo = (Option<EnumExprVal>, Option<Term>, Vec<Formula>);
 
 #[derive(Clone)]
 enum AssignTarget<'t> {
+    Array(&'t str),
     None,
     Scalar(&'t str, Option<IntTy>),
     Struct(&'t str, String),
@@ -154,6 +155,7 @@ impl<'a> FnWpCtx<'a> {
         match &self.lctx.ret_ty {
             RetTy::Enum(es) => AssignTarget::Enum("result", es.clone()),
             RetTy::Struct(st) => AssignTarget::Struct("result", st.clone()),
+            RetTy::Array(..) => AssignTarget::Array("result"),
             RetTy::Buf(et) => AssignTarget::Buf("result", Some(*et)),
             RetTy::OpaqueBuf(_) => AssignTarget::Buf("result", None),
             RetTy::Scalar(it) => AssignTarget::Scalar("result", Some(*it)),
@@ -168,11 +170,10 @@ impl<'a> FnWpCtx<'a> {
         } else if let Some(st) = self.lctx.var_struct_tys.get(name) {
             AssignTarget::Struct(name, st.clone())
         } else if let Some(&et) = self.lctx.arr_elem_tys.get(name) {
-            if !self.lctx.arr_lens.contains_key(name) {
-                return AssignTarget::Buf(name, Some(et));
-            }
-            AssignTarget::Scalar(name, self.lctx.var_tys.get(name).copied())
-        } else if self.lctx.opaque_buf_vars.contains(name) && !self.lctx.arr_lens.contains_key(name) {
+            if self.lctx.arr_lens.contains_key(name) { AssignTarget::Array(name) } else { AssignTarget::Buf(name, Some(et)) }
+        } else if self.lctx.arr_lens.contains_key(name) {
+            AssignTarget::Array(name)
+        } else if self.lctx.opaque_buf_vars.contains(name) {
             AssignTarget::Buf(name, None)
         } else {
             AssignTarget::Scalar(name, self.lctx.var_tys.get(name).copied())
@@ -390,6 +391,7 @@ impl<'a> FnWpCtx<'a> {
                     AssignTarget::None => None,
                     AssignTarget::Scalar(n, _)
                     | AssignTarget::Struct(n, _)
+                    | AssignTarget::Array(n)
                     | AssignTarget::Enum(n, _)
                     | AssignTarget::Buf(n, _) => {
                         if cf.ret_ty.is_void() { None } else { Some(*n) }
@@ -403,6 +405,7 @@ impl<'a> FnWpCtx<'a> {
                     AssignTarget::None => None,
                     AssignTarget::Scalar(n, _)
                     | AssignTarget::Struct(n, _)
+                    | AssignTarget::Array(n)
                     | AssignTarget::Enum(n, _)
                     | AssignTarget::Buf(n, _) => {
                         if mf.ret_ty.is_void() { None } else { Some(*n) }
@@ -556,6 +559,12 @@ impl<'a> FnWpCtx<'a> {
                     let sub = self.wp_struct_assign(dst, st_name, e, post, &mut obs)?;
                     if obs.is_empty() { Ok(sub) } else { obs.push(sub); Ok(Formula::and_f(obs)) }
                 }
+                AssignTarget::Array(dst) => {
+                    let mut obs = Vec::new();
+                    let sub = self.wp_array_value(dst, e, post, &mut obs)?;
+                    obs.push(sub);
+                    Ok(Formula::and_f(obs))
+                }
                 AssignTarget::Buf(dst, et_opt) => {
                     if let AstExpr::Call { callee, args, .. } = e {
                         let ctor_info: Option<(Option<IntTy>, &'static str)> =
@@ -594,12 +603,6 @@ impl<'a> FnWpCtx<'a> {
                         return Ok(post.subst_slice(dst, &src_arr));
                     }
                     Err(format!("unsupported `Buf` initializer/assignment expression for `{dst}`"))
-                }
-                AssignTarget::Scalar(dst, _) if self.lctx.arr_lens.contains_key(*dst) => {
-                    match self.lctx.resolve_slice_var(e).filter(|a| self.lctx.arr_lens.contains_key(a)) {
-                        Some(src) => Ok(post.subst_slice(dst, &src)),
-                        None => Err(format!("unsupported array value for `{dst}`")),
-                    }
                 }
                 AssignTarget::Scalar(dst, exp) => {
                     let t = self.lctx.lift_term(e)?;
@@ -740,7 +743,8 @@ impl<'a> FnWpCtx<'a> {
                     ResolvedFieldKind::Struct(sub_st) => {
                         self.wp_assign_expr(&AssignTarget::Struct(&fv, sub_st), val, post)
                     }
-                    ResolvedFieldKind::Slice | ResolvedFieldKind::Array => {
+                    ResolvedFieldKind::Array => self.wp_assign_expr(&AssignTarget::Array(&fv), val, post),
+                    ResolvedFieldKind::Slice => {
                         let src_arr = self.lctx.resolve_slice_var(val)
                             .ok_or_else(|| format!("unsupported assignment to buffer/slice/array field `{}.{}`", base, path.join(".")))?;
                         Ok(post.subst_slice(&fv, &src_arr))
@@ -1295,6 +1299,48 @@ impl<'a> FnWpCtx<'a> {
         self.wp_struct_init(&new_dst, st, init, post, obs)
     }
 
+    /// Put the array `init` in `dst`. A literal becomes a new array with the values as known facts.
+    fn wp_array_value(&mut self, dst: &str, init: &AstExpr, post: Formula, obs: &mut Vec<Formula>) -> Result<Formula, String> {
+        let (elems, len) = match init {
+            AstExpr::ArrayLit(es) => (es.iter().collect::<Vec<_>>(), es.len()),
+            AstExpr::ArrayRepeat(v, n) => (vec![v.as_ref()], *n),
+            _ => {
+                let src = self.lctx.resolve_slice_var(init).filter(|a| self.lctx.arr_lens.contains_key(a));
+                return Ok(post.subst_slice(dst, &src.ok_or("unsupported array value")?));
+            }
+        };
+        let name = dst.strip_prefix("__new_").unwrap_or(dst).to_string();
+        let et = *self.lctx.arr_elem_tys.get(&name).ok_or("the elements of an array literal must be integers")?;
+        let mut vals = Vec::with_capacity(elems.len());
+        for e in elems {
+            self.lctx.collect_arith_safety(e, Some(et), obs)?;
+            vals.push(self.lctx.lift_term(e)?);
+        }
+        let fresh = self.fresh_var(&name);
+        self.lctx.arr_lens.insert(fresh.clone(), len);
+        self.arr_bounds.insert(fresh.clone(), et.bounds());
+        self.lctx.arr_elem_tys.insert(fresh.clone(), et);
+        let int = |n: usize| Term::Int(BigInt::from_i128(n as i128));
+        let is = |idx, v| Formula::Cmp(CmpOp::Eq, Term::Select(fresh.clone(), Box::new(idx)), v);
+        let mut facts = vec![Formula::Cmp(CmpOp::Eq, Term::Len(fresh.clone()), int(len))];
+        if let AstExpr::ArrayRepeat(..) = init {
+            let k = self.fresh_var("__fill_k");
+            let body = Box::new(is(Term::Var(k.clone()), vals.remove(0)));
+            facts.push(Formula::Forall { var: k, lo: int(0), hi: int(len), body });
+        } else {
+            // With constants only, each element is between the smallest and the largest one.
+            let nums: Option<Vec<&BigInt>> = vals.iter().map(|v| if let Term::Int(n) = v { Some(n) } else { None }).collect();
+            if let Some((lo, hi)) = nums.and_then(|n| Some(((*n.iter().min()?).clone(), (*n.iter().max()?).clone()))) {
+                let k = self.fresh_var("__elem_k");
+                let v = Term::Select(fresh.clone(), Box::new(Term::Var(k.clone())));
+                let body = Formula::and_f(vec![Formula::Cmp(CmpOp::Ge, v.clone(), Term::Int(lo)), Formula::Cmp(CmpOp::Le, v, Term::Int(hi))]);
+                facts.push(Formula::Forall { var: k, lo: int(0), hi: int(len), body: Box::new(body) });
+            }
+            facts.extend(vals.into_iter().enumerate().map(|(i, v)| is(int(i), v)));
+        }
+        Ok(Formula::Implies(Box::new(Formula::and_f(facts)), Box::new(post.subst_slice(dst, &fresh))))
+    }
+
     fn wp_struct_init(&mut self, target_prefix: &str, st: &str, init: &AstExpr, post: Formula, obs: &mut Vec<Formula>) -> Result<Formula, String> {
         let ps = self.lctx.structs.get(st).ok_or_else(|| format!("unsupported struct `{st}`"))?;
         if let AstExpr::StructLit { name: lit_name, fields } = init {
@@ -1336,11 +1382,7 @@ impl<'a> FnWpCtx<'a> {
                             .ok_or_else(|| format!("buffer/slice field `{st}.{fnm}` initializer must be a variable, field, or `Buf::new()`"))?;
                         sub = sub.subst_slice(&fprefix, &src_arr);
                     }
-                    StructFieldTy::Array(_, _) => {
-                        let src_arr = self.lctx.resolve_slice_var(fe)
-                            .ok_or_else(|| format!("array field `{st}.{fnm}` initializer must be a variable or field"))?;
-                        sub = sub.subst_slice(&fprefix, &src_arr);
-                    }
+                    StructFieldTy::Array(_, _) => sub = self.wp_array_value(&fprefix, fe, sub, obs)?,
                     StructFieldTy::Scalar { ty, .. } => {
                         self.lctx.collect_arith_safety(fe, Some(*ty), obs)?;
                         let vt = self.lctx.lift_term(fe)?;

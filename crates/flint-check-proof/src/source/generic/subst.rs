@@ -182,6 +182,10 @@ pub(super) fn subst_ast_expr(
             }
             AstExpr::StructLit { name: name.clone(), fields: nfs }
         }
+        AstExpr::ArrayLit(es) => AstExpr::ArrayLit(
+            es.iter().map(|x| subst_ast_expr(x, subst, structs, enums)).collect::<Result<_, _>>()?,
+        ),
+        AstExpr::ArrayRepeat(v, n) => AstExpr::ArrayRepeat(Box::new(subst_ast_expr(v, subst, structs, enums)?), *n),
         AstExpr::EnumLit { enum_name, variant, payloads } => {
             let mut nps = Vec::with_capacity(payloads.len());
             for pe in payloads {

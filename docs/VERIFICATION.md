@@ -222,6 +222,7 @@ theorem sorted_all(xs: Slice<u64>)
 | Functions | Functions that call themselves or each other, with `decreases`. Generic functions, for each type that the program uses. The program must use the function one time or more. |
 | Conditions | `forall`, `exists`, `match`, `old`, `=>`, "and", "or", and your own `spec fn`. |
 | Structs as results | A function can return a struct. Its contract can use each field, for example `ensures result.lo <= result.hi`. |
+| Arrays as values | `let t: [3]u8 = [1, 2, 3]`, `[0; 64]`, and a function that returns an array. The elements are integers. Write the type of the array. |
 | Comparisons as values | A comparison can be a `bool` value, for example `result == (x > 3)` or `let big = x > 3`. |
 | Effects | `Alloc`, for example to `push` to a buffer. |
 | Names | Each name that does not contain `__`. The prover uses names with `__` for fields and old values. A parameter of a verified function cannot have the name `result`. |
@@ -259,9 +260,8 @@ The compiler rejects a proof that uses one of these. It does not ignore them.
 | `f32`, `f64` and `str` | Use integers, and `Slice<u8>` for text. |
 | `?`, `defer` and `while let` | Use `match` and `while`. |
 | `Buf<T>::zeros` | Use `Buf<T>::new` and `push`. Or let the caller make the buffer, and use it as `inout`. |
-| Array literals, such as `[1, 2, 3]` | Use an array as a parameter. |
+| A `const` that is an array | Put the array in the function: `let t: [3]u8 = [1, 2, 3]`. |
 | An `enum` that contains a struct or a different `enum` | Return the numbers in `inout` parameters. |
-| A condition about the field of a struct that the function returns | Change the struct as an `inout` parameter. |
 | Input and output, such as `Fs`, and function values | Do this work in the caller. |
 
 A proof knows the value of a `const` that is an integer or a `bool`. You can use its name or its number:

@@ -316,12 +316,21 @@ pub(super) enum RetTy {
     Scalar(IntTy),
     Enum(EnumSchema),
     Struct(String),
+    Array(usize, IntTy),
     Buf(IntTy),
     OpaqueBuf(String),
     TypeParam(String),
 }
 
 impl RetTy {
+    /// The leaves of a returned struct or array. An array is one leaf with an empty path.
+    pub(super) fn leaves(&self, structs: &BTreeMap<String, ParsedStruct>) -> Option<Vec<(Vec<String>, LeafFieldKind)>> {
+        match self {
+            Self::Struct(st) => flatten_struct_fields(st, structs),
+            Self::Array(n, et) => Some(vec![(Vec::new(), LeafFieldKind::Array(*n, *et))]),
+            _ => None,
+        }
+    }
     pub(super) fn as_struct(&self) -> Option<&str> {
         match self { Self::Struct(st) => Some(st), _ => None }
     }
@@ -621,6 +630,8 @@ pub(super) enum AstExpr {
     MethodCall { recv: Box<AstExpr>, method: String, args: Vec<AstArg> },
     StructLit { name: String, fields: Vec<(String, AstExpr)> },
     EnumLit { enum_name: String, variant: String, payloads: Vec<AstExpr> },
+    ArrayLit(Vec<AstExpr>),
+    ArrayRepeat(Box<AstExpr>, usize),
     Match { scrutinee: Box<AstExpr>, arms: Vec<AstMatchArm> },
     If { cond: Box<AstExpr>, then_b: AstBlock, else_b: Option<AstBlock> },
     IfLet { pat: AstPat, scrutinee: Box<AstExpr>, then_b: AstBlock, else_b: Option<AstBlock> },
@@ -728,7 +739,8 @@ pub(super) fn expr_contains_old(e: &AstExpr) -> bool {
         AstExpr::Call { callee, args, .. } => callee == "old" || args.iter().any(|a| expr_contains_old(&a.expr)),
         AstExpr::MethodCall { recv, args, .. } => expr_contains_old(recv) || args.iter().any(|a| expr_contains_old(&a.expr)),
         AstExpr::StructLit { fields, .. } => fields.iter().any(|(_, fe)| expr_contains_old(fe)),
-        AstExpr::EnumLit { payloads, .. } => payloads.iter().any(expr_contains_old),
+        AstExpr::EnumLit { payloads, .. } | AstExpr::ArrayLit(payloads) => payloads.iter().any(expr_contains_old),
+        AstExpr::ArrayRepeat(v, _) => expr_contains_old(v),
         AstExpr::Match { scrutinee, arms } => {
             expr_contains_old(scrutinee)
                 || arms.iter().any(|a| a.guard.as_ref().is_some_and(expr_contains_old) || expr_contains_old(&a.body))

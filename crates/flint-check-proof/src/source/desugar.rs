@@ -127,6 +127,8 @@ impl AlphaRenamer {
                 name: name.clone(),
                 fields: fields.iter().map(|(fnm, fe)| (fnm.clone(), self.rename_expr(fe))).collect(),
             },
+            AstExpr::ArrayLit(es) => AstExpr::ArrayLit(es.iter().map(|x| self.rename_expr(x)).collect()),
+            AstExpr::ArrayRepeat(v, n) => AstExpr::ArrayRepeat(Box::new(self.rename_expr(v)), *n),
             AstExpr::EnumLit { enum_name, variant, payloads } => AstExpr::EnumLit {
                 enum_name: enum_name.clone(),
                 variant: variant.clone(),
@@ -203,6 +205,7 @@ pub(super) fn desugar_nested_pure_calls(
                 RetTy::Scalar(it) => { let (lo, hi) = it.bounds(); Some(ParamKind::Scalar { ty: *it, lo, hi }) }
                 RetTy::Enum(es) => Some(ParamKind::Enum(es.clone())),
                 RetTy::Struct(st) => Some(ParamKind::Struct(st.clone())),
+                RetTy::Array(n, et) => Some(ParamKind::Array(*n, *et)),
                 RetTy::TypeParam(tp) => Some(ParamKind::TypeParam(tp.clone())),
                 RetTy::Buf(_) | RetTy::OpaqueBuf(_) | RetTy::Void => None,
             }
@@ -226,6 +229,7 @@ pub(super) fn desugar_nested_pure_calls(
                 RetTy::Scalar(it) => { let (lo, hi) = it.bounds(); Some(ParamKind::Scalar { ty: *it, lo, hi }) }
                 RetTy::Enum(es) => Some(ParamKind::Enum(es.clone())),
                 RetTy::Struct(st) => Some(ParamKind::Struct(st.clone())),
+                RetTy::Array(n, et) => Some(ParamKind::Array(*n, *et)),
                 RetTy::TypeParam(tp) => Some(ParamKind::TypeParam(tp.clone())),
                 RetTy::Buf(_) | RetTy::OpaqueBuf(_) | RetTy::Void => None,
             }
@@ -238,6 +242,8 @@ pub(super) fn desugar_nested_pure_calls(
                 AstExpr::Not(x) | AstExpr::Neg(x) | AstExpr::Cast(x, _) | AstExpr::Field(x, _) => self.contains_hoistable(x),
                 AstExpr::Index(b, i) => self.contains_hoistable(b) || self.contains_hoistable(i),
                 AstExpr::StructLit { fields, .. } => fields.iter().any(|(_, fe)| self.contains_hoistable(fe)),
+                AstExpr::ArrayLit(es) => es.iter().any(|x| self.contains_hoistable(x)),
+                AstExpr::ArrayRepeat(v, _) => self.contains_hoistable(v),
                 _ => false,
             }
         }
@@ -284,6 +290,8 @@ pub(super) fn desugar_nested_pure_calls(
                     name: name.clone(),
                     fields: fields.iter().map(|(fnm, fe)| (fnm.clone(), self.hoist_subexpr(fe, prefix))).collect(),
                 },
+                AstExpr::ArrayLit(es) => AstExpr::ArrayLit(es.iter().map(|x| self.hoist_subexpr(x, prefix)).collect()),
+                AstExpr::ArrayRepeat(v, n) => AstExpr::ArrayRepeat(Box::new(self.hoist_subexpr(v, prefix)), *n),
                 AstExpr::EnumLit { enum_name, variant, payloads } => AstExpr::EnumLit {
                     enum_name: enum_name.clone(),
                     variant: variant.clone(),

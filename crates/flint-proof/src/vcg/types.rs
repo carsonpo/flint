@@ -1062,6 +1062,21 @@ pub(super) fn struct_ret_name<'t>(
     }
 }
 
+/// The leaves of a returned struct or array. An array is one leaf with an empty path.
+pub(super) fn ret_leaves(
+    ret_ty: &TypeExpr,
+    structs: &BTreeMap<String, &StructDecl>,
+) -> Option<Vec<(Vec<String>, LeafFieldKind)>> {
+    match ret_ty {
+        TypeExpr::Named(st) => flatten_struct_fields(st, structs),
+        TypeExpr::Array(elem, len) => {
+            let (elem_ty, elem_bounds) = (IntType::from_type_expr(elem)?, elem_type_bounds(elem)?);
+            Some(vec![(Vec::new(), LeafFieldKind::Array { len: *len, elem_ty, elem_bounds })])
+        }
+        _ => None,
+    }
+}
+
 /// The struct type of `let name: ty = init`, if it has one. `vars` has the structs that are known.
 pub(super) fn let_struct_ty(
     ty: &Option<TypeExpr>,
@@ -1136,8 +1151,9 @@ pub(super) fn validate_verified_return_type(
         }
         TypeExpr::Refined { base, .. } => validate_scalar_int_name(base),
         TypeExpr::Buf(elem) => validate_scalar_int_type(elem, type_params),
+        TypeExpr::Array(elem, _) => validate_scalar_int_type(elem, &[]),
         other => Err(format!(
-            "unsupported return type `{}` in verified code (allowed: void, scalar integers/bool, scalar-payload enums, structs, `Buf<T>`, or type parameter)",
+            "unsupported return type `{}` in verified code (allowed: void, scalar integers/bool, scalar-payload enums, structs, `Buf<T>`, `[N]T`, or type parameter)",
             format_type_expr(other)
         )),
     }
@@ -1389,8 +1405,8 @@ pub(crate) fn summarize_fn_contracts(
     if let Some(es) = resolve_enum_schema(&f.ret_ty, enums) {
         ctx.register_enum_slot_tys("result", &es);
         ctx.fn_ret_enum_ty = Some(es);
-    } else if let Some(st) = struct_ret_name(&f.ret_ty, structs) {
-        ctx.register_local_struct("result", st);
+    } else if ret_leaves(&f.ret_ty, structs).is_some() {
+        ctx.register_ret_leaves("result", &f.ret_ty);
     } else if let TypeExpr::Buf(elem) = &f.ret_ty {
         if let Some(et) = IntType::from_type_expr(elem) {
             ctx.fn_ret_buf_elem_ty = Some(et);

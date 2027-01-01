@@ -1,6 +1,6 @@
 use super::types::{
     IntType, ResolvedFieldKind, extract_field_path, let_struct_ty, resolve_enum_schema,
-    resolve_field_path_type, struct_ret_name,
+    resolve_field_path_type, ret_leaves,
 };
 use flint_core::Span;
 use flint_syntax::*;
@@ -343,6 +343,10 @@ pub(super) fn alpha_rename_fn_body(blk: &Block, params: &[Param]) -> Block {
                     type_args: type_args.clone(),
                     fields: fields.iter().map(|(fnm, fe)| (fnm.clone(), self.rename_expr_mut(fe))).collect(),
                 },
+                ExprKind::ArrayLit(es) => ExprKind::ArrayLit(es.iter().map(|x| self.rename_expr_mut(x)).collect()),
+                ExprKind::ArrayRepeat { val, len } => {
+                    ExprKind::ArrayRepeat { val: Box::new(self.rename_expr_mut(val)), len: *len }
+                }
                 ExprKind::Block(inner) => ExprKind::Block(self.rename_block(inner)),
                 other => other.clone(),
             };
@@ -403,7 +407,7 @@ pub(super) fn desugar_nested_pure_calls(
             }
             if IntType::from_type_expr(&cf.ret_ty).is_some()
                 || resolve_enum_schema(&cf.ret_ty, self.enums).is_some()
-                || struct_ret_name(&cf.ret_ty, self.structs).is_some()
+                || ret_leaves(&cf.ret_ty, self.structs).is_some()
             {
                 Some(Some(cf.ret_ty.clone()))
             } else if matches!(&cf.ret_ty, TypeExpr::Named(n) if cf.type_params.iter().any(|tp| tp == n)) {
@@ -438,7 +442,7 @@ pub(super) fn desugar_nested_pure_calls(
             }
             if IntType::from_type_expr(&mf.ret_ty).is_some()
                 || resolve_enum_schema(&mf.ret_ty, self.enums).is_some()
-                || struct_ret_name(&mf.ret_ty, self.structs).is_some()
+                || ret_leaves(&mf.ret_ty, self.structs).is_some()
             {
                 Some(mf.ret_ty.clone())
             } else {
@@ -471,6 +475,8 @@ pub(super) fn desugar_nested_pure_calls(
                 ExprKind::StructLit { fields, .. } => {
                     fields.iter().any(|(_, fe)| self.contains_hoistable_pure_call(fe))
                 }
+                ExprKind::ArrayLit(es) => es.iter().any(|x| self.contains_hoistable_pure_call(x)),
+                ExprKind::ArrayRepeat { val, .. } => self.contains_hoistable_pure_call(val),
                 _ => false,
             }
         }
@@ -623,6 +629,14 @@ pub(super) fn desugar_nested_pure_calls(
                         span: expr.span,
                     }
                 }
+                ExprKind::ArrayLit(es) => Expr {
+                    kind: ExprKind::ArrayLit(es.iter().map(|x| self.hoist_subexpr(x, prefix)).collect()),
+                    span: expr.span,
+                },
+                ExprKind::ArrayRepeat { val, len } => Expr {
+                    kind: ExprKind::ArrayRepeat { val: Box::new(self.hoist_subexpr(val, prefix)), len: *len },
+                    span: expr.span,
+                },
                 _ => expr.clone(),
             }
         }

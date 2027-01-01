@@ -196,7 +196,8 @@ pub(super) fn monomorphize_and_bind_generics(src: &str, parsed: &mut ParsedSourc
             AstExpr::StructLit { fields, .. } => {
                 for (_, fe) in fields { collect_ast_callees_expr(fe, out); }
             }
-            AstExpr::EnumLit { payloads, .. } => {
+            AstExpr::ArrayRepeat(v, _) => collect_ast_callees_expr(v, out),
+            AstExpr::EnumLit { payloads, .. } | AstExpr::ArrayLit(payloads) => {
                 for p in payloads { collect_ast_callees_expr(p, out); }
             }
             AstExpr::Match { scrutinee, arms } => {
