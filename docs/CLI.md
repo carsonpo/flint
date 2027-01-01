@@ -47,14 +47,28 @@ flint build file.fl -o program
 | `-o <path>` | Set the output file. |
 | `--target arm64` | Build for macOS on Apple silicon. |
 | `--target x86_64-linux` | Build for Linux on x86-64. |
+| `--target arm64-linux` | Build a program for Linux on ARM64. |
+| `--target x86_64-windows`, `windows` | Build for [Windows](#windows) on x86-64. |
+| `--gui` | Make a Windows program that opens no console. |
 | `--target wasm32` | Build for WebAssembly. |
 | `--simd sse2`, `avx2`, `avx512`, `auto` | Set the [vector width](SIMD.md#set-the-width) on x86-64. |
 | `--no-glue` | Write only the `.wasm` file. |
+| `--stack-size <bytes>` | Set the [stack size](JS.md#set-the-stack-size) of a WebAssembly module. The default is 65536. |
 | `-O0`, `-O1` | Turn the optimizer off or on. The default is `-O1`. |
 | `-Os`, `-Oz` | Make a [smaller WebAssembly file](JS.md#make-the-file-smaller). |
 | `--timings` | Print the time of each phase. |
 
 If you do not set `--target`, the compiler builds for your computer.
+
+### Windows
+
+```bash
+flint build file.fl --target x86_64-windows -o program.exe
+```
+
+The compiler writes the `.exe` file itself, on each system, without a linker. The program runs on Windows 10 and later, and needs only the libraries that are part of Windows. `--emit` can only be `exe` or `header`.
+
+A program has a console if you do not use `--gui`. With `--gui`, Windows starts it without one, and its output goes nowhere unless the other program gives it a pipe.
 
 ### The cache
 
@@ -80,6 +94,28 @@ flint test file.fl --list
 | `--filter <text>`, `-f <text>` | Run only tests whose name contains `<text>`. Repeat this flag to match more than one pattern. |
 | `--jobs <N>`, `-j <N>` | Run up to `N` tests at the same time in separate processes, with ordered, non-interleaved output. |
 | `--list` | Print the names of matching tests without compiling or running them. |
+
+### Linux programs on other systems
+
+On Linux, `flint test` starts each test directly if the target has the processor of the computer. If not, it starts a Docker container with the image `debian:bookworm-slim` for each test.
+
+### Windows programs on other systems
+
+On Windows, `flint test --target x86_64-windows` starts each test directly. On other systems, one of these programs must do it:
+
+- `FLINT_WINDOWS_RUNNER` is a command. Flint adds the program and the number of the test to it. For example, with `FLINT_WINDOWS_RUNNER=wine`, Flint runs `wine test.exe 0`.
+- If there is no such command, Flint starts one Docker container for all tests. `FLINT_WINE_IMAGE` is the name of the image, and `flint-wine-test` is the default.
+
+This makes the image:
+
+```dockerfile
+FROM --platform=linux/amd64 debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends wine64 wine ca-certificates
+ENV WINEDEBUG=-all WINEPREFIX=/wp
+RUN (wineboot -i || true) && (wineserver -w || true)
+```
+
+On Apple silicon, the emulator sometimes stops a program before it starts, with the text `x86_avx_state_ptr`. Flint then starts that test again.
 
 ## fmt
 

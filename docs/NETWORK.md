@@ -1,6 +1,6 @@
 # Network
 
-These modules work on macOS and Linux. They do not work on WebAssembly.
+These modules work on macOS, Linux and Windows. They do not work on WebAssembly.
 
 | Module | Use |
 |---|---|

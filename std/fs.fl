@@ -1,11 +1,24 @@
 // std/fs.fl — Full POSIX Filesystem, Linear `File`, and Pure Path Helpers (`0` Unsafe, `0` @trusted).
-// Works identically on macOS ARM64 and Linux x86-64 using `@cfg(macos)` / `@cfg(linux)` and `Os.is_macos()`.
+// Works identically on macOS and Linux using `@cfg(macos)` / `@cfg(linux)` and `Os.is_macos()`.
+// The functions at the end do on Windows what POSIX does elsewhere. An `Err` has the `errno` value
+// on macOS and Linux, and the value of `GetLastError` on Windows.
 
 use "std/string.fl"
+@cfg(windows)
+use "std/windows/base.fl"
 
 pub const SEEK_SET: i32 = 0
 pub const SEEK_CUR: i32 = 1
 pub const SEEK_END: i32 = 2
+
+@cfg("!windows")
+const FS_EINVAL: i32 = 22
+@cfg(windows)
+const FS_EINVAL: i32 = 87  // ERROR_INVALID_PARAMETER
+@cfg("!windows")
+const FS_EIO: i32 = 5
+@cfg(windows)
+const FS_EIO: i32 = 29  // ERROR_WRITE_FAULT
 
 // ---- Platform-specific POSIX C bindings ----
 
@@ -17,74 +30,97 @@ extern "C" fn fs_posix_errno_ptr() -> u64 with { Fs }
 @link_name("__errno_location")
 extern "C" fn fs_posix_errno_ptr() -> u64 with { Fs }
 
+@cfg("!windows")
 @link_name("open")
 extern "C" fn fs_posix_open2(path: u64, flags: i32) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("creat")
 extern "C" fn fs_posix_creat(path: u64, mode: u32) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("fopen")
 extern "C" fn fs_posix_fopen(path: u64, mode: u64) -> u64 with { Fs }
 
+@cfg("!windows")
 @link_name("fileno")
 extern "C" fn fs_posix_fileno(fp: u64) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("dup")
 extern "C" fn fs_posix_dup(fd: i32) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("fclose")
 extern "C" fn fs_posix_fclose(fp: u64) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("close")
 extern "C" fn fs_posix_close(fd: i32) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("read")
 extern "C" fn fs_posix_read(fd: i32, buf: u64, count: usize) -> i64 with { Fs }
 
+@cfg("!windows")
 @link_name("write")
 extern "C" fn fs_posix_write(fd: i32, buf: u64, count: usize) -> i64 with { Fs }
 
+@cfg("!windows")
 @link_name("pread")
 extern "C" fn fs_posix_pread(fd: i32, buf: u64, count: usize, offset: i64) -> i64 with { Fs }
 
+@cfg("!windows")
 @link_name("lseek")
 extern "C" fn fs_posix_lseek(fd: i32, offset: i64, whence: i32) -> i64 with { Fs }
 
+@cfg("!windows")
 @link_name("fsync")
 extern "C" fn fs_posix_fsync(fd: i32) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("stat")
 extern "C" fn fs_posix_stat(path: u64, st: u64) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("lstat")
 extern "C" fn fs_posix_lstat(path: u64, st: u64) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("mkdir")
 extern "C" fn fs_posix_mkdir(path: u64, mode: u32) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("unlink")
 extern "C" fn fs_posix_unlink(path: u64) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("rmdir")
 extern "C" fn fs_posix_rmdir(path: u64) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("rename")
 extern "C" fn fs_posix_rename(old_path: u64, new_path: u64) -> i32 with { Fs }
 
+@cfg("!windows")
 @link_name("realpath")
 extern "C" fn fs_posix_realpath(path: u64, resolved: u64) -> u64 with { Fs }
 
+@cfg("!windows")
 @link_name("opendir")
 extern "C" fn fs_posix_opendir(path: u64) -> u64 with { Fs }
 
+@cfg("!windows")
 @link_name("readdir")
 extern "C" fn fs_posix_readdir(dirp: u64) -> u64 with { Fs }
 
+@cfg("!windows")
 @link_name("closedir")
 extern "C" fn fs_posix_closedir(dirp: u64) -> i32 with { Fs }
 
 // ---- Internal helpers ----
 
+@cfg("!windows")
 fn fs_last_errno() -> i32 with { Fs, Ffi } {
   let p = fs_posix_errno_ptr()
   if p == 0 {
@@ -98,7 +134,7 @@ fn fs_make_cstr(s: Slice<u8>) -> Result<Buf<u8>, i32> with { Alloc } {
   for i in 0..s.len {
     if s[i] == 0 {
       out.free()
-      return Err(22 as i32)  // EINVAL: embedded NUL byte
+      return Err(FS_EINVAL)  // EINVAL: embedded NUL byte
     }
     out.push(s[i])
   }
@@ -152,10 +188,10 @@ fn fs_stat_mode(st: Slice<u8>) -> u32 {
     }
     return 0
   }
-  // Linux x86-64 struct stat: st_mode is u32 at offset 24
-  let i24: usize = 24
-  if i24 + 4 <= st.len {
-    return st.load_u32_le(i24)
+  // Linux struct stat (and `win_fill_stat`): st_mode is u32, at offset 24 on x86-64 and 16 on ARM64
+  let at: usize = if Target.is_x86_64() { 24 } else { 16 }
+  if at <= st.len && at + 4 <= st.len {
+    return st.load_u32_le(at)
   }
   0
 }
@@ -169,7 +205,7 @@ fn fs_stat_size(st: Slice<u8>) -> u64 {
     }
     return 0
   }
-  // Linux x86-64 struct stat: st_size is i64 at offset 48
+  // Linux struct stat: st_size is i64 at offset 48
   let i48: usize = 48
   if i48 + 8 <= st.len {
     return st.load_u64_le(i48)
@@ -189,7 +225,7 @@ fn fs_stat_mtime_ns(st: Slice<u8>) -> u64 {
     }
     return 0
   }
-  // Linux x86-64 struct stat: st_mtim.tv_sec @ 88, tv_nsec @ 96
+  // Linux struct stat: st_mtim.tv_sec @ 88, tv_nsec @ 96
   let i88: usize = 88
   let i96: usize = 96
   if i88 + 8 <= st.len && i96 + 8 <= st.len {
@@ -228,6 +264,7 @@ impl File {
     Ok(File { fd: fd })
   }
 
+  @cfg("!windows")
   pub fn open_append(path: Slice<u8>) -> Result<File, i32> with { Fs, Ffi, Alloc } {
     let cpath = fs_make_cstr(path)?
     defer { cpath.free() }
@@ -306,7 +343,7 @@ impl File {
       let rem = data[off..data.len]
       let n = self.write(rem)?
       if n == 0 {
-        return Err(5 as i32)  // EIO: zero-byte write
+        return Err(FS_EIO)  // EIO: zero-byte write
       }
       off = off + n
     }
@@ -487,6 +524,7 @@ pub fn mkdir(path: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
   Ok(true)
 }
 
+@cfg("!windows")
 pub fn mkdir_all(path: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
   if path.len == 0 {
     return Err(2 as i32)  // ENOENT
@@ -552,6 +590,7 @@ pub fn rename(from: Slice<u8>, to: Slice<u8>) -> Result<bool, i32> with { Fs, Ff
   Ok(true)
 }
 
+@cfg("!windows")
 pub fn canonicalize(path: Slice<u8>) -> Result<StrBuf, i32> with { Fs, Ffi, Alloc } {
   let cpath = fs_make_cstr(path)?
   defer { cpath.free() }
@@ -707,10 +746,12 @@ pub fn remove_dir_all(path: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Allo
 
 // ---- Pure Path Helpers (`0` effects except `Alloc` on `path_join`) ----
 
+@cfg("!windows")
 pub fn path_is_abs(p: Slice<u8>) -> bool {
   p.len > 0 && p[0] == b'/'
 }
 
+@cfg("!windows")
 pub fn path_join(a: Slice<u8>, b: Slice<u8>) -> StrBuf with { Alloc } {
   if path_is_abs(b) {
     return StrBuf::from_slice(b)
@@ -743,6 +784,7 @@ pub fn path_join(a: Slice<u8>, b: Slice<u8>) -> StrBuf with { Alloc } {
   out
 }
 
+@cfg("!windows")
 pub fn path_parent(p: Slice<u8>) -> Slice<u8> {
   if p.len == 0 {
     return ""
@@ -787,6 +829,7 @@ pub fn path_parent(p: Slice<u8>) -> Slice<u8> {
   ""
 }
 
+@cfg("!windows")
 pub fn path_file_name(p: Slice<u8>) -> Slice<u8> {
   if p.len == 0 {
     return ""
@@ -840,6 +883,7 @@ pub fn path_extension(p: Slice<u8>) -> Slice<u8> {
   ""
 }
 
+@cfg("!windows")
 pub fn path_strip_prefix(p: Slice<u8>, prefix: Slice<u8>) -> Option<Slice<u8>> {
   if prefix.len == 0 {
     return Some(p)
@@ -882,4 +926,645 @@ pub fn path_strip_prefix(p: Slice<u8>, prefix: Slice<u8>) -> Option<Slice<u8>> {
     }
   }
   None
+}
+
+// ---- Windows ----
+
+// Each function has the name, arguments and result of the POSIX function that this file uses on other
+// systems, and leaves its error code in `GetLastError`. A file descriptor is a handle (see `win_handle`).
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("CreateFileW")
+extern "C" fn win_create_file(
+  path: u64,
+  access: u32,
+  share: u32,
+  security: u64,
+  how: u32,
+  flags: u32,
+  template: u64,
+) -> u64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("SetEndOfFile")
+extern "C" fn win_truncate(h: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("FlushFileBuffers")
+extern "C" fn win_flush(h: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("SetFilePointerEx")
+extern "C" fn win_seek(h: u64, distance: i64, new_at: u64, from: u32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetFileInformationByHandle")
+extern "C" fn win_file_info(h: u64, out: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetFileAttributesExW")
+extern "C" fn win_attributes_ex(path: u64, level: u32, out: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetFileAttributesW")
+extern "C" fn win_attributes(path: u64) -> u32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("SetFileAttributesW")
+extern "C" fn win_set_attributes(path: u64, attributes: u32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("FindFirstFileExW")
+extern "C" fn win_find_first(
+  path: u64,
+  level: u32,
+  out: u64,
+  op: u32,
+  filter: u64,
+  flags: u32,
+) -> u64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("FindNextFileW")
+extern "C" fn win_find_next(h: u64, out: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("FindClose")
+extern "C" fn win_find_close(h: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("CreateDirectoryW")
+extern "C" fn win_create_directory(path: u64, security: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("RemoveDirectoryW")
+extern "C" fn win_remove_directory(path: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("DeleteFileW")
+extern "C" fn win_delete_file(path: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("MoveFileExW")
+extern "C" fn win_move_file(old_path: u64, new_path: u64, flags: u32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("SetFileInformationByHandle")
+extern "C" fn win_set_file_info(h: u64, class: u32, info: u64, bytes: u32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetFinalPathNameByHandleW")
+extern "C" fn win_final_path(h: u64, out: u64, units: u32, flags: u32) -> u32 with { Ffi }
+
+@cfg(windows)
+@link_name("calloc")
+extern "C" fn win_calloc(n: usize, bytes: usize) -> u64 with { Ffi }
+
+@cfg(windows)
+@link_name("free")
+extern "C" fn win_free(p: u64) with { Ffi }
+
+@cfg(windows)
+const WIN_NO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Others may read, write, rename and delete a file that is open, as on POSIX systems.
+@cfg(windows)
+const WIN_SHARE_ALL: u32 = 7
+@cfg(windows)
+const WIN_OPEN_EXISTING: u32 = 3
+@cfg(windows)
+const WIN_OPEN_ALWAYS: u32 = 4
+/// FILE_FLAG_BACKUP_SEMANTICS: without it, a directory cannot be opened.
+@cfg(windows)
+const WIN_ALSO_DIRECTORIES: u32 = 0x0200_0000
+/// FILE_FLAG_OPEN_REPARSE_POINT: open a link and not its target.
+@cfg(windows)
+const WIN_NO_FOLLOW: u32 = 0x0020_0000
+@cfg(windows)
+const WIN_ACCESS_DENIED: u32 = 5
+@cfg(windows)
+const WIN_IS_READONLY: u32 = 0x01
+@cfg(windows)
+const WIN_IS_DIRECTORY: u32 = 0x10
+@cfg(windows)
+const WIN_IS_REPARSE: u32 = 0x400
+/// 100 ns units from 1601, where Windows counts from, to 1970.
+@cfg(windows)
+const WIN_EPOCH: u64 = 116444736000000000
+
+@cfg(windows)
+fn fs_last_errno() -> i32 with { Fs, Ffi } {
+  win_get_error() as i32
+}
+
+@cfg(windows)
+fn win_open(path: u64, access: u32, how: u32, flags: u32) -> i32 with { Fs } {
+  provide { Ffi, Alloc } {
+    let w = win_path(path)
+    let h = win_create_file(Ffi.buf_ptr(w), access, WIN_SHARE_ALL, 0, how, flags, 0)
+    let err = win_get_error()
+    w.free()
+    if h == WIN_NO_HANDLE { return win_result(false, err) }
+    return h as i32
+  }
+}
+
+@cfg(windows)
+fn fs_posix_open2(path: u64, _flags: i32) -> i32 with { Fs } {
+  win_open(path, 0x8000_0000, WIN_OPEN_EXISTING, 0)  // GENERIC_READ
+}
+
+@cfg(windows)
+fn fs_posix_creat(path: u64, _mode: u32) -> i32 with { Fs } {
+  // CREATE_ALWAYS would refuse a hidden file, so open the file and then empty it.
+  let fd = win_open(path, 0x4000_0000, WIN_OPEN_ALWAYS, 0)  // GENERIC_WRITE
+  if fd >= 0 {
+    provide { Ffi } {
+      // This fails for devices such as `NUL`, which have no length.
+      let _ = win_truncate(win_handle(fd))
+    }
+  }
+  fd
+}
+
+/// Open for writes at the end. Without FILE_WRITE_DATA, each write goes to the end by itself.
+@cfg(windows)
+fn win_open_append(path: u64) -> i32 with { Fs } {
+  // FILE_GENERIC_WRITE without FILE_WRITE_DATA
+  win_open(path, 0x0012_0114, WIN_OPEN_ALWAYS, 0)
+}
+
+@cfg(windows)
+fn fs_posix_close(fd: i32) -> i32 with { Fs } {
+  provide { Ffi } {
+    return if win_close_handle(win_handle(fd)) != 0 { 0 } else { -1 }
+  }
+}
+
+@cfg(windows)
+fn fs_posix_read(fd: i32, buf: u64, count: usize) -> i64 with { Fs } {
+  provide { Ffi } { return win_read(fd, buf, count, 0) }
+}
+
+@cfg(windows)
+fn fs_posix_write(fd: i32, buf: u64, count: usize) -> i64 with { Fs } {
+  provide { Ffi } { return win_write_fd(fd, buf, count) }
+}
+
+@cfg(windows)
+fn fs_posix_lseek(fd: i32, offset: i64, whence: i32) -> i64 with { Fs } {
+  provide { Ffi } {
+    let mut at: [1]u64 = [0; 1]
+    if win_seek(win_handle(fd), offset, Ffi.slice_ptr(at[0..1]), whence as u32) == 0 { return -1 }
+    return at[0] as i64
+  }
+}
+
+@cfg(windows)
+impl File {
+  pub fn open_append(path: Slice<u8>) -> Result<File, i32> with { Fs, Ffi, Alloc } {
+    let cpath = fs_make_cstr(path)?
+    defer { cpath.free() }
+    let fd = win_open_append(Ffi.buf_ptr(cpath))
+    if fd < 0 { return Err(fs_last_errno()) }
+    Ok(File { fd: fd })
+  }
+}
+
+/// Windows moves the position of the file also for a read at an offset, so put it back.
+@cfg(windows)
+fn fs_posix_pread(fd: i32, buf: u64, count: usize, offset: i64) -> i64 with { Fs } {
+  let before = fs_posix_lseek(fd, 0, 1)
+  if before < 0 { return -1 }
+  provide { Ffi } {
+    // OVERLAPPED: two status words, the offset, an event
+    let mut over: [4]u64 = [0, 0, offset as u64, 0]
+    let n = win_read(fd, buf, count, Ffi.slice_ptr(over[0..4]))
+    let err = win_get_error()
+    let _ = fs_posix_lseek(fd, before, 0)
+    win_set_error(err)
+    return n
+  }
+}
+
+@cfg(windows)
+fn fs_posix_fsync(fd: i32) -> i32 with { Fs } {
+  provide { Ffi } { return if win_flush(win_handle(fd)) != 0 { 0 } else { -1 } }
+}
+
+/// Fill `st` as Linux does on x86-64, where `std/fs.fl` reads it: the mode, the size and the time.
+@cfg(windows)
+fn win_fill_stat(st: u64, mode: u32, size: u64, time: u64) with { Ffi } {
+  let since = if time > WIN_EPOCH { time - WIN_EPOCH } else { 0 }
+  Ffi.write_u32(st + 24, mode)
+  Ffi.write_u64(st + 48, size)
+  Ffi.write_u64(st + 88, since / 10000000)
+  Ffi.write_u64(st + 96, (since % 10000000) * 100)
+}
+
+@cfg(windows)
+fn win_mode(attributes: u32) -> u32 {
+  if (attributes & WIN_IS_DIRECTORY) != 0 { 0x4000 } else { 0x8000 }
+}
+
+/// A symbolic link or a junction. Other reparse points, such as files that OneDrive keeps, act as
+/// normal files.
+@cfg(windows)
+fn win_is_link(w: Buf<u16>) -> bool with { Ffi, Alloc } {
+  let data = BufU64::zeros(74)  // WIN32_FIND_DATAW has 592 bytes
+  defer { data.free() }
+  let h = win_find_first(Ffi.buf_ptr(w), 1, Ffi.buf_ptr(data), 0, 0, 0)
+  if h == WIN_NO_HANDLE { return false }
+  let _ = win_find_close(h)
+  let tag = Ffi.read_u32(Ffi.buf_ptr(data) + 36)
+  tag == 0xA000_000C || tag == 0xA000_0003
+}
+
+@cfg(windows)
+fn win_stat(path: u64, st: u64, follow: bool) -> i32 with { Fs } {
+  provide { Ffi, Alloc } {
+    let w = win_path(path)
+    defer { w.free() }
+    // WIN32_FILE_ATTRIBUTE_DATA: attributes, three times, the size with the high half first
+    let mut info: [5]u64 = [0; 5]
+    let p = Ffi.slice_ptr(info[0..5])
+    if win_attributes_ex(Ffi.buf_ptr(w), 0, p) == 0 {
+      let err = win_get_error()
+      // ERROR_SHARING_VIOLATION: a system file that nobody else may open still has an entry.
+      if err != 32 { return win_result(false, err) }
+      let data = BufU64::zeros(74)
+      defer { data.free() }
+      let h = win_find_first(Ffi.buf_ptr(w), 1, Ffi.buf_ptr(data), 0, 0, 0)
+      if h == WIN_NO_HANDLE { return win_result(false, err) }
+      let _ = win_find_close(h)
+      let d = Ffi.buf_ptr(data)
+      let size = ((Ffi.read_u32(d + 28) as u64) << 32) | (Ffi.read_u32(d + 32) as u64)
+      win_fill_stat(st, win_mode(Ffi.read_u32(d)), size, win_time_at(d + 20))
+      return 0
+    }
+    let attributes = Ffi.read_u32(p)
+    if (attributes & WIN_IS_REPARSE) != 0 {
+      if !follow {
+        if win_is_link(w) {
+          win_fill_stat(st, 0xA000, 0, win_time_at(p + 20))
+          return 0
+        }
+      } else {
+        // FILE_READ_ATTRIBUTES
+        let h = win_create_file(
+          Ffi.buf_ptr(w), 0x80, WIN_SHARE_ALL, 0, WIN_OPEN_EXISTING, WIN_ALSO_DIRECTORIES, 0
+        )
+        if h == WIN_NO_HANDLE { return -1 }
+        // BY_HANDLE_FILE_INFORMATION: attributes, three times, the serial number, the size
+        let mut target: [7]u64 = [0; 7]
+        let t = Ffi.slice_ptr(target[0..7])
+        let ok = win_file_info(h, t)
+        let err = win_get_error()
+        let _ = win_close_handle(h)
+        if ok == 0 { return win_result(false, err) }
+        let size = ((Ffi.read_u32(t + 32) as u64) << 32) | (Ffi.read_u32(t + 36) as u64)
+        win_fill_stat(st, win_mode(Ffi.read_u32(t)), size, win_time_at(t + 20))
+        return 0
+      }
+    }
+    let size = ((Ffi.read_u32(p + 28) as u64) << 32) | (Ffi.read_u32(p + 32) as u64)
+    win_fill_stat(st, win_mode(attributes), size, win_time_at(p + 20))
+    return 0
+  }
+}
+
+/// A FILETIME, which is aligned only to 4 bytes.
+@cfg(windows)
+fn win_time_at(p: u64) -> u64 with { Ffi } {
+  (Ffi.read_u32(p) as u64) | ((Ffi.read_u32(p + 4) as u64) << 32)
+}
+
+@cfg(windows)
+fn fs_posix_stat(path: u64, st: u64) -> i32 with { Fs } { win_stat(path, st, true) }
+
+@cfg(windows)
+fn fs_posix_lstat(path: u64, st: u64) -> i32 with { Fs } { win_stat(path, st, false) }
+
+@cfg(windows)
+fn fs_posix_mkdir(path: u64, _mode: u32) -> i32 with { Fs } {
+  provide { Ffi, Alloc } {
+    let w = win_path(path)
+    let ok = win_create_directory(Ffi.buf_ptr(w), 0)
+    let err = win_get_error()
+    w.free()
+    return win_result(ok != 0, err)
+  }
+}
+
+@cfg(windows)
+fn fs_posix_rmdir(path: u64) -> i32 with { Fs } {
+  provide { Ffi, Alloc } {
+    let w = win_path(path)
+    let ok = win_remove_directory(Ffi.buf_ptr(w))
+    let err = win_get_error()
+    w.free()
+    return win_result(ok != 0, err)
+  }
+}
+
+@cfg(windows)
+pub fn mkdir_all(path: Slice<u8>) -> Result<bool, i32> with { Fs, Ffi, Alloc } {
+  if is_dir(path) { return Ok(true) }
+  let up = path_parent(path)
+  if up.len > 0 && up.len < path.len && !is_dir(up) {
+    let _ = mkdir_all(up)?
+  }
+  match mkdir(path) {
+    Ok(_) => Ok(true),
+    // Another process can make the directory at the same time.
+    Err(e) => if is_dir(path) { Ok(true) } else { Err(e) },
+  }
+}
+
+/// `DeleteFileW` refuses a link to a directory and a read-only file; `unlink` removes both.
+@cfg(windows)
+fn fs_posix_unlink(path: u64) -> i32 with { Fs } {
+  provide { Ffi, Alloc } {
+    let w = win_path(path)
+    let p = Ffi.buf_ptr(w)
+    let mut ok = win_delete_file(p) != 0
+    let mut err = win_get_error()
+    if !ok && err == WIN_ACCESS_DENIED {
+      let attributes = win_attributes(p)
+      if attributes == 0xFFFF_FFFF {
+        // Nothing more to try.
+      } else if (attributes & WIN_IS_DIRECTORY) != 0 {
+        if (attributes & WIN_IS_REPARSE) != 0 { ok = win_remove_directory(p) != 0 }
+      } else if (attributes & WIN_IS_READONLY) != 0 {
+        if win_set_attributes(p, attributes - WIN_IS_READONLY) != 0 {
+          ok = win_delete_file(p) != 0
+          if !ok {
+            err = win_get_error()
+            let _ = win_set_attributes(p, attributes)
+          }
+        }
+      }
+    }
+    w.free()
+    return win_result(ok, err)
+  }
+}
+
+/// Replace the target, as POSIX does. `MoveFileExW` refuses a target that somebody has open or that
+/// is read-only; the rename of Windows 10 with POSIX rules accepts both.
+@cfg(windows)
+fn fs_posix_rename(old_path: u64, new_path: u64) -> i32 with { Fs } {
+  provide { Ffi, Alloc } {
+    let from = win_path(old_path)
+    let to = win_path(new_path)
+    // MOVEFILE_REPLACE_EXISTING
+    let mut ok = win_move_file(Ffi.buf_ptr(from), Ffi.buf_ptr(to), 1) != 0
+    let err = win_get_error()
+    if !ok && err == WIN_ACCESS_DENIED {
+      ok = win_posix_rename(from, to)
+    }
+    from.free()
+    to.free()
+    return win_result(ok, err)
+  }
+}
+
+@cfg(windows)
+fn win_posix_rename(from: Buf<u16>, to: Buf<u16>) -> bool with { Ffi, Alloc } {
+  let n = win_full_path(Ffi.buf_ptr(to), 0, 0, 0)
+  if n == 0 { return false }
+  // DELETE | SYNCHRONIZE
+  let h = win_create_file(
+    Ffi.buf_ptr(from), 0x0011_0000, WIN_SHARE_ALL, 0, WIN_OPEN_EXISTING,
+    WIN_ALSO_DIRECTORIES | WIN_NO_FOLLOW, 0
+  )
+  if h == WIN_NO_HANDLE { return false }
+  // FILE_RENAME_INFO: flags, a directory, the length of the name in bytes, the name
+  let info = BufU8::zeros(24 + (n as usize) * 2)
+  let p = Ffi.buf_ptr(info)
+  let units = win_full_path(Ffi.buf_ptr(to), n, p + 20, 0)
+  // REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+  Ffi.write_u32(p, 0x43)
+  Ffi.write_u32(p + 16, units * 2)
+  let ok = units > 0 && units < n && win_set_file_info(h, 22, p, info.len as u32) != 0  // FileRenameInfoEx
+  info.free()
+  let _ = win_close_handle(h)
+  ok
+}
+
+@cfg(windows)
+pub fn canonicalize(path: Slice<u8>) -> Result<StrBuf, i32> with { Fs, Ffi, Alloc } {
+  let cpath = fs_make_cstr(path)?
+  defer { cpath.free() }
+  let w = win_path(Ffi.buf_ptr(cpath))
+  defer { w.free() }
+  let h = win_create_file(
+    Ffi.buf_ptr(w), 0, WIN_SHARE_ALL, 0, WIN_OPEN_EXISTING, WIN_ALSO_DIRECTORIES, 0
+  )
+  if h == WIN_NO_HANDLE { return Err(fs_last_errno()) }
+  let mut buf = Buf<u16>::new()
+  defer { buf.free() }
+  buf.resize(512, 0)
+  let mut n = win_final_path(h, Ffi.buf_ptr(buf), buf.len as u32, 0)
+  if (n as usize) > buf.len {
+    buf.resize(n as usize, 0)
+    n = win_final_path(h, Ffi.buf_ptr(buf), buf.len as u32, 0)
+  }
+  let err = fs_last_errno()
+  let _ = win_close_handle(h)
+  if n == 0 {
+    // Some file systems, such as RAM disks, cannot name an open file, and Wine cannot if the name is
+    // long. The file is there, so take its path as it was given, only without `.` and `..`.
+    buf.resize(32768, 0)
+    n = win_full_path(Ffi.buf_ptr(w), buf.len as u32, Ffi.buf_ptr(buf), 0)
+  }
+  if n == 0 || (n as usize) > buf.len { return Err(err) }
+  Ok(win_path_utf8(Ffi.buf_ptr(buf), n as usize))
+}
+
+// A directory that is open: the handle of the search, 1 if the entry in the next field is new,
+// WIN32_FIND_DATAW, and the entry in the form of Linux, where `read_dir` reads it: the type at byte
+// 18 and the name at byte 19. A name has up to 260 units, which are up to 780 bytes.
+@cfg(windows)
+const WIN_DIR_FIND: u64 = 16
+@cfg(windows)
+const WIN_DIR_ENTRY: u64 = 608
+@cfg(windows)
+const WIN_DIR_BYTES: usize = 1408
+
+@cfg(windows)
+fn fs_posix_opendir(path: u64) -> u64 with { Fs } {
+  provide { Ffi, Alloc } {
+    let mut pattern = BufU8::new()
+    defer { pattern.free() }
+    let mut n: u64 = 0
+    while Ffi.read_u8(path + n) != 0 {
+      pattern.push(Ffi.read_u8(path + n))
+      n = n + 1
+    }
+    if n == 0 {
+      win_set_error(3)  // ERROR_PATH_NOT_FOUND
+      return 0
+    }
+    pattern.extend_slice("/*")
+    pattern.push(0)
+    let w = win_path(Ffi.buf_ptr(pattern))
+    defer { w.free() }
+    let dir = win_calloc(1, WIN_DIR_BYTES)
+    if dir == 0 { return 0 }
+    // FindExInfoBasic, FindExSearchNameMatch, FIND_FIRST_EX_LARGE_FETCH
+    let h = win_find_first(Ffi.buf_ptr(w), 1, dir + WIN_DIR_FIND, 0, 0, 2)
+    if h == WIN_NO_HANDLE {
+      let err = win_get_error()
+      win_free(dir)
+      win_set_error(err)
+      return 0
+    }
+    Ffi.write_u64(dir, h)
+    Ffi.write_u64(dir + 8, 1)
+    return dir
+  }
+}
+
+@cfg(windows)
+fn fs_posix_readdir(dir: u64) -> u64 with { Fs } {
+  provide { Ffi } {
+    let found = dir + WIN_DIR_FIND
+    if Ffi.read_u64(dir + 8) == 0 {
+      if win_find_next(Ffi.read_u64(dir), found) == 0 { return 0 }
+    }
+    Ffi.write_u64(dir + 8, 0)
+    let attributes = Ffi.read_u32(found)
+    let tag = Ffi.read_u32(found + 36)
+    let entry = dir + WIN_DIR_ENTRY
+    let mut kind: u8 = 8  // DT_REG
+    if (attributes & WIN_IS_REPARSE) != 0 && (tag == 0xA000_000C || tag == 0xA000_0003) {
+      kind = 10  // DT_LNK
+    } else if (attributes & WIN_IS_DIRECTORY) != 0 {
+      kind = 4  // DT_DIR
+    }
+    Ffi.write_u8(entry + 18, kind)
+    let name = found + 44
+    let n = win_from_wide(WIN_UTF8, 0, name, -1, entry + 19, 781, 0, 0)
+    if n <= 0 { Ffi.write_u8(entry + 19, 0) }
+    return entry
+  }
+}
+
+@cfg(windows)
+fn fs_posix_closedir(dir: u64) -> i32 with { Fs } {
+  provide { Ffi } {
+    let _ = win_find_close(Ffi.read_u64(dir))
+    win_free(dir)
+    return 0
+  }
+}
+
+// ---- Paths ----
+
+/// The length of the part of a path that has no parent: `/`, `C:/`, `C:` or `//server/share/`.
+@cfg(windows)
+fn path_root_len(p: Slice<u8>) -> usize {
+  if p.len >= 2 && p[1] == b':' && ((p[0] >= b'a' && p[0] <= b'z') || (p[0] >= b'A' && p[0] <= b'Z')) {
+    return if p.len > 2 && path_is_sep(p[2]) { 3 } else { 2 }
+  }
+  if p.len == 0 || !path_is_sep(p[0]) { return 0 }
+  if p.len < 3 || !path_is_sep(p[1]) || path_is_sep(p[2]) { return 1 }
+  // The server and the share
+  let mut i: usize = 2
+  let mut parts: usize = 0
+  while i < p.len {
+    if path_is_sep(p[i]) {
+      parts = parts + 1
+      if parts == 2 { return i + 1 }
+    }
+    i = i + 1
+  }
+  p.len
+}
+
+/// The length of a path without the separators at its end, which stay if they belong to the root.
+@cfg(windows)
+fn path_trimmed_len(p: Slice<u8>) -> usize {
+  let root = path_root_len(p)
+  let mut end: usize = p.len
+  while end > root && path_sep_before(p, end) { end = end - 1 }
+  end
+}
+
+@cfg(windows)
+fn path_part(p: Slice<u8>, from: usize, to: usize) -> Slice<u8> {
+  if from <= to && to <= p.len { return p[from..to] }
+  ""
+}
+
+/// Whether a path starts at a root. `/x` is at the root of the current drive.
+@cfg(windows)
+pub fn path_is_abs(p: Slice<u8>) -> bool {
+  let root = path_root_len(p)
+  root > 0 && root <= p.len && !(root == 2 && p.len > 1 && p[1] == b':')
+}
+
+@cfg(windows)
+pub fn path_join(a: Slice<u8>, b: Slice<u8>) -> StrBuf with { Alloc } {
+  if a.len == 0 || path_root_len(b) > 0 { return StrBuf::from_slice(b) }
+  if b.len == 0 { return StrBuf::from_slice(a) }
+  let head = path_part(a, 0, path_trimmed_len(a))
+  let mut out = StrBuf::with_cap(head.len + 1 + b.len)
+  out.push_str(head)
+  if !path_sep_before(head, head.len) { out.push_byte(b'/') }
+  out.push_str(b)
+  out
+}
+
+@cfg(windows)
+pub fn path_parent(p: Slice<u8>) -> Slice<u8> {
+  let root = path_root_len(p)
+  let mut end = path_trimmed_len(p)
+  while end > root && !path_sep_before(p, end) { end = end - 1 }
+  while end > root && path_sep_before(p, end) { end = end - 1 }
+  path_part(p, 0, end)
+}
+
+@cfg(windows)
+pub fn path_file_name(p: Slice<u8>) -> Slice<u8> {
+  let root = path_root_len(p)
+  let end = path_trimmed_len(p)
+  let mut start = end
+  while start > root && !path_sep_before(p, start) { start = start - 1 }
+  path_part(p, start, end)
+}
+
+/// The rest of `p` after `prefix`. `/` and `\` are the same. Letters must be the same, also in the
+/// drive: `canonicalize` gives the name as the disk has it.
+@cfg(windows)
+pub fn path_strip_prefix(p: Slice<u8>, prefix: Slice<u8>) -> Option<Slice<u8>> {
+  let n = path_trimmed_len(prefix)
+  if n == 0 { return Some(p) }
+  if n > p.len || n > prefix.len { return None }
+  for i in 0..n {
+    if i < p.len && i < prefix.len && p[i] != prefix[i] {
+      if !(path_is_sep(p[i]) && path_is_sep(prefix[i])) { return None }
+    }
+  }
+  let mut from = n
+  while from < p.len && path_is_sep(p[from]) { from = from + 1 }
+  if from == n && n < p.len && !path_sep_before(prefix, n) { return None }
+  Some(path_part(p, from, p.len))
 }

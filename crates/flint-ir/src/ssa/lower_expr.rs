@@ -762,10 +762,14 @@ impl<'a> FnBuilder<'a> {
                         self.emit(SsaInst::ArgvThreads { dst });
                         return Ok(Some(dst));
                     }
-                    if ns == "Os" && (method == "is_macos" || method == "is_linux") {
+                    if ns == "Os" && matches!(method.as_str(), "is_macos" | "is_linux" | "is_windows") {
                         let os_v = self.new_val();
                         self.emit(SsaInst::TargetOs { dst: os_v });
-                        let want = self.const_i64(if method == "is_macos" { 1 } else { 2 });
+                        let want = self.const_i64(match method.as_str() {
+                            "is_macos" => 1,
+                            "is_linux" => 2,
+                            _ => 3,
+                        });
                         let dst = self.new_val();
                         self.emit(SsaInst::BinOp { dst, op: SsaBinOp::Eq, lhs: os_v, rhs: want });
                         return Ok(Some(dst));

@@ -1,6 +1,6 @@
 # Files and processes
 
-These modules work on macOS and Linux. They do not work on WebAssembly.
+These modules work on macOS, Linux and Windows. They do not work on WebAssembly.
 
 | Module | Use |
 |---|---|
@@ -9,7 +9,9 @@ These modules work on macOS and Linux. They do not work on WebAssembly.
 | `std/env.fl` | Arguments, environment variables, time and exit codes. |
 | `std/process.fl` | Other programs. |
 
-A function that can fail returns a [`Result`](RESULTS.md). The error is an `i32`, the `errno` number of the operating system. For example, 2 means that the file does not exist.
+A function that can fail returns a [`Result`](RESULTS.md). The error is an `i32`, the `errno` number of the operating system. For example, 2 means that the file does not exist. On Windows it is the number from `GetLastError`, where 2 has the same meaning.
+
+On Windows, a path can have `/` or `\` between its parts. Paths that a function returns, such as `canonicalize` and `current_dir`, have `/`. The functions accept paths of more than 260 characters.
 
 The functions call the C library, so they need the `Ffi` effect also.
 
@@ -166,5 +168,6 @@ test "run echo" {
 - `cmd.status()` waits and returns only the exit code.
 - `cmd.output_with_stdin(input)` sends `input` to the child's standard input while reading standard output and standard error with `poll`, so inputs larger than the OS pipe buffer do not deadlock.
 - `cmd.spawn()` returns a `Child` immediately. `cmd.spawn_piped()` (or `cmd.stdin_piped()` before `spawn`) connects pipes to the child's standard input, standard output, and standard error.
+- On Windows, `cmd` finds a program in `PATH`, with the extensions in `PATHEXT`. It gives the program each argument as you wrote it, also if the program is a `.cmd` or `.bat` file. If there is no such program, the result is `Err(2)`; on other systems the status is 127.
 - A `Child` has `pid()`, `write_stdin(data)`, `write_stdin_all(data)`, `close_stdin()`, `read_stdout(inout dst, max)`, `read_stderr(inout dst, max)`, `read_stdout_all()`, `read_stderr_all()`, `try_wait()` (non-blocking), `wait()`, `kill()` (`SIGKILL`), and `kill_signal(sig)`. All open pipe descriptors close when `Child` finishes or drops.
 - If a signal stops the program, the status is 128 plus the number of the signal.

@@ -73,20 +73,27 @@ pub(super) const FMA_FLAG: &str = "__flint_flag_fma";
 /// `features` gives the label of `cpu_features`. The first call then sets [`FMA_FLAG`].
 pub(super) fn emit_fma_slow(a: &mut X64Asm, lbl: Label, lanes: i32, is_f32: bool, features: Option<Label>) {
     const GPRS: [u8; 7] = [RCX, RDX, RSI, RDI, R8, R9, R10];
-    const OPS: i32 = 13 * 16;
-    const SAVED: i32 = OPS + 3 * 16;
+    // (A C function of Windows may overwrite the 32 bytes above its return address.)
+    let (shadow, fma, fmaf) = if a.windows {
+        (win_abi::SHADOW, "ucrtbase.dll!fma", "ucrtbase.dll!fmaf")
+    } else {
+        (0, "fma", "fmaf")
+    };
+    let xmms = shadow;
+    let ops = xmms + 13 * 16;
+    let saved = ops + 3 * 16;
     let libm = a.new_label("x64_fma_libm");
     let done = a.new_label("x64_fma_done");
     a.bind(lbl);
     a.push(RBP);
     a.mov_reg(RBP, RSP);
-    a.sub_imm32(RSP, SAVED + 64);
+    a.sub_imm32(RSP, saved + 64);
     a.and_imm32(RSP, -16);
     for (i, r) in GPRS.into_iter().enumerate() {
-        a.store_mem64(RSP, SAVED + 8 * i as i32, r);
+        a.store_mem64(RSP, saved + 8 * i as i32, r);
     }
     for x in 0..16u8 {
-        a.movups_m_x(RSP, 16 * i32::from(x), x);
+        a.movups_m_x(RSP, xmms + 16 * i32::from(x), x);
     }
     if let Some(features) = features {
         let known = a.new_label("x64_fma_known");
@@ -102,14 +109,14 @@ pub(super) fn emit_fma_slow(a: &mut X64Asm, lbl: Label, lanes: i32, is_f32: bool
         a.cmp_flag_imm8(FMA_FLAG, 1);
         a.jcc(Cc::Ne, libm);
         emit_fma3(a, 13, 14, 15, lanes, is_f32);
-        a.movups_m_x(RSP, OPS, 15);
+        a.movups_m_x(RSP, ops, 15);
         a.jmp(done);
     }
     a.bind(libm);
     let size = if is_f32 { 4 } else { 8 };
     for lane in 0..lanes {
         for op in 0..3u8 {
-            let at = OPS + 16 * i32::from(op) + size * lane;
+            let at = ops + 16 * i32::from(op) + size * lane;
             if is_f32 {
                 a.movss_x_m(op, RSP, at);
             } else {
@@ -117,19 +124,19 @@ pub(super) fn emit_fma_slow(a: &mut X64Asm, lbl: Label, lanes: i32, is_f32: bool
             }
         }
         if is_f32 {
-            a.call_import("fmaf");
-            a.movss_m_x(RSP, OPS + size * lane, 0);
+            a.call_import(fmaf);
+            a.movss_m_x(RSP, ops + size * lane, 0);
         } else {
-            a.call_import("fma");
-            a.movsd_m_x(RSP, OPS + size * lane, 0);
+            a.call_import(fma);
+            a.movsd_m_x(RSP, ops + size * lane, 0);
         }
     }
     a.bind(done);
     for x in 0..14u8 {
-        a.movups_x_m(x, RSP, 16 * i32::from(x));
+        a.movups_x_m(x, RSP, xmms + 16 * i32::from(x));
     }
     for (i, r) in GPRS.into_iter().enumerate() {
-        a.load_mem64(r, RSP, SAVED + 8 * i as i32);
+        a.load_mem64(r, RSP, saved + 8 * i as i32);
     }
     a.mov_reg(RSP, RBP);
     a.pop(RBP);

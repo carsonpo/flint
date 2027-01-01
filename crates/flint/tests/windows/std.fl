@@ -1,0 +1,412 @@
+// The library on Windows — What is different on Windows: programs to start, paths, errors.
+
+use "std/fs.fl"
+use "std/env.fl"
+use "std/io.fl"
+use "std/process.fl"
+
+fn test_dir(tag: Slice<u8>) -> StrBuf with { Fs, Env, Ffi, Alloc } {
+  let tmp = temp_dir()
+  defer { tmp.free() }
+  let mut name = StrBuf::from_slice("flint_win_")
+  defer { name.free() }
+  name.push_str(tag)
+  name.push_i32(current_pid())
+  let dir = path_join(tmp.as_slice(), name.as_slice())
+  let _ = remove_dir_all(dir.as_slice())
+  let _ = mkdir_all(dir.as_slice())
+  dir
+}
+
+fn shell(command: Slice<u8>) -> Command with { Alloc } {
+  let mut c = Command::new("cmd")
+  c.arg("/d")
+  c.arg("/v:on")
+  c.arg("/c")
+  c.arg(command)
+  c
+}
+
+fn output_is(c: Command, status: i32, out: Slice<u8>, err: Slice<u8>) -> bool with { Env, Ffi, Alloc } {
+  match c.output() {
+    Ok(o) => {
+      o.status == status && str_eq(str_trim(o.stdout.as_slice()), out)
+        && str_eq(str_trim(o.stderr.as_slice()), err)
+    }
+    Err(_) => false,
+  }
+}
+
+/// This program, with the number of the test that runs: the test starts itself in another role.
+fn this_test_as(role: Slice<u8>) -> Command with { Env, Ffi, Alloc } {
+  let mut c = Command::new("")
+  c.env("FLINT_TEST_ROLE", role)
+  if let Ok(exe) = current_exe() {
+    c.program.push_str(exe.as_slice())
+    exe.free()
+  }
+  if let Some(number) = args_get(1) {
+    c.arg(number.as_slice())
+    number.free()
+  }
+  c
+}
+
+fn has_role(role: Slice<u8>) -> bool with { Env, Ffi, Alloc } {
+  if let Some(r) = env_get("FLINT_TEST_ROLE") {
+    defer { r.free() }
+    return str_eq(r.as_slice(), role)
+  }
+  false
+}
+
+test "a program gets each argument as it was" {
+  provide { Fs, Env, Ffi, Alloc } {
+    if has_role("arguments") {
+      for i in 2..args_count() {
+        if let Some(a) = args_get(i) {
+          let _ = stdout_write_all(a.as_slice())
+          let _ = stdout_write_all("|")
+          a.free()
+        }
+      }
+      exit(0)
+    }
+    let mut c = this_test_as("arguments")
+    c.arg("plain")
+    c.arg("")
+    c.arg("two words")
+    c.arg("C:\\dir\\")
+    c.arg("C:\\a dir\\")
+    c.arg("say \"hi\"")
+    c.arg("\\\"")
+    c.arg("a\\\\b")
+    c.arg("%PATH% & <x> ^ !")
+    c.arg("*.fl")
+    c.arg("grüße 日本")
+    c.arg("tab\tline\nend")
+    match c.output() {
+      Ok(o) => {
+        check o.status == 0
+        check str_eq(
+          o.stdout.as_slice(),
+          "plain||two words|C:\\dir\\|C:\\a dir\\|say \"hi\"|\\\"|a\\\\b|%PATH% & <x> ^ !|*.fl|grüße 日本|tab\tline\nend|",
+        )
+      }
+      Err(_) => { check false }
+    }
+  }
+}
+
+test "programs: output, status, variables and the working directory" {
+  provide { Fs, Env, Clock, Ffi, Alloc } {
+    check output_is(shell("echo hello flint"), 0, "hello flint", "")
+    check output_is(shell("exit 7"), 7, "", "")
+    check output_is(shell("echo out_ok& echo err_ok>&2"), 0, "out_ok", "err_ok")
+
+    let mut c_env = shell("echo !FLINT_ONE! !FLINT_TWO!.")
+    c_env.env("FLINT_TWO", "first")
+    c_env.env("FLINT_ONE", "tschüß")
+    c_env.env("flint_two", "second")
+    match c_env.output() {
+      Ok(o) => { check str_contains(o.stdout.as_slice(), " second.") }
+      Err(_) => { check false }
+    }
+
+    let dir = test_dir("cwd")
+    defer { dir.free() }
+    match canonicalize(dir.as_slice()) {
+      Ok(canon) => {
+        let mut c_cd = shell("cd")
+        c_cd.cwd(canon.as_slice())
+        match c_cd.output() {
+          Ok(o) => {
+            let shown = str_trim(o.stdout.as_slice())
+            check str_ends_with(shown, path_file_name(canon.as_slice()))
+          }
+          Err(_) => { check false }
+        }
+        canon.free()
+      }
+      Err(_) => { check false }
+    }
+    check remove_dir_all(dir.as_slice()).is_ok()
+
+    match Command::new("no-such-program").status() {
+      Ok(_) => { check false }
+      Err(e) => { check e == 2 }
+    }
+  }
+}
+
+test "programs: pipes, large input, kill and wait" {
+  provide { Fs, Env, Clock, Ffi, Alloc } {
+    if has_role("copy") {
+      if let Ok(all) = stdin_read_all() {
+        let _ = stderr_write_all(all.as_slice())
+        let _ = stdout_write_all(all.as_slice())
+        let _ = stderr_write_all(all.as_slice())
+        all.free()
+      }
+      exit(9)
+    }
+    let c_pipe = shell("set /p line=& echo OUT:!line!& echo ERR:!line!>&2")
+    match c_pipe.spawn_piped() {
+      Ok(ch0) => {
+        let mut child = ch0
+        check child.write_stdin_all("ping\r\n").is_ok()
+        child.close_stdin()
+        child.close_stdin()
+        match child.read_stdout_all() {
+          Ok(out) => {
+            check str_eq(str_trim(out.as_slice()), "OUT:ping")
+            out.free()
+          }
+          Err(_) => { check false }
+        }
+        match child.read_stderr_all() {
+          Ok(err) => {
+            check str_eq(str_trim(err.as_slice()), "ERR:ping")
+            err.free()
+          }
+          Err(_) => { check false }
+        }
+        match child.wait() {
+          Ok(code) => { check code == 0 }
+          Err(_) => { check false }
+        }
+      }
+      Err(_) => { check false }
+    }
+
+    // More than a pipe holds, in both directions
+    let mut input = StrBuf::new()
+    defer { input.free() }
+    for i in 0..30000 {
+      input.push_u64(i as u64)
+      input.push_str("\r\n")
+    }
+    match this_test_as("copy").output_with_stdin(input.as_slice()) {
+      Ok(o) => {
+        check o.status == 9
+        check str_eq(o.stdout.as_slice(), input.as_slice())
+        check o.stderr.len == input.len() * 2
+      }
+      Err(_) => { check false }
+    }
+    // A program that does not read its input
+    match shell("exit 3").output_with_stdin(input.as_slice()) {
+      Ok(o) => { check o.status == 3 }
+      Err(_) => { check false }
+    }
+
+    let signals: [2]i32 = [SIGKILL, SIGTERM]
+    for i in 0..2 {
+      let mut c_ping = Command::new("ping")
+      c_ping.arg("-n")
+      c_ping.arg("30")
+      c_ping.arg("127.0.0.1")
+      // The output goes to pipes that are closed, and not to the output of the test.
+      match c_ping.spawn_piped() {
+        Ok(ch0) => {
+          let mut child = ch0
+          check child.pid() > 0
+          match child.try_wait() {
+            Ok(code) => { check code.is_none() }
+            Err(_) => { check false }
+          }
+          check child.kill_signal(signals[i]).is_ok()
+          match child.wait() {
+            Ok(code) => { check code == 128 + signals[i] }
+            Err(_) => { check false }
+          }
+        }
+        Err(_) => { check false }
+      }
+    }
+  }
+}
+
+test "a batch file gets its arguments and runs nothing else" {
+  provide { Fs, Env, Clock, Ffi, Alloc } {
+    let dir = test_dir("batch")
+    defer { dir.free() }
+    let file = path_join(dir.as_slice(), "show it.cmd")
+    defer { file.free() }
+    check write_file(file.as_slice(), "@echo off\r\necho 1=%1\r\necho 2=%2\r\necho 3=%3\r\n").is_ok()
+    let mut c = Command::new(file.as_slice())
+    c.arg("plain")
+    c.arg("a b")
+    c.arg("x&echo injected")
+    match c.output() {
+      Ok(o) => {
+        check str_starts_with(o.stdout.as_slice(), "1=plain\r\n2=\"a b\"\r\n")
+        check !str_contains(o.stdout.as_slice(), "\ninjected")
+      }
+      Err(_) => { check false }
+    }
+    // Found by its name, without the extension, in a PATH that the command sets
+    let mut by_name = Command::new("show it")
+    by_name.env("PATH", dir.as_slice())
+    by_name.arg("found")
+    match by_name.output() {
+      Ok(o) => { check str_starts_with(o.stdout.as_slice(), "1=found\r\n") }
+      Err(_) => { check false }
+    }
+    let mut bad = Command::new(file.as_slice())
+    bad.arg("two\nlines")
+    match bad.status() {
+      Ok(_) => { check false }
+      Err(e) => { check e == 87 }
+    }
+    check remove_dir_all(dir.as_slice()).is_ok()
+  }
+}
+
+test "paths with drives, backslashes and servers" {
+  provide { Alloc } {
+    check path_is_abs("C:/x") && path_is_abs("c:\\x") && path_is_abs("\\\\server\\share")
+    check !path_is_abs("C:x") && !path_is_abs("x\\y")
+    check str_eq(path_parent("C:\\a\\b"), "C:\\a")
+    check str_eq(path_parent("C:/a"), "C:/")
+    check str_eq(path_parent("C:/"), "C:/")
+    check str_eq(path_parent("//server/share/a"), "//server/share/")
+    check str_eq(path_parent("//server/share/"), "//server/share/")
+    check str_eq(path_file_name("C:\\a\\b.txt"), "b.txt")
+    check str_eq(path_file_name("C:/"), "")
+    check str_eq(path_file_name("C:x"), "x")
+    check str_eq(path_extension("a.b\\c"), "")
+    let j1 = path_join("C:\\a\\", "b")
+    check str_eq(j1.as_slice(), "C:\\a/b")
+    let j2 = path_join("C:/", "b")
+    check str_eq(j2.as_slice(), "C:/b")
+    let j3 = path_join("C:/a", "D:\\b")
+    check str_eq(j3.as_slice(), "D:\\b")
+    match path_strip_prefix("C:\\a\\b\\c", "C:/a") {
+      Some(rest) => { check str_eq(rest, "b\\c") }
+      None => { check false }
+    }
+    check path_strip_prefix("C:/ab", "C:/a").is_none()
+  }
+}
+
+test "file names in Unicode, long paths, and names with backslashes" {
+  provide { Fs, Env, Ffi, Alloc } {
+    let dir = test_dir("names")
+    defer { dir.free() }
+    let file = path_join(dir.as_slice(), "grüße_日本_🎉.txt")
+    defer { file.free() }
+    check write_file(file.as_slice(), "x").is_ok()
+    match read_dir(dir.as_slice()) {
+      Ok(all) => {
+        check all.len == 1
+        if all.len == 1 { check str_eq(all[0].name.as_slice(), "grüße_日本_🎉.txt") }
+        all.free()
+      }
+      Err(_) => { check false }
+    }
+
+    let mut deep = StrBuf::from_slice(dir.as_slice())
+    defer { deep.free() }
+    for _i in 0..12 { deep.push_str("\\a_directory_with_a_long_name") }
+    check deep.len() > 300
+    check mkdir_all(deep.as_slice()).is_ok()
+    let inner = path_join(deep.as_slice(), "file.txt")
+    defer { inner.free() }
+    check write_file(inner.as_slice(), "deep").is_ok()
+    match file_size(inner.as_slice()) {
+      Ok(n) => { check n == 4 }
+      Err(_) => { check false }
+    }
+    match canonicalize(inner.as_slice()) {
+      Ok(c) => {
+        check str_ends_with(c.as_slice(), "/a_directory_with_a_long_name/file.txt")
+        let shown = c.as_slice()
+        check shown.len > 1 && shown[1] == b':'
+        c.free()
+      }
+      Err(_) => { check false }
+    }
+    match read_dir(deep.as_slice()) {
+      Ok(all) => {
+        check all.len == 1
+        all.free()
+      }
+      Err(_) => { check false }
+    }
+    check remove_dir_all(dir.as_slice()).is_ok()
+    check !exists(dir.as_slice())
+  }
+}
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("SetFileAttributesW")
+extern "C" fn test_set_attributes(path: u64, attributes: u32) -> i32 with { Ffi }
+
+test "rename and remove as on other systems" {
+  provide { Fs, Env, Ffi, Alloc } {
+    let dir = test_dir("rename")
+    defer { dir.free() }
+    let a = path_join(dir.as_slice(), "a")
+    defer { a.free() }
+    let b = path_join(dir.as_slice(), "b")
+    defer { b.free() }
+    check write_file(a.as_slice(), "new").is_ok()
+    check write_file(b.as_slice(), "old").is_ok()
+    check rename(a.as_slice(), b.as_slice()).is_ok()
+    check !exists(a.as_slice())
+    match read_to_string(b.as_slice()) {
+      Ok(s) => {
+        check str_eq(s.as_slice(), "new")
+        s.free()
+      }
+      Err(_) => { check false }
+    }
+    // A read-only file can be removed.
+    let w = win_wide(b.as_slice())
+    check test_set_attributes(Ffi.buf_ptr(w), 1) != 0
+    w.free()
+    check remove_file(b.as_slice()).is_ok()
+    match remove_file(b.as_slice()) {
+      Ok(_) => { check false }
+      Err(e) => { check e == 2 }  // ERROR_FILE_NOT_FOUND
+    }
+    match mkdir(dir.as_slice()) {
+      Ok(_) => { check false }
+      Err(e) => { check e == 183 }  // ERROR_ALREADY_EXISTS
+    }
+    match read_dir(b.as_slice()) {
+      Ok(all) => {
+        all.free()
+        check false
+      }
+      Err(e) => { check e == 3 || e == 2 }  // ERROR_PATH_NOT_FOUND
+    }
+    check remove_dir_all(dir.as_slice()).is_ok()
+  }
+}
+
+test "variables have names without case, and can be empty" {
+  provide { Env, Ffi, Alloc } {
+    check env_set("FLINT_Case", "grüße").is_ok()
+    match env_get("flint_CASE") {
+      Some(v) => {
+        check str_eq(v.as_slice(), "grüße")
+        v.free()
+      }
+      None => { check false }
+    }
+    check env_set("FLINT_Case", "").is_ok()
+    match env_get("FLINT_Case") {
+      Some(v) => {
+        check v.len() == 0
+        v.free()
+      }
+      None => { check false }
+    }
+    check env_remove("FLINT_Case").is_ok()
+    check env_remove("FLINT_Case").is_ok()
+    check env_get("FLINT_Case").is_none()
+  }
+}

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const TEST_USAGE: &str = "usage: flint test <file> [--filter|-f <substr>]... [--list] [--jobs|-j <N>] [--target arm64|x86_64-linux|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--error-format=human|json]";
+const TEST_USAGE: &str = "usage: flint test <file> [--filter|-f <substr>]... [--list] [--jobs|-j <N>] [--target arm64|arm64-linux|x86_64-linux|x86_64-windows|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--error-format=human|json]";
 
 fn print_test_usage() {
     eprintln!(
@@ -21,7 +21,7 @@ fn print_test_usage() {
          \t-f, --filter <substr>       Run only tests whose name contains <substr> (repeatable)\n\
          \t--list                      List matching test names without executing them\n\
          \t-j, --jobs <N>              Run up to <N> tests in parallel (default: 1)\n\
-         \t--target <arch>             Target: arm64 (default), x86_64-linux, or wasm32\n\
+         \t--target <arch>             Target: arm64 (macOS, default), arm64-linux, x86_64-linux, x86_64-windows, or wasm32\n\
          \t--simd <level>              x86-64 SIMD level: sse2 (default), avx2, avx512, or auto\n\
          \t--cfg <name>                Enable a conditional `@cfg(<name>)` flag (repeatable)\n\
          \t--error-format=human|json   Diagnostic output format (default: human)\n\
@@ -42,12 +42,12 @@ struct TestCliOpts<'a> {
 }
 
 #[derive(Debug)]
-struct TestRunOutcome {
-    passed: bool,
-    elapsed_ms: f64,
-    status_desc: String,
-    stdout: String,
-    stderr: String,
+pub(crate) struct TestRunOutcome {
+    pub(crate) passed: bool,
+    pub(crate) elapsed_ms: f64,
+    pub(crate) status_desc: String,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 fn parse_target_value(t: &str) -> Result<&'static str, String> {
@@ -55,6 +55,8 @@ fn parse_target_value(t: &str) -> Result<&'static str, String> {
         "arm64" | "native" => Ok("arm64"),
         "wasm" | "wasm32" => Ok("wasm32"),
         "x86_64-linux" | "x86_64" | "linux" => Ok("x86_64-linux"),
+        "arm64-linux" | "aarch64-linux" => Ok("arm64-linux"),
+        "x86_64-windows" | "windows" => Ok("x86_64-windows"),
         other => Err(format!("unsupported test target `{other}`")),
     }
 }
@@ -187,7 +189,7 @@ fn format_exit_status(status: std::process::ExitStatus) -> String {
     }
 }
 
-fn run_single_command(mut cmd: Command) -> TestRunOutcome {
+pub(crate) fn run_single_command(mut cmd: Command) -> TestRunOutcome {
     let t0 = Instant::now();
     match cmd.output() {
         Ok(out) => {
@@ -216,7 +218,7 @@ fn run_single_command(mut cmd: Command) -> TestRunOutcome {
     }
 }
 
-fn execute_tests_with_jobs<F>(count: usize, jobs: usize, runner: F) -> Vec<TestRunOutcome>
+pub(crate) fn execute_tests_with_jobs<F>(count: usize, jobs: usize, runner: F) -> Vec<TestRunOutcome>
 where
     F: Fn(usize) -> TestRunOutcome + Sync,
 {
@@ -520,21 +522,27 @@ pub(crate) fn cmd_test(args: &[String]) -> i32 {
         );
     }
 
-    if opts.target == "x86_64-linux" {
-        let x64_art = match compile_ssa_x86_64(&ssa) {
-            Ok(a) => a,
+    if opts.target == "x86_64-linux" || opts.target == "arm64-linux" {
+        let arm = opts.target == "arm64-linux";
+        let made = if arm {
+            compile_ssa_arm64_linux(&ssa, false).map(|a| a.binary)
+        } else {
+            compile_ssa_x86_64(&ssa).map(|a| a.binary)
+        };
+        let binary = match made {
+            Ok(b) => b,
             Err(e) => {
-                eprintln!("x86_64-linux codegen error: {e}");
+                eprintln!("{} codegen error: {e}", opts.target);
                 return 1;
             }
         };
-        let work_dir = tmp.join(format!("flint_test_x64_{pid}_{seq}"));
+        let work_dir = tmp.join(format!("flint_test_linux_{pid}_{seq}"));
         if let Err(e) = std::fs::create_dir_all(&work_dir) {
             eprintln!("error creating temp dir `{}`: {e}", work_dir.display());
             return 1;
         }
-        let bin_p = work_dir.join("flint_test_runner_x64");
-        if let Err(e) = std::fs::write(&bin_p, &x64_art.binary) {
+        let bin_p = work_dir.join("flint_test_runner");
+        if let Err(e) = std::fs::write(&bin_p, &binary) {
             let _ = std::fs::remove_dir_all(&work_dir);
             eprintln!("error writing temp binary `{}`: {e}", bin_p.display());
             return 1;
@@ -548,7 +556,7 @@ pub(crate) fn cmd_test(args: &[String]) -> i32 {
         let t1 = Instant::now();
         let outcomes = execute_tests_with_jobs(ssa.test_names.len(), opts.jobs, |idx| {
             let idx_str = idx.to_string();
-            let mut cmd = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            let mut cmd = if cfg!(target_os = "linux") && arm == cfg!(target_arch = "aarch64") {
                 let mut c = Command::new(&bin_p);
                 c.arg(&idx_str);
                 c
@@ -558,11 +566,11 @@ pub(crate) fn cmd_test(args: &[String]) -> i32 {
                     "run",
                     "--rm",
                     "--platform",
-                    "linux/amd64",
+                    if arm { "linux/arm64" } else { "linux/amd64" },
                     "-v",
                     &format!("{}:/work:ro", work_dir.display()),
                     "debian:bookworm-slim",
-                    "/work/flint_test_runner_x64",
+                    "/work/flint_test_runner",
                     &idx_str,
                 ]);
                 c
@@ -574,7 +582,49 @@ pub(crate) fn cmd_test(args: &[String]) -> i32 {
         let _ = std::fs::remove_dir_all(&work_dir);
         return report_outcomes(
             &RunMeta {
-                target: "x86_64-linux",
+                target: opts.target,
+                filtered_out,
+                has_filters,
+                jobs: opts.jobs,
+                compile_ms,
+                run_ms,
+            },
+            &ssa.test_names,
+            &outcomes,
+        );
+    }
+
+    if opts.target == "x86_64-windows" {
+        let binary = match compile_ssa_x86_64_windows(&ssa, Subsystem::Console) {
+            Ok(a) => a.binary,
+            Err(e) => {
+                eprintln!("x86_64-windows codegen error: {e}");
+                return 1;
+            }
+        };
+        let work_dir = tmp.join(format!("flint_test_windows_{pid}_{seq}"));
+        let made = std::fs::create_dir_all(&work_dir)
+            .and_then(|()| std::fs::write(work_dir.join("test.exe"), &binary));
+        if let Err(e) = made {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            eprintln!("error writing the test program in `{}`: {e}", work_dir.display());
+            return 1;
+        }
+        let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let outcomes = crate::windows_run::run_tests(&work_dir, ssa.test_names.len(), opts.jobs);
+        let run_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let _ = std::fs::remove_dir_all(&work_dir);
+        let outcomes = match outcomes {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        return report_outcomes(
+            &RunMeta {
+                target: opts.target,
                 filtered_out,
                 has_filters,
                 jobs: opts.jobs,

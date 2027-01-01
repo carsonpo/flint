@@ -85,7 +85,7 @@ fn effect_ns_methods(ns: &str) -> &'static [&'static str] {
         "Clock" => &["now_ns"],
         "Cuda" => &["init", "load_cubin"],
         "Net" => &["serve_http"],
-        "Os" => &["is_macos", "is_linux"],
+        "Os" => &["is_macos", "is_linux", "is_windows"],
         "Target" => &["is_x86_64", "is_arm64", "is_wasm32", "simd_bits"],
         "Cpu" => &["has_avx2", "has_avx512"],
         "Ffi" => &[
@@ -181,7 +181,7 @@ impl<'a> Checker<'a> {
             ("Clock", "now_ns") => Ty::U64,
             ("Cuda", "init") | ("Cuda", "load_cubin") => Ty::U64,
             ("Net", "serve_http") => Ty::Void,
-            ("Os", "is_macos") | ("Os", "is_linux") => Ty::Bool,
+            ("Os", "is_macos") | ("Os", "is_linux") | ("Os", "is_windows") => Ty::Bool,
             ("Target", "is_x86_64") | ("Target", "is_arm64") | ("Target", "is_wasm32") => Ty::Bool,
             ("Target", "simd_bits") => Ty::Usize,
             ("Cpu", "has_avx2") | ("Cpu", "has_avx512") => Ty::Bool,

@@ -1,9 +1,12 @@
 // std/process.fl — POSIX Subprocess Control (`Command`, `Child`, `CmdOutput`, `current_pid`).
 // Supports interactive stdin/stdout/stderr piping (`spawn_piped`), deadlock-free `output_with_stdin`
 // (non-blocking `poll` multiplex), non-blocking `try_wait`, and `kill` / `kill_signal`.
-// Zero `Unsafe`, zero `@trusted`. Works identically on macOS ARM64 and Linux x86-64.
+// Zero `Unsafe`, zero `@trusted`. Works identically on macOS ARM64 and Linux x86-64. The end of this
+// file has `Child` and the calls that start a program on Windows.
 
 use "std/string.fl"
+@cfg(windows)
+use "std/windows/base.fl"
 
 pub const SIGINT: i32 = 2
 pub const SIGKILL: i32 = 9
@@ -61,53 +64,69 @@ fn proc_eagain() -> i32 { 35 }
 @cfg(linux)
 fn proc_eagain() -> i32 { 11 }
 
+@cfg("!windows")
 @link_name("pipe")
 extern "C" fn proc_posix_pipe(fds: u64) -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("fork")
 extern "C" fn proc_posix_fork() -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("execvp")
 extern "C" fn proc_posix_execvp(file: u64, argv: u64) -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("dup2")
 extern "C" fn proc_posix_dup2(oldfd: i32, newfd: i32) -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("chdir")
 extern "C" fn proc_posix_chdir(path: u64) -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("setenv")
 extern "C" fn proc_posix_setenv(name: u64, value: u64, overwrite: i32) -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("waitpid")
 extern "C" fn proc_posix_waitpid(pid: i32, status: u64, options: i32) -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("kill")
 extern "C" fn proc_posix_kill(pid: i32, sig: i32) -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("signal")
 extern "C" fn proc_posix_signal(sig: i32, handler: u64) -> u64 with { Env }
 
+@cfg("!windows")
 @link_name("getpid")
 extern "C" fn proc_posix_getpid() -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("read")
 extern "C" fn proc_posix_read(fd: i32, buf: u64, count: usize) -> i64 with { Env }
 
+@cfg("!windows")
 @link_name("write")
 extern "C" fn proc_posix_write(fd: i32, buf: u64, count: usize) -> i64 with { Env }
 
+@cfg("!windows")
 @link_name("close")
 extern "C" fn proc_posix_close(fd: i32) -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("poll")
 extern "C" fn proc_posix_poll(fds: u64, nfds: u32, timeout_ms: i32) -> i32 with { Env }
 
+@cfg("!windows")
 @link_name("_exit")
 extern "C" fn proc_posix_uexit(code: i32) with { Env }
 
 // ---- Internal helpers ----
 
+@cfg("!windows")
 fn proc_last_errno() -> i32 with { Env, Ffi } {
   let p = proc_posix_errno_ptr()
   if p == 0 {
@@ -116,11 +135,13 @@ fn proc_last_errno() -> i32 with { Env, Ffi } {
   Ffi.read_i32(p)
 }
 
+@cfg("!windows")
 fn proc_ignore_sigpipe() with { Env } {
   // SIG_IGN = 1 on both macOS and Linux
   let _ = proc_posix_signal(SIGPIPE, 1)
 }
 
+@cfg("!windows")
 fn proc_create_pipe() -> Result<u64, i32> with { Env, Ffi, Alloc } {
   let p = BufU8::zeros(8)
   defer { p.free() }
@@ -134,20 +155,24 @@ fn proc_create_pipe() -> Result<u64, i32> with { Env, Ffi, Alloc } {
   Ok((r as u64) | ((w as u64) << 32))
 }
 
+@cfg("!windows")
 fn proc_pipe_r(pair: u64) -> i32 {
   (pair & 0xFFFF_FFFF) as i32
 }
 
+@cfg("!windows")
 fn proc_pipe_w(pair: u64) -> i32 {
   ((pair >> 32) & 0xFFFF_FFFF) as i32
 }
 
+@cfg("!windows")
 fn proc_close_if_open(fd: i32) with { Env } {
   if fd >= 0 {
     let _ = proc_posix_close(fd)
   }
 }
 
+@cfg("!windows")
 fn proc_set_nonblocking(fd: i32, nb: bool) -> Result<i32, i32> with { Env, Ffi } {
   // F_GETFL = 3, F_SETFL = 4 on both macOS and Linux
   let flags = proc_fcntl_arg(fd, 3 as i32, 0)
@@ -168,6 +193,7 @@ fn proc_set_nonblocking(fd: i32, nb: bool) -> Result<i32, i32> with { Env, Ffi }
 }
 
 // Decode POSIX `waitpid` status into exit code (0..=255 for normal exit, 128 + sig if signaled).
+@cfg("!windows")
 fn proc_decode_status(raw: i32) -> i32 {
   let sig = raw & (127 as i32)
   if sig == 0 {
@@ -176,6 +202,7 @@ fn proc_decode_status(raw: i32) -> i32 {
   (128 as i32) + sig
 }
 
+@cfg("!windows")
 fn proc_make_cstr(s: Slice<u8>) -> Result<Buf<u8>, i32> with { Alloc } {
   let mut out = BufU8::with_cap(s.len + 1)
   for i in 0..s.len {
@@ -189,6 +216,7 @@ fn proc_make_cstr(s: Slice<u8>) -> Result<Buf<u8>, i32> with { Alloc } {
   Ok(out)
 }
 
+@cfg("!windows")
 fn proc_read_fd(fd: i32, inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Env, Ffi, Alloc } {
   if fd < 0 {
     return Err(9 as i32)  // EBADF
@@ -216,6 +244,7 @@ fn proc_read_fd(fd: i32, inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, 
   Ok(0)
 }
 
+@cfg("!windows")
 fn proc_read_fd_all(fd: i32) -> Result<Buf<u8>, i32> with { Env, Ffi, Alloc } {
   if fd < 0 {
     return Err(9 as i32)  // EBADF
@@ -244,6 +273,7 @@ fn proc_read_fd_all(fd: i32) -> Result<Buf<u8>, i32> with { Env, Ffi, Alloc } {
   Ok(out)
 }
 
+@cfg("!windows")
 fn proc_pollfd_set(inout pfds: Buf<u8>, slot: u32, fd: i32, ev_lo: u8) {
   let off: usize = (slot as usize) * 8
   let o4: usize = off + 4
@@ -259,6 +289,7 @@ fn proc_pollfd_set(inout pfds: Buf<u8>, slot: u32, fd: i32, ev_lo: u8) {
   }
 }
 
+@cfg("!windows")
 fn proc_pollfd_revents(pfds: Buf<u8>, slot: i32) -> u32 {
   if slot < 0 {
     return 0
@@ -287,6 +318,7 @@ impl CmdOutput {
   }
 }
 
+@cfg("!windows")
 pub linear struct Child {
   pid_val: i32,
   waited: bool,
@@ -296,6 +328,7 @@ pub linear struct Child {
   stderr_fd: i32,
 }
 
+@cfg("!windows")
 impl Child {
   pub fn pid(self) -> i32 {
     self.pid_val
@@ -533,6 +566,7 @@ impl Command {
     self.cwd_buf.free()
   }
 
+  @cfg("!windows")
   fn spawn_inner(
     self,
     in_r: i32,
@@ -630,6 +664,7 @@ impl Command {
     Ok(pid)
   }
 
+  @cfg("!windows")
   pub fn spawn(self) -> Result < Child, i32 > with { Env, Ffi, Alloc } {
     if ! self.pipe_stdin {
       let pid = self.spawn_inner(
@@ -680,6 +715,7 @@ impl Command {
     })
   }
 
+  @cfg("!windows")
   pub fn spawn_piped(self) -> Result<Child, i32> with { Env, Ffi, Alloc } {
     let p_in = proc_create_pipe()?
     let in_r = proc_pipe_r(p_in)
@@ -741,6 +777,7 @@ impl Command {
     child.wait()
   }
 
+  @cfg("!windows")
   pub fn output(self) -> Result<CmdOutput, i32> with { Env, Ffi, Alloc } {
     let p_out = proc_create_pipe()?
     let out_r = proc_pipe_r(p_out)
@@ -875,6 +912,7 @@ impl Command {
   // Spawn child with piped stdin/stdout/stderr, multiplex non-blocking writes of `input` (POLLOUT)
   // and reads of stdout/stderr (POLLIN) via `poll` to prevent pipe-buffer deadlock on arbitrarily
   // large inputs (> 64 KiB), close stdin upon completion/EPIPE, drain stdout/stderr to EOF, and reap.
+  @cfg("!windows")
   pub fn output_with_stdin(self, input: Slice<u8>) -> Result<CmdOutput, i32> with { Env, Ffi, Alloc } {
     let p_in = proc_create_pipe()?
     let in_r = proc_pipe_r(p_in)
@@ -1131,6 +1169,929 @@ impl Command {
   }
 }
 
+@cfg("!windows")
 pub fn current_pid() -> i32 with { Env } {
   proc_posix_getpid()
+}
+
+// ---- Windows ----
+
+// `Child` and the calls of `Command` that start a program, on Windows.
+//
+// A program that cannot be found or started gives `Err` with the code from `GetLastError`; on other
+// systems the child process ends with status 127 instead. `kill_signal(sig)` always ends the process
+// at once, with status `128 + sig`, so that the status is the same as on other systems.
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("CreatePipe")
+extern "C" fn win_create_pipe(
+  read_end: u64,
+  write_end: u64,
+  security: u64,
+  bytes: u32,
+) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("DuplicateHandle")
+extern "C" fn win_duplicate(
+  from: u64,
+  h: u64,
+  to: u64,
+  out: u64,
+  access: u32,
+  inherit: i32,
+  options: u32,
+) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("CreateProcessW")
+extern "C" fn win_create_process(
+  program: u64,
+  line: u64,
+  process_security: u64,
+  thread_security: u64,
+  inherit: i32,
+  flags: u32,
+  environment: u64,
+  directory: u64,
+  startup: u64,
+  out: u64,
+) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("InitializeProcThreadAttributeList")
+extern "C" fn win_attribute_list(list: u64, count: u32, flags: u32, bytes: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("UpdateProcThreadAttribute")
+extern "C" fn win_set_attribute(
+  list: u64,
+  flags: u32,
+  attribute: u64,
+  value: u64,
+  bytes: usize,
+  old: u64,
+  old_bytes: u64,
+) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("DeleteProcThreadAttributeList")
+extern "C" fn win_delete_list(list: u64) with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("WaitForSingleObject")
+extern "C" fn win_wait(h: u64, ms: u32) -> u32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetExitCodeProcess")
+extern "C" fn win_exit_code(h: u64, out: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("TerminateProcess")
+extern "C" fn win_terminate(h: u64, code: u32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetCurrentProcessId")
+extern "C" fn win_process_id() -> u32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("CreateThread")
+extern "C" fn win_create_thread(
+  security: u64,
+  stack: usize,
+  start: FnPtr,
+  arg: u64,
+  flags: u32,
+  id: u64,
+) -> u64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetEnvironmentStringsW")
+extern "C" fn win_environment() -> u64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("FreeEnvironmentStringsW")
+extern "C" fn win_free_environment(p: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("CompareStringOrdinal")
+extern "C" fn win_compare(
+  a: u64,
+  a_units: i32,
+  b: u64,
+  b_units: i32,
+  ignore_case: i32,
+) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetFileAttributesW")
+extern "C" fn win_program_attributes(path: u64) -> u32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetSystemDirectoryW")
+extern "C" fn win_system_directory(out: u64, units: u32) -> u32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetEnvironmentVariableW")
+extern "C" fn win_program_variable(name: u64, out: u64, units: u32) -> u32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetConsoleCP")
+extern "C" fn win_console_page() -> u32 with { Ffi }
+
+@cfg(windows)
+@link_name("calloc")
+extern "C" fn win_proc_alloc(n: usize, bytes: usize) -> u64 with { Ffi }
+
+@cfg(windows)
+@link_name("realloc")
+extern "C" fn win_proc_grow(p: u64, bytes: usize) -> u64 with { Ffi }
+
+@cfg(windows)
+@link_name("memcpy")
+extern "C" fn win_proc_copy(to: u64, from: u64, bytes: usize) -> u64 with { Ffi }
+
+@cfg(windows)
+@link_name("free")
+extern "C" fn win_proc_free(p: u64) with { Ffi }
+
+@cfg(windows)
+const WIN_INVALID: i32 = 6  // ERROR_INVALID_HANDLE
+@cfg(windows)
+const WIN_BAD_ARGUMENT: i32 = 87  // ERROR_INVALID_PARAMETER
+@cfg(windows)
+const WIN_THIS_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@cfg(windows)
+fn win_code() -> i32 with { Ffi } { win_get_error() as i32 }
+
+@cfg(windows)
+pub fn current_pid() -> i32 with { Env } {
+  provide { Ffi } { return win_process_id() as i32 }
+}
+
+// ---- The command line ----
+
+@cfg(windows)
+fn win_add_backslashes(inout out: StrBuf, n: usize) with { Alloc } {
+  for _i in 0..n { out.push_byte(b'\\') }
+}
+
+/// Add an argument so that `CommandLineToArgvW` and the C library of the program read it back.
+/// Backslashes count only before a quote, where each needs another one.
+@cfg(windows)
+fn win_add_arg(inout out: StrBuf, arg: Slice<u8>) with { Alloc } {
+  let mut quote = arg.len == 0
+  for i in 0..arg.len {
+    let b = arg[i]
+    if b == b' ' || b == b'\t' || b == b'\n' || b == 11 || b == b'"' { quote = true }
+  }
+  if !quote {
+    out.push_str(arg)
+    return
+  }
+  out.push_byte(b'"')
+  let mut slashes: usize = 0
+  for i in 0..arg.len {
+    let b = arg[i]
+    if b == b'\\' {
+      slashes = slashes + 1
+    } else {
+      if b == b'"' { win_add_backslashes(inout out, slashes + 1) }
+      slashes = 0
+    }
+    out.push_byte(b)
+  }
+  win_add_backslashes(inout out, slashes)
+  out.push_byte(b'"')
+}
+
+/// Add an argument for a `.cmd` or `.bat` file. `cmd.exe` reads the line before the file does: it
+/// runs what follows `&` or `|` outside of quotes, and puts variables in place of `%NAME%` also in
+/// quotes. So everything but plain characters is quoted, a quote is doubled, and `%` becomes
+/// `%%cd:~,%`, which is an empty part of a variable and the `%`.
+@cfg(windows)
+fn win_add_batch_arg(inout out: StrBuf, arg: Slice<u8>) with { Alloc } {
+  let mut quote = arg.len == 0
+  for i in 0..arg.len {
+    let b = arg[i]
+    let plain = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+      || b >= 128 || win_has_byte("#$*+-./:?@\\_", b)
+    if !plain || (b == b'\\' && i + 1 == arg.len) { quote = true }
+  }
+  if quote { out.push_byte(b'"') }
+  let mut slashes: usize = 0
+  for i in 0..arg.len {
+    let b = arg[i]
+    if b == b'\\' {
+      slashes = slashes + 1
+    } else {
+      if b == b'"' {
+        win_add_backslashes(inout out, slashes)
+        out.push_byte(b'"')
+      } else if b == b'%' {
+        out.push_str("%%cd:~,")
+      }
+      slashes = 0
+    }
+    out.push_byte(b)
+  }
+  if quote {
+    win_add_backslashes(inout out, slashes)
+    out.push_byte(b'"')
+  }
+}
+
+@cfg(windows)
+fn win_ends_with_ci(s: Slice<u8>, lower: Slice<u8>) -> bool {
+  if s.len < lower.len { return false }
+  let from = s.len - lower.len
+  for i in 0..lower.len {
+    let at = from + i
+    if at >= s.len { return false }
+    let b = s[at]
+    let small = if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+    if small != lower[i] { return false }
+  }
+  true
+}
+
+@cfg(windows)
+fn win_is_batch(program: Slice<u8>) -> bool {
+  win_ends_with_ci(program, ".cmd") || win_ends_with_ci(program, ".bat")
+}
+
+// ---- Finding the program ----
+
+/// A path for `CreateProcessW` and `cmd.exe`, which need `\\`.
+@cfg(windows)
+fn win_native(s: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::with_cap(s.len)
+  for i in 0..s.len { out.push_byte(if s[i] == b'/' { b'\\' } else { s[i] }) }
+  out
+}
+
+@cfg(windows)
+fn win_is_program(path: Slice<u8>) -> bool with { Ffi, Alloc } {
+  let w = win_wide(path)
+  let attributes = win_program_attributes(Ffi.buf_ptr(w))
+  w.free()
+  attributes != 0xFFFF_FFFF && (attributes & 0x10) == 0
+}
+
+/// Whether the last part of a path has an extension that Windows can start.
+@cfg(windows)
+fn win_has_extension(path: Slice<u8>) -> bool {
+  win_ends_with_ci(path, ".exe") || win_ends_with_ci(path, ".com") || win_is_batch(path)
+}
+
+/// Make `path` the file that it names, with an extension from `PATHEXT` if it has none.
+@cfg(windows)
+fn win_resolve(inout path: StrBuf, extensions: Slice<u8>) -> bool with { Ffi, Alloc } {
+  if win_has_extension(path.as_slice()) && win_is_program(path.as_slice()) { return true }
+  let bare = StrBuf::from_slice(path.as_slice())
+  defer { bare.free() }
+  let mut start: usize = 0
+  for i in 0..extensions.len + 1 {
+    let ends = if i < extensions.len { extensions[i] == b';' } else { true }
+    if ends {
+      if start < i && i <= extensions.len {
+        let one = extensions[start..i]
+        if win_has_extension(one) {
+          path.push_str(one)
+          if win_is_program(path.as_slice()) { return true }
+          path.clear()
+          path.push_str(bare.as_slice())
+        }
+      }
+      start = i + 1
+    }
+  }
+  false
+}
+
+@cfg(windows)
+fn win_variable(name: Slice<u8>) -> StrBuf with { Ffi, Alloc } {
+  let w = win_wide(name)
+  defer { w.free() }
+  let mut out = StrBuf::new()
+  let units = win_program_variable(Ffi.buf_ptr(w), 0, 0)
+  if units == 0 { return out }
+  let mut value = Buf<u16>::new()
+  defer { value.free() }
+  value.resize(units as usize, 0)
+  let n = win_program_variable(Ffi.buf_ptr(w), Ffi.buf_ptr(value), units)
+  if n < units { win_append_utf8(inout out, Ffi.buf_ptr(value), n as usize) }
+  out
+}
+
+@cfg(windows)
+fn win_system_path(name: Slice<u8>) -> StrBuf with { Ffi, Alloc } {
+  let mut dir = Buf<u16>::new()
+  defer { dir.free() }
+  dir.resize(300, 0)
+  let n = win_system_directory(Ffi.buf_ptr(dir), 300)
+  let mut out = StrBuf::new()
+  if n < 300 { win_append_utf8(inout out, Ffi.buf_ptr(dir), n as usize) }
+  out.push_byte(b'\\')
+  out.push_str(name)
+  out
+}
+
+@cfg(windows)
+fn win_next_semicolon(s: Slice<u8>, from: usize) -> usize {
+  let mut i = from
+  while i < s.len && s[i] != b';' { i = i + 1 }
+  i
+}
+
+// ---- Threads that read and write pipes ----
+
+// The state of a thread: the handle, the address of the bytes, how many there are, and the space.
+@cfg(windows)
+extern "C" fn win_drain(state: u64) -> u32 with { Ffi } {
+  let h = Ffi.read_u64(state)
+  let mut n: u64 = 0
+  let mut space: u64 = 0
+  let mut data: u64 = 0
+  let mut done: [2]u32 = [0; 2]
+  while true {
+    if space - n < 32768 {
+      let more = space * 2 + 65536
+      let grown = win_proc_grow(data, more as usize)
+      if grown == 0 { break }
+      data = grown
+      space = more
+      Ffi.write_u64(state + 8, data)
+    }
+    let room = space - n
+    let part: u32 = if room > 1048576 { 1048576 } else { room as u32 }
+    if win_read_file(h, data + n, part, Ffi.slice_ptr(done[0..2]), 0) == 0 { break }
+    n = n + (Ffi.read_u32(Ffi.slice_ptr(done[0..2])) as u64)
+    Ffi.write_u64(state + 16, n)
+  }
+  0
+}
+
+@cfg(windows)
+extern "C" fn win_feed(state: u64) -> u32 with { Ffi } {
+  let h = Ffi.read_u64(state)
+  let data = Ffi.read_u64(state + 8)
+  let bytes = Ffi.read_u64(state + 16)
+  let mut at: u64 = 0
+  while at < bytes {
+    let n = win_write(h, data + at, (bytes - at) as usize)
+    if n <= 0 { break }
+    at = at + (n as u64)
+  }
+  let _ = win_close_handle(h)
+  0
+}
+
+@cfg(windows)
+fn win_drained(state: u64) -> Buf<u8> with { Ffi, Alloc } {
+  let n = Ffi.read_u64(state + 16)
+  let data = Ffi.read_u64(state + 8)
+  let out = BufU8::zeros(n as usize)
+  if n > 0 { let _ = win_proc_copy(Ffi.buf_ptr(out), data, n as usize) }
+  win_proc_free(data)
+  win_proc_free(state)
+  out
+}
+
+@cfg(windows)
+fn win_join(thread: u64) with { Ffi } {
+  if thread != 0 {
+    let _ = win_wait(thread, 0xFFFF_FFFF)
+    let _ = win_close_handle(thread)
+  }
+}
+
+@cfg(windows)
+fn win_close_fd(fd: i32) with { Env } {
+  if fd >= 0 {
+    provide { Ffi } { let _ = win_close_handle(win_handle(fd)) }
+  }
+}
+
+/// The two ends of a pipe, which other programs do not inherit: the one to read in the low half.
+@cfg(windows)
+fn win_pipe() -> Result<u64, i32> with { Ffi } {
+  let mut ends: [2]u64 = [0; 2]
+  let p = Ffi.slice_ptr(ends[0..2])
+  if win_create_pipe(p, p + 8, 0, 65536) == 0 { return Err(win_code()) }
+  Ok((Ffi.read_u64(p) & 0xFFFF_FFFF) | (Ffi.read_u64(p + 8) << 32))
+}
+
+@cfg(windows)
+fn win_pipe_read(pair: u64) -> i32 { (pair & 0xFFFF_FFFF) as i32 }
+
+@cfg(windows)
+fn win_pipe_write(pair: u64) -> i32 { (pair >> 32) as i32 }
+
+@cfg(windows)
+fn win_read_pipe(fd: i32, inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Ffi, Alloc } {
+  if fd < 0 { return Err(WIN_INVALID) }
+  if max_bytes == 0 { return Ok(0) }
+  let tmp = BufU8::zeros(max_bytes)
+  defer { tmp.free() }
+  let n = win_read(fd, Ffi.buf_ptr(tmp), max_bytes, 0)
+  if n < 0 { return Err(win_code()) }
+  let count = n as usize
+  if count <= tmp.len { dst.extend_slice(tmp.slice(0, count)) }
+  Ok(count)
+}
+
+@cfg(windows)
+fn win_read_pipe_all(fd: i32) -> Result<Buf<u8>, i32> with { Ffi, Alloc } {
+  let mut out = BufU8::new()
+  while true {
+    let n = match win_read_pipe(fd, inout out, 65536) {
+      Ok(k) => k,
+      Err(e) => {
+        out.free()
+        return Err(e)
+      }
+    }
+    if n == 0 { break }
+  }
+  Ok(out)
+}
+
+// ---- Child ----
+
+@cfg(windows)
+pub linear struct Child {
+  process: u64,
+  pid_val: i32,
+  waited: bool,
+  exit_code: i32,
+  stdin_fd: i32,
+  stdout_fd: i32,
+  stderr_fd: i32,
+}
+
+@cfg(windows)
+impl Child {
+  pub fn pid(self) -> i32 {
+    self.pid_val
+  }
+
+  pub fn write_stdin(inout self, data: Slice<u8>) -> Result<usize, i32> with { Env, Ffi } {
+    if self.stdin_fd < 0 { return Err(WIN_INVALID) }
+    if data.len == 0 { return Ok(0) }
+    let n = win_write_fd(self.stdin_fd, Ffi.slice_ptr(data), data.len)
+    if n < 0 { return Err(win_code()) }
+    Ok(n as usize)
+  }
+
+  pub fn write_stdin_all(inout self, data: Slice<u8>) -> Result<usize, i32> with { Env, Ffi } {
+    let mut off: usize = 0
+    while off < data.len {
+      let n = self.write_stdin(data[off..data.len])?
+      if n == 0 { return Err(29) }  // ERROR_WRITE_FAULT
+      off = off + n
+    }
+    Ok(off)
+  }
+
+  pub fn close_stdin(inout self) with { Env } {
+    win_close_fd(self.stdin_fd)
+    self.stdin_fd = -1
+  }
+
+  pub fn read_stdout(inout self, inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Env, Ffi, Alloc } {
+    win_read_pipe(self.stdout_fd, inout dst, max_bytes)
+  }
+
+  pub fn read_stderr(inout self, inout dst: Buf<u8>, max_bytes: usize) -> Result<usize, i32> with { Env, Ffi, Alloc } {
+    win_read_pipe(self.stderr_fd, inout dst, max_bytes)
+  }
+
+  pub fn read_stdout_all(inout self) -> Result<Buf<u8>, i32> with { Env, Ffi, Alloc } {
+    win_read_pipe_all(self.stdout_fd)
+  }
+
+  pub fn read_stderr_all(inout self) -> Result<Buf<u8>, i32> with { Env, Ffi, Alloc } {
+    win_read_pipe_all(self.stderr_fd)
+  }
+
+  pub fn wait(move self) -> Result<i32, i32> with { Env, Ffi, Alloc } {
+    let process = self.process
+    let already = self.waited
+    let cached = self.exit_code
+    win_close_fd(self.stdin_fd)
+    win_close_fd(self.stdout_fd)
+    win_close_fd(self.stderr_fd)
+    consume(move self)
+    let code = if already { Ok(cached) } else { win_wait_exit(process, 0xFFFF_FFFF) }
+    let _ = win_close_handle(process)
+    code
+  }
+
+  pub fn try_wait(inout self) -> Result<Option<i32>, i32> with { Env, Ffi, Alloc } {
+    if !self.waited {
+      if win_wait(self.process, 0) != 0 { return Ok(None) }  // WAIT_TIMEOUT
+      let code = win_wait_exit(self.process, 0)?
+      self.waited = true
+      self.exit_code = code
+    }
+    Ok(Some(self.exit_code))
+  }
+
+  pub fn kill_signal(inout self, sig: i32) -> Result<bool, i32> with { Env, Ffi } {
+    if self.waited { return Ok(false) }
+    if win_terminate(self.process, (128 + sig) as u32) == 0 {
+      let err = win_code()
+      // A process that has ended refuses this; `kill` accepts it until the parent waits.
+      if win_wait(self.process, 0) != 0 { return Err(err) }
+    }
+    Ok(true)
+  }
+
+  pub fn kill(inout self) -> Result<bool, i32> with { Env, Ffi } {
+    self.kill_signal(SIGKILL)
+  }
+
+  pub fn drop(move self) with { Env } {
+    win_close_fd(self.stdin_fd)
+    win_close_fd(self.stdout_fd)
+    win_close_fd(self.stderr_fd)
+    provide { Ffi } { let _ = win_close_handle(self.process) }
+  }
+}
+
+@cfg(windows)
+fn win_wait_exit(process: u64, ms: u32) -> Result<i32, i32> with { Ffi } {
+  if win_wait(process, ms) != 0 { return Err(win_code()) }
+  let mut code: [2]u32 = [0; 2]
+  let p = Ffi.slice_ptr(code[0..2])
+  if win_exit_code(process, p) == 0 { return Err(win_code()) }
+  Ok(Ffi.read_i32(p))
+}
+
+// ---- Command ----
+
+/// The part of a list of texts, each with a 0 after it, that starts at `offs[i]`.
+@cfg(windows)
+fn win_text(data: Buf<u8>, offs: Buf<usize>, i: usize) -> Slice<u8> {
+  if i >= offs.len { return "" }
+  let from = offs[i]
+  let next = i + 1
+  let to = if next < offs.len { offs[next] } else { data.len }
+  if from < to && to <= data.len { return data.slice(from, to - 1) }
+  ""
+}
+
+@cfg(windows)
+fn win_has_byte(s: Slice<u8>, b: u8) -> bool {
+  for i in 0..s.len {
+    if s[i] == b { return true }
+  }
+  false
+}
+
+/// The environment of this process: each variable ends with a 0, and another 0 ends the block.
+@cfg(windows)
+fn win_own_environment() -> Buf<u16> with { Ffi, Alloc } {
+  let mut out = Buf<u16>::new()
+  let from = win_environment()
+  if from != 0 {
+    let mut at = from
+    while Ffi.read_u16(at) != 0 {
+      while Ffi.read_u16(at) != 0 {
+        out.push(Ffi.read_u16(at))
+        at = at + 2
+      }
+      out.push(0)
+      at = at + 2
+    }
+    let _ = win_free_environment(from)
+  }
+  out.push(0)
+  out
+}
+
+/// Set a variable at its place: Windows wants the names sorted.
+@cfg(windows)
+fn win_env_put(inout block: Buf<u16>, name: Buf<u16>, value: Buf<u16>) with { Ffi, Alloc } {
+  let mut out = Buf<u16>::new()
+  defer { out.free() }
+  let base = Ffi.buf_ptr(block)
+  let mut at: usize = 0
+  let mut added = false
+  while true {
+    let units = win_wide_len(base + (at as u64) * 2)
+    // The names of some hidden variables start with `=`.
+    let mut n: usize = 1
+    while n < units && win_unit(block, at + n) != 61 { n = n + 1 }
+    let order = if units == 0 {
+      3
+    } else {
+      win_compare(base + (at as u64) * 2, n as i32, Ffi.buf_ptr(name), name.len as i32 - 1, 1)
+    }
+    if order == 3 && !added {
+      for i in 0..name.len { out.push(if name[i] == 0 { 61 } else { name[i] }) }
+      for i in 0..value.len { out.push(value[i]) }
+      added = true
+    }
+    if units == 0 { break }
+    if order != 2 {
+      for i in 0..units + 1 { out.push(win_unit(block, at + i)) }
+    }
+    at = at + units + 1
+  }
+  out.push(0)
+  block.clear()
+  for i in 0..out.len { block.push(out[i]) }
+}
+
+@cfg(windows)
+impl Command {
+  /// The value that the program will have for a variable which is set here.
+  fn own_variable(self, name: Slice<u8>) -> Slice<u8> {
+    let mut i = self.env_key_offs.len
+    while i > 0 {
+      i = i - 1
+      let key = win_text(self.env_keys, self.env_key_offs, i)
+      if key.len == name.len && win_ends_with_ci(key, name) {
+        return win_text(self.env_vals, self.env_val_offs, i)
+      }
+    }
+    ""
+  }
+
+  /// The file to start: the program itself if it is a path, or the first one in `PATH`. The working
+  /// directory is not searched, as on other systems.
+  pub fn find_program(self) -> StrBuf with { Ffi, Alloc } {
+    let name = self.program.as_slice()
+    let mut extensions = win_variable("PATHEXT")
+    defer { extensions.free() }
+    if extensions.len() == 0 { extensions.push_str(".COM;.EXE;.BAT;.CMD") }
+    let drive = name.len > 1 && name[1] == b':'
+    if drive || win_has_byte(name, b'/') || win_has_byte(name, b'\\') {
+      let mut path = StrBuf::new()
+      let rooted = drive || (name.len > 0 && path_is_sep(name[0]))
+      if self.has_cwd && !rooted {
+        path.push_str(self.cwd_buf.as_slice())
+        path.push_byte(b'/')
+      }
+      path.push_str(name)
+      let _ = win_resolve(inout path, extensions.as_slice())
+      return path
+    }
+    let inherited = win_variable("PATH")
+    defer { inherited.free() }
+    let own = self.own_variable("path")
+    let dirs = if own.len > 0 { own } else { inherited.as_slice() }
+    let mut at: usize = 0
+    while at < dirs.len {
+      let end = win_next_semicolon(dirs, at)
+      if at < end && end <= dirs.len {
+        let mut path = StrBuf::new()
+        let dir = dirs[at..end]
+        for i in 0..dir.len {
+          if dir[i] != b'"' { path.push_byte(dir[i]) }
+        }
+        path.push_byte(b'/')
+        path.push_str(name)
+        if win_resolve(inout path, extensions.as_slice()) { return path }
+        path.free()
+      }
+      at = end + 1
+    }
+    let mut path = win_system_path(name)
+    let _ = win_resolve(inout path, extensions.as_slice())
+    path
+  }
+
+  fn command_line(self, program: Slice<u8>) -> Result<StrBuf, i32> with { Ffi, Alloc } {
+    let batch = win_is_batch(program)
+    let mut out = StrBuf::new()
+    if batch {
+      // Extensions on, delayed `!NAME!` variables off, no AutoRun commands
+      out.push_str("cmd.exe /e:ON /v:OFF /d /c \"\"")
+      out.push_str(program)
+      out.push_byte(b'"')
+    } else {
+      win_add_arg(inout out, self.program.as_slice())
+    }
+    for i in 0..self.args_offs.len {
+      let arg = win_text(self.args_data, self.args_offs, i)
+      // `cmd.exe` would end the command at the end of a line.
+      if win_has_byte(arg, 0) || (batch && (win_has_byte(arg, b'\n') || win_has_byte(arg, b'\r'))) {
+        out.free()
+        return Err(WIN_BAD_ARGUMENT)
+      }
+      out.push_byte(b' ')
+      if batch { win_add_batch_arg(inout out, arg) } else { win_add_arg(inout out, arg) }
+    }
+    if batch { out.push_byte(b'"') }
+    Ok(out)
+  }
+
+  /// Start the program with these descriptors as its standard streams; -1 is the stream of this
+  /// process. The program inherits no other handle.
+  fn start(self, in_fd: i32, out_fd: i32, err_fd: i32) -> Result<Child, i32> with { Env, Ffi, Alloc } {
+    let name = self.program.as_slice()
+    if name.len == 0 || win_has_byte(name, 0) || win_has_byte(name, b'"') {
+      return Err(WIN_BAD_ARGUMENT)
+    }
+    let found = self.find_program()
+    defer { found.free() }
+    if !win_is_program(found.as_slice()) { return Err(2) }  // ERROR_FILE_NOT_FOUND
+    let program = win_native(found.as_slice())
+    defer { program.free() }
+    let line = self.command_line(program.as_slice())?
+    defer { line.free() }
+    let shell = win_system_path("cmd.exe")
+    defer { shell.free() }
+    let file = win_wide(if win_is_batch(program.as_slice()) { shell.as_slice() } else { program.as_slice() })
+    defer { file.free() }
+    let wide_line = win_wide(line.as_slice())
+    defer { wide_line.free() }
+    let dir = win_native(self.cwd_buf.as_slice())
+    defer { dir.free() }
+    let wide_dir = win_wide(dir.as_slice())
+    defer { wide_dir.free() }
+
+    let mut block = win_own_environment()
+    defer { block.free() }
+    for i in 0..self.env_key_offs.len {
+      let key = win_wide(win_text(self.env_keys, self.env_key_offs, i))
+      let value = win_wide(win_text(self.env_vals, self.env_val_offs, i))
+      if key.len > 1 { win_env_put(inout block, key, value) }
+      key.free()
+      value.free()
+    }
+
+    // STARTUPINFOEXW, PROCESS_INFORMATION, the handles to inherit, the size of the attribute list
+    let info = BufU64::zeros(24)
+    defer { info.free() }
+    let startup = Ffi.buf_ptr(info)
+    let process = startup + 112
+    let inherit = startup + 136
+    Ffi.write_u32(startup, 112)
+    Ffi.write_u32(startup + 60, 0x100)  // STARTF_USESTDHANDLES
+    let fds: [3]i32 = [in_fd, out_fd, err_fd]
+    let mut count: u64 = 0
+    for i in 0..3 {
+      let from = win_handle(if fds[i] >= 0 { fds[i] } else { i as i32 })
+      if from != 0 && from != WIN_THIS_PROCESS {
+        let to = inherit + count * 8
+        // DUPLICATE_SAME_ACCESS
+        if win_duplicate(WIN_THIS_PROCESS, from, WIN_THIS_PROCESS, to, 0, 1, 2) != 0 {
+          Ffi.write_u64(startup + 80 + (i as u64) * 8, Ffi.read_u64(to))
+          count = count + 1
+        }
+      }
+    }
+    let _ = win_attribute_list(0, 1, 0, startup + 160)
+    let list = BufU8::zeros(Ffi.read_u64(startup + 160) as usize + 16)
+    defer { list.free() }
+    let attributes = (Ffi.buf_ptr(list) + 15) & 0xFFFF_FFFF_FFFF_FFF0
+    let _ = win_attribute_list(attributes, 1, 0, startup + 160)
+    if count > 0 {
+      // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+      let _ = win_set_attribute(attributes, 0, 0x20002, inherit, (count * 8) as usize, 0, 0)
+    }
+    Ffi.write_u64(startup + 104, attributes)
+
+    // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+    let mut flags: u32 = 0x0008_0400
+    // CREATE_NO_WINDOW: a windowed program would show a console for each program that it starts.
+    if win_console_page() == 0 { flags = flags | 0x0800_0000 }
+    let ok = win_create_process(
+      Ffi.buf_ptr(file), Ffi.buf_ptr(wide_line), 0, 0, if count > 0 { 1 } else { 0 }, flags,
+      Ffi.buf_ptr(block), if self.has_cwd { Ffi.buf_ptr(wide_dir) } else { 0 },
+      startup, process
+    )
+    let err = win_code()
+    win_delete_list(attributes)
+    let mut k: u64 = 0
+    while k < count {
+      let _ = win_close_handle(Ffi.read_u64(inherit + k * 8))
+      k = k + 1
+    }
+    if ok == 0 { return Err(err) }
+    let _ = win_close_handle(Ffi.read_u64(process + 8))
+    Ok(Child {
+      process: Ffi.read_u64(process),
+      pid_val: Ffi.read_i32(process + 16),
+      waited: false,
+      exit_code: 0,
+      stdin_fd: -1,
+      stdout_fd: -1,
+      stderr_fd: -1,
+    })
+  }
+
+  /// Start the program with pipes for the streams that `in_piped` and `out_piped` ask for.
+  fn start_piped(self, in_piped: bool, out_piped: bool) -> Result<Child, i32> with { Env, Ffi, Alloc } {
+    let mut fds: [6]i32 = [-1; 6]
+    let mut failed: i32 = 0
+    for i in 0..3 {
+      if failed == 0 && (if i == 0 { in_piped } else { out_piped }) {
+        match win_pipe() {
+          Ok(pair) => {
+            fds[i] = win_pipe_read(pair)
+            fds[i + 3] = win_pipe_write(pair)
+          }
+          Err(e) => { failed = e }
+        }
+      }
+    }
+    let started = if failed == 0 { self.start(fds[0], fds[4], fds[5]) } else { Err(failed) }
+    // The program has its own copies of its ends.
+    win_close_fd(fds[0])
+    win_close_fd(fds[4])
+    win_close_fd(fds[5])
+    match started {
+      Ok(child) => {
+        let mut c = child
+        c.stdin_fd = fds[3]
+        c.stdout_fd = fds[1]
+        c.stderr_fd = fds[2]
+        Ok(c)
+      }
+      Err(e) => {
+        win_close_fd(fds[3])
+        win_close_fd(fds[1])
+        win_close_fd(fds[2])
+        Err(e)
+      }
+    }
+  }
+
+  pub fn spawn(self) -> Result < Child, i32 > with { Env, Ffi, Alloc } {
+    self.start_piped(self.pipe_stdin, false)
+  }
+
+  pub fn spawn_piped(self) -> Result<Child, i32> with { Env, Ffi, Alloc } {
+    self.start_piped(true, true)
+  }
+
+  pub fn output(self) -> Result<CmdOutput, i32> with { Env, Ffi, Alloc } {
+    self.collect(false, "")
+  }
+
+  pub fn output_with_stdin(self, input: Slice<u8>) -> Result<CmdOutput, i32> with { Env, Ffi, Alloc } {
+    self.collect(true, input)
+  }
+
+  /// Windows cannot wait for a pipe as `poll` does, so one thread writes the input, one reads the
+  /// errors, and this one reads the output. No pipe can then fill up and stop the program.
+  fn collect(self, in_piped: bool, input: Slice<u8>) -> Result<CmdOutput, i32> with { Env, Ffi, Alloc } {
+    let child0 = self.start_piped(in_piped, true)?
+    let mut child = child0
+    let errors = win_proc_alloc(4, 8)
+    let output = win_proc_alloc(4, 8)
+    Ffi.write_u64(errors, win_handle(child.stderr_fd))
+    Ffi.write_u64(output, win_handle(child.stdout_fd))
+    let mut writer: u64 = 0
+    let feed = win_proc_alloc(4, 8)
+    if in_piped {
+      Ffi.write_u64(feed, win_handle(child.stdin_fd))
+      Ffi.write_u64(feed + 8, Ffi.slice_ptr(input))
+      Ffi.write_u64(feed + 16, input.len as u64)
+      child.stdin_fd = -1  // `win_feed` closes it
+      writer = win_create_thread(0, 0, win_feed, feed, 0, 0)
+      if writer == 0 { let _ = win_feed(feed) }
+    }
+    let reader = win_create_thread(0, 0, win_drain, errors, 0, 0)
+    let _ = win_drain(output)
+    if reader == 0 { let _ = win_drain(errors) }
+    win_join(reader)
+    win_join(writer)
+    win_proc_free(feed)
+    let out = win_drained(output)
+    let err = win_drained(errors)
+    let code = match child.wait() {
+      Ok(c) => c,
+      Err(e) => {
+        out.free()
+        err.free()
+        return Err(e)
+      }
+    }
+    Ok(CmdOutput { status: code, stdout: out, stderr: err })
+  }
 }

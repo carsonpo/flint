@@ -20,17 +20,19 @@ fn print_check_usage() {
 
 fn print_build_usage() {
     eprintln!(
-        "usage: flint build <file> [--target arm64|x86_64-linux|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--strict-termination] [--emit exe|obj|staticlib|cdylib|py|header|js] [--no-glue] [-o <out>] [--header <out.h>] [-O0|-O1|-Os|-Oz] [--timings] [--no-cache] [--error-format=human|json]\n\
+        "usage: flint build <file> [--target arm64|arm64-linux|x86_64-linux|x86_64-windows|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--strict-termination] [--emit exe|obj|staticlib|cdylib|py|header|js] [--no-glue] [--stack-size <bytes>] [--gui] [-o <out>] [--header <out.h>] [-O0|-O1|-Os|-Oz] [--timings] [--no-cache] [--error-format=human|json]\n\
          \n\
          Compile a verified Flint program directly to a native executable, library, or WebAssembly module.\n\
          \n\
          Options:\n\
-         \t--target <arch>             Target: arm64 (default), x86_64-linux, or wasm32\n\
+         \t--target <arch>             Target: arm64 (macOS, default), arm64-linux, x86_64-linux, x86_64-windows, or wasm32\n\
          \t--simd <level>              x86-64 SIMD level: sse2 (default), avx2, avx512, or auto\n\
          \t--cfg <name>                Enable a conditional `@cfg(<name>)` flag (repeatable)\n\
          \t--strict-termination        Reject (F401) verified functions calling unproven functions\n\
          \t--emit <kind>               Output kind: exe (default), obj, staticlib, cdylib, py, header, js\n\
          \t--no-glue                   Omit JS/TS glue files when targeting wasm32\n\
+         \t--gui                       Make a windowed program without a console (x86_64-windows)\n\
+         \t--stack-size <bytes>        Stack size of a wasm32 module (default: 65536)\n\
          \t-o <out>                    Output file path\n\
          \t--header <out.h>            Write generated C header to <out.h>\n\
          \t-O0 | -O1 | -Os | -Oz       Optimization level (default: -O1)\n\
@@ -240,7 +242,7 @@ pub(crate) fn cmd_check(args: &[String]) -> i32 {
 pub(crate) fn resolve_target_config(target: &str, simd_opt: &str) -> Result<TargetConfig, String> {
     match target {
         "wasm32" => Ok(TargetConfig::wasm32()),
-        "x86_64-linux" => {
+        "x86_64-linux" | "x86_64-windows" => {
             let simd = match simd_opt {
                 "sse2" | "128" | "" => SimdWidth::W128,
                 "avx2" | "256" => SimdWidth::W256,
@@ -252,8 +254,12 @@ pub(crate) fn resolve_target_config(target: &str, simd_opt: &str) -> Result<Targ
                     ));
                 }
             };
+            if target == "x86_64-windows" {
+                return Ok(TargetConfig::x86_64_windows(simd));
+            }
             Ok(TargetConfig::x86_64(simd))
         }
+        "arm64-linux" => Ok(TargetConfig::arm64_linux()),
         _ => Ok(TargetConfig::arm64()),
     }
 }
@@ -270,6 +276,8 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
     let mut target_explicit = false;
     let mut emit = "exe";
     let mut no_glue = false;
+    let mut subsystem = Subsystem::Console;
+    let mut stack_size: Option<u32> = None;
     let mut opt_level: u8 = 1;
     let mut timings = false;
     let mut no_cache = false;
@@ -348,15 +356,31 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
                     target = match t.as_str() {
                         "arm64" | "native" => "arm64",
                         "x86_64" | "x86_64-linux" | "linux" => "x86_64-linux",
+                        "arm64-linux" | "aarch64-linux" => "arm64-linux",
+                        "x86_64-windows" | "windows" => "x86_64-windows",
                         "wasm" | "wasm32" => "wasm32",
                         other => {
-                            eprintln!("unsupported target `{other}` (use `arm64`, `x86_64-linux`, or `wasm32`)");
+                            eprintln!("unsupported target `{other}` (use `arm64`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, or `wasm32`)");
                             return 1;
                         }
                     };
                 }
             }
             "--no-glue" => no_glue = true,
+            "--gui" => subsystem = Subsystem::Gui,
+            "--stack-size" => {
+                i += 1;
+                let size = args.get(i).and_then(|v| v.parse().ok());
+                if !size.is_some_and(|s| STACK_SIZES.contains(&s)) {
+                    eprintln!(
+                        "`--stack-size` needs a number of bytes from {} to {}",
+                        STACK_SIZES.start(),
+                        STACK_SIZES.end()
+                    );
+                    return 1;
+                }
+                stack_size = size;
+            }
             "--simd" => {
                 i += 1;
                 if let Some(s) = args.get(i) {
@@ -392,9 +416,13 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
         }
         target = "wasm32";
     }
+    if stack_size.is_some() && target != "wasm32" {
+        eprintln!("`--stack-size` is only for `--target wasm32` and `--emit js`");
+        return 1;
+    }
 
     let Some(file) = file else {
-        eprintln!("usage: flint build <file> [--target arm64|x86_64-linux|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--strict-termination] [--emit exe|obj|staticlib|cdylib|py|header|js] [--no-glue] [-o <out>] [--header <out.h>] [-O0|-O1|-Os|-Oz] [--timings] [--error-format=human|json]");
+        eprintln!("usage: flint build <file> [--target arm64|arm64-linux|x86_64-linux|x86_64-windows|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--strict-termination] [--emit exe|obj|staticlib|cdylib|py|header|js] [--no-glue] [--stack-size <bytes>] [--gui] [-o <out>] [--header <out.h>] [-O0|-O1|-Os|-Oz] [--timings] [--error-format=human|json]");
         return 1;
     };
     extra_cfgs.sort();
@@ -542,6 +570,15 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         println!("Generated C header `{out}` ({} bytes) in {total_ms:.2} ms", hdr.len());
         return 0;
+    }
+
+    if (target == "arm64-linux" || target == "x86_64-windows") && emit != "exe" && emit != "header" {
+        eprintln!("--emit {emit} is supported for `arm64` and `x86_64-linux` (`{target}` makes executables)");
+        return 1;
+    }
+    if subsystem == Subsystem::Gui && target != "x86_64-windows" {
+        eprintln!("--gui is an option for `--target x86_64-windows`");
+        return 1;
     }
 
     if emit == "obj" || emit == "staticlib" {
@@ -756,6 +793,7 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
         let wasm_opts = WasmOptOptions {
             opt_size: opt_level >= 2,
             strip_unused_runtime: opt_level >= 2 && no_glue,
+            stack_size,
         };
         let wasm_art = match compile_wasm_with_options(&ssa, &export_abis, wasm_opts) {
             Ok(w) => w,
@@ -917,6 +955,100 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
         }
         // Short-lived CLI process exits immediately; skip ~70ms AST/IR drop churn.
         std::mem::forget((prog, checked, ssa, x64_art));
+        return 0;
+    }
+
+    if target == "arm64-linux" {
+        let t0 = Instant::now();
+        let ssa = match lower_to_ssa_for_target(&prog, &checked, opt_level, tcfg) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SSA lowering error: {e}");
+                return 1;
+            }
+        };
+        let t_ir = t0.elapsed();
+        let t0 = Instant::now();
+        let art = match compile_ssa_arm64_linux(&ssa, false) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("arm64-linux codegen error: {e}");
+                return 1;
+            }
+        };
+        let t_codegen = t0.elapsed();
+        let out = out_path.unwrap_or_else(|| format!("{stem}.elf"));
+        if let Err(e) = write_program(&out, &art.binary) {
+            eprintln!("error writing `{out}`: {e}");
+            return 1;
+        }
+        if let Err(e) = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)) {
+            eprintln!("error setting +x on `{out}`: {e}");
+            return 1;
+        }
+        println!(
+            "Built Linux ARM64 ELF `{out}` ({} bytes, {} bytes code) in {:.2} ms",
+            art.binary.len(),
+            art.code_bytes,
+            t_total.elapsed().as_secs_f64() * 1000.0
+        );
+        if timings {
+            println!(
+                "  parse:   {:>6.3} ms\n  check:   {:>6.3} ms (Tier-1 bounds proven: {})\n  proof:   {:>6.3} ms\n  ssa+opt: {:>6.3} ms\n  arm64:   {:>6.3} ms",
+                t_parse.as_secs_f64() * 1000.0,
+                t_check.as_secs_f64() * 1000.0,
+                checked.proven_bounds_checks,
+                t_proof.as_secs_f64() * 1000.0,
+                t_ir.as_secs_f64() * 1000.0,
+                t_codegen.as_secs_f64() * 1000.0,
+            );
+        }
+        std::mem::forget((prog, checked, ssa, art));
+        return 0;
+    }
+
+    if target == "x86_64-windows" {
+        let t0 = Instant::now();
+        let ssa = match lower_to_ssa_for_target(&prog, &checked, opt_level, tcfg) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SSA lowering error: {e}");
+                return 1;
+            }
+        };
+        let t_ir = t0.elapsed();
+        let t0 = Instant::now();
+        let art = match compile_ssa_x86_64_windows(&ssa, subsystem) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("x86_64-windows codegen error: {e}");
+                return 1;
+            }
+        };
+        let t_codegen = t0.elapsed();
+        let out = out_path.unwrap_or_else(|| format!("{stem}.exe"));
+        if let Err(e) = write_program(&out, &art.binary) {
+            eprintln!("error writing `{out}`: {e}");
+            return 1;
+        }
+        println!(
+            "Built Windows x86-64 PE32+ `{out}` ({} bytes, {} bytes code) in {:.2} ms",
+            art.binary.len(),
+            art.code_bytes,
+            t_total.elapsed().as_secs_f64() * 1000.0
+        );
+        if timings {
+            println!(
+                "  parse:   {:>6.3} ms\n  check:   {:>6.3} ms (Tier-1 bounds proven: {})\n  proof:   {:>6.3} ms\n  ssa+opt: {:>6.3} ms\n  x86_64:  {:>6.3} ms",
+                t_parse.as_secs_f64() * 1000.0,
+                t_check.as_secs_f64() * 1000.0,
+                checked.proven_bounds_checks,
+                t_proof.as_secs_f64() * 1000.0,
+                t_ir.as_secs_f64() * 1000.0,
+                t_codegen.as_secs_f64() * 1000.0,
+            );
+        }
+        std::mem::forget((prog, checked, ssa, art));
         return 0;
     }
 

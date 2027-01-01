@@ -131,6 +131,7 @@ fn run_fl_test_file_all_backends(tag: &str, rel_path: &str) -> String {
         WasmOptOptions {
             opt_size: false,
             strip_unused_runtime: false,
+            ..Default::default()
         },
     )
     .unwrap_or_else(|e| panic!("[{tag}] wasm32 codegen failed: {e}"));

@@ -11,6 +11,7 @@ mod lsp;
 mod profile;
 mod py_emit;
 mod test_runner;
+mod windows_run;
 
 use bench::*;
 use build::*;
@@ -19,9 +20,10 @@ use profile::*;
 
 use flint_arm64::{
     compile_ssa_arm64, compile_ssa_arm64_dylib, compile_ssa_arm64_object,
-    compile_ssa_arm64_with_asm, compile_ssa_arm64_with_reloc,
+    compile_ssa_arm64_with_asm, compile_ssa_arm64_linux, compile_ssa_arm64_with_reloc,
 };
 use flint_check::{check, check_for_target};
+use flint_core::pe::Subsystem;
 use flint_core::{
     build_bsd_archive, build_sysv_archive, explain_code, should_use_color, Diag, Sha256, SimdWidth,
     SourceMap, TargetConfig,
@@ -31,8 +33,10 @@ use flint_proof::verify_program;
 use flint_syntax::{
     fingerprint_file_list, load_program_with_map,
 };
-use flint_wasm::{compile_wasm, compile_wasm_with_options, WasmOptOptions};
-use flint_x86_64::{compile_ssa_x86_64, compile_ssa_x86_64_object, compile_ssa_x86_64_so};
+use flint_wasm::{compile_wasm, compile_wasm_with_options, WasmOptOptions, STACK_SIZES};
+use flint_x86_64::{
+    compile_ssa_x86_64, compile_ssa_x86_64_object, compile_ssa_x86_64_so, compile_ssa_x86_64_windows,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -91,8 +95,8 @@ fn print_usage() {
          \n\
          Commands:\n\
          \tflint check <file> [--cfg <name>]... [--strict-termination] [--error-format=human|json] [--json] [--no-cache]\n\
-         \tflint test <file> [--filter|-f <substr>]... [--list] [--jobs|-j <N>] [--target arm64|x86_64-linux|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--error-format=human|json]\n\
-         \tflint build <file> [--target arm64|x86_64-linux|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--strict-termination] [--emit exe|obj|staticlib|cdylib|py|header|js] [--no-glue] [-o <out>] [-O0|-O1] [--timings] [--no-cache] [--error-format=human|json]\n\
+         \tflint test <file> [--filter|-f <substr>]... [--list] [--jobs|-j <N>] [--target arm64|arm64-linux|x86_64-linux|x86_64-windows|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--error-format=human|json]\n\
+         \tflint build <file> [--target arm64|arm64-linux|x86_64-linux|x86_64-windows|wasm32] [--simd sse2|avx2|avx512|auto] [--cfg <name>]... [--strict-termination] [--emit exe|obj|staticlib|cdylib|py|header|js] [--no-glue] [--stack-size <bytes>] [-o <out>] [-O0|-O1] [--timings] [--no-cache] [--error-format=human|json]\n\
          \tflint profile <file> [--duration <sec>] [--folded] [-- <args...>]   (flamegraph + hot lines + spills + bounds)\n\
          \tflint explain --perf [--target arm64|x86_64-linux] <file> [fn]   (frame, per-loop cost/pressure/hazards, spills, bounds)\n\
          \tflint explain --bounds <file> [fn]   (every runtime-guarded bounds check with line & source)\n\

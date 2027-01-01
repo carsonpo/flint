@@ -187,14 +187,22 @@ fn low_bitmask_width(val: u64) -> Option<u32> {
 }
 
 pub fn compile_ssa_arm64(prog: &SsaProgram, ident: &str) -> Result<CompiledArtifact, String> {
-    compile_ssa_arm64_internal(prog, ident, Arm64Faults::default(), false)
+    compile_ssa_arm64_internal(prog, ident, Arm64Faults::default(), false, false)
 }
 
 pub fn compile_ssa_arm64_with_asm(
     prog: &SsaProgram,
     ident: &str,
 ) -> Result<CompiledArtifact, String> {
-    compile_ssa_arm64_internal(prog, ident, Arm64Faults::default(), true)
+    compile_ssa_arm64_internal(prog, ident, Arm64Faults::default(), true, false)
+}
+
+/// Compile for Linux on ARM64: a dynamic ELF64 executable.
+pub fn compile_ssa_arm64_linux(
+    prog: &SsaProgram,
+    record_asm: bool,
+) -> Result<CompiledArtifact, String> {
+    compile_ssa_arm64_internal(prog, "", Arm64Faults::default(), record_asm, true)
 }
 
 pub fn compile_ssa_arm64_with_faults(
@@ -202,7 +210,7 @@ pub fn compile_ssa_arm64_with_faults(
     ident: &str,
     faults: Arm64Faults,
 ) -> Result<CompiledArtifact, String> {
-    compile_ssa_arm64_internal(prog, ident, faults, false)
+    compile_ssa_arm64_internal(prog, ident, faults, false, false)
 }
 
 #[derive(Debug, Clone)]
@@ -532,8 +540,10 @@ fn compile_ssa_arm64_internal(
     ident: &str,
     faults: Arm64Faults,
     record_asm: bool,
+    linux: bool,
 ) -> Result<CompiledArtifact, String> {
     let mut a = Asm::with_record_asm(record_asm);
+    a.linux = linux;
 
     // Reachability pruning from `main` (or HTTP server handler) so unused WASM host imports aren't bound in native GOT.
     let fn_by_name: BTreeMap<&str, &SsaFn> =
@@ -624,6 +634,9 @@ fn compile_ssa_arm64_internal(
     a.add_symbol("__flint_ssa_mmap_file", mmap_file_lbl);
     a.add_symbol("__flint_ssa_parse_threads", parse_threads_lbl);
 
+    if linux && prog.http_server.is_some() {
+        return Err("`@http_server` programs are made for `arm64` and `x86_64-linux`".to_string());
+    }
     if let Some(http) = &prog.http_server {
         let handler_lbl = *fn_labels
             .get(&http.handler_fn)
@@ -651,6 +664,11 @@ fn compile_ssa_arm64_internal(
 
         // Entry wrapper: pass `(x0 = argv, x1 = argc)` to `main`, print returned scalar if non-void, exit 0.
         a.bind(entry_lbl);
+        if linux {
+            // The kernel leaves `argc` and then `argv` on the stack.
+            a.ldr_u64(0, 31, 0);
+            a.add_imm(1, 31, 8);
+        }
         a.stp_pre(29, 30, 31, -16);
         a.mov_sp(29, 31);
         a.mov_reg(2, 0); // x2 = argc
@@ -667,6 +685,9 @@ fn compile_ssa_arm64_internal(
             _ => {}
         }
         a.mov_imm64(0, 0);
+        if linux {
+            a.bl_import("_exit");
+        }
         a.ldp_post(29, 30, 31, 16);
         a.ret();
     }
@@ -789,9 +810,12 @@ fn compile_ssa_arm64_internal(
 
     let asm_listing = if record_asm { a.render_asm() } else { String::new() };
     let code_bytes = a.predicted_text_size();
-    let extra_dylibs = resolve_macos_dylib_links(&prog.links, &a.imports);
-    let binary =
-        MachOBuilder::build_with_links(a, entry_lbl, ident, &extra_dylibs).map_err(|e| e.0)?;
+    let binary = if linux {
+        crate::elf::build_exe(a, entry_lbl, &flint_ir::ssa::linux_so_names(&prog.links))?
+    } else {
+        let extra_dylibs = resolve_macos_dylib_links(&prog.links, &a.imports);
+        MachOBuilder::build_with_links(a, entry_lbl, ident, &extra_dylibs).map_err(|e| e.0)?
+    };
 
     Ok(CompiledArtifact {
         binary,

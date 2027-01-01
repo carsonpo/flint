@@ -20,8 +20,23 @@ This page is for Flint 0.1. Examine it before you select Flint for a project.
 |---|---|
 | macOS on ARM64 | Supported. |
 | Linux on x86-64 | Supported. |
+| Linux on ARM64 | Supported, for programs. `--emit` can only be `exe` or `header`. |
 | WebAssembly | Supported. It has no files and no threads. |
-| Windows, Linux on ARM64, macOS on Intel | Not supported. |
+| Windows on x86-64 | Supported, for programs. Refer to [Windows](#windows). |
+| Windows on ARM64, macOS on Intel | Not supported. |
+
+## Windows
+
+- The compiler makes programs, but no libraries: `--emit` can only be `exe` or `header`.
+- A program has no icon, version or manifest. A program that needs one must add it with another tool.
+- `@http_server` and functions that C calls with SIMD values do not compile.
+- Each C function outside of the C library needs the name of its DLL. Refer to [Link a library](BINDINGS.md#link-a-library).
+- An error in `std/fs.fl`, `std/io.fl`, `std/env.fl` and `std/process.fl` is the number from `GetLastError`, and not an `errno` number. 2 means on all systems that the file does not exist.
+- Text that a person types in a console must be ASCII. Text from a file or a pipe has no such limit.
+- A name on the disk that is not correct UTF-16 cannot be opened.
+- `pread` moves the position of the file for a moment. Do not use one `File` in two threads.
+- `kill` and `kill_signal` stop a program immediately. A program cannot receive a signal.
+- `tcp_bind_any` does not let a second program use the same port.
 
 ## Build
 

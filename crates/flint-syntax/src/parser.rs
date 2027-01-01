@@ -367,11 +367,23 @@ impl Parser {
                 break;
             }
             let mut attrs: Vec<Attr> = Vec::new();
+            let mut link_lib: Option<String> = None;
             let mut emitted_standalone_link = false;
             while *self.peek_kind() == TokenKind::At {
                 let a = self.parse_one_attr()?;
                 if a.name == "link" {
                     let specs = Self::parse_link_specs(&a)?;
+                    if let [(LinkKind::Lib, lib)] = specs.as_slice() {
+                        // `@cfg(windows) @link(lib = "...")` in front of an `extern fn` names the
+                        // DLL of that function, and `@cfg` stays with the function.
+                        if Self::is_windows_only(&attrs) && self.extern_fn_follows() {
+                            link_lib = Some(lib.clone());
+                            continue;
+                        }
+                        if attrs.iter().any(|x| x.name != "cfg") {
+                            link_lib = Some(lib.clone());
+                        }
+                    }
                     let link_cfg_attrs: Vec<Attr> =
                         attrs.iter().filter(|x| x.name == "cfg").cloned().collect();
                     for (kind, name) in specs {
@@ -430,7 +442,7 @@ impl Parser {
                 TokenKind::Theorem | TokenKind::Lemma => {
                     items.push(Item::Theorem(self.parse_theorem()?))
                 }
-                TokenKind::Extern => items.push(self.parse_extern_item(attrs, is_pub)?),
+                TokenKind::Extern => items.push(self.parse_extern_item(attrs, is_pub, link_lib)?),
                 TokenKind::Linear | TokenKind::Struct => {
                     items.push(Item::Struct(self.parse_struct(attrs, is_pub)?))
                 }
@@ -571,7 +583,39 @@ impl Parser {
         Ok(ConstDecl { attrs, is_pub, name, ty, value, span: start.merge(end) })
     }
 
-    fn parse_extern_item(&mut self, attrs: Vec<Attr>, is_pub: bool) -> Result<Item, Diag> {
+    fn is_windows_only(attrs: &[Attr]) -> bool {
+        attrs.iter().any(|a| a.name == "cfg" && a.args.iter().any(|c| c == "windows"))
+    }
+
+    /// Whether the next item is an `extern fn`, after attributes that say nothing about `@cfg` or
+    /// `@link` (those start the next item).
+    fn extern_fn_follows(&self) -> bool {
+        let mut i = self.pos;
+        let kind = |at: usize| self.tokens.get(at).map_or(&TokenKind::Eof, |t| &t.kind);
+        while *kind(i) == TokenKind::At {
+            if matches!(kind(i + 1), TokenKind::Ident(n) if n == "cfg" || n == "link") {
+                return false;
+            }
+            i += 2;
+            if *kind(i) == TokenKind::LParen {
+                while !matches!(kind(i), TokenKind::RParen | TokenKind::Eof) {
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+        if *kind(i) == TokenKind::Pub {
+            i += 1;
+        }
+        *kind(i) == TokenKind::Extern
+    }
+
+    fn parse_extern_item(
+        &mut self,
+        attrs: Vec<Attr>,
+        is_pub: bool,
+        link_lib: Option<String>,
+    ) -> Result<Item, Diag> {
         let start = self.expect(&TokenKind::Extern, "`extern`")?.span;
         // Accept optional C ABI specifier: `extern "C" fn ...` or `extern fn ...`
         if let TokenKind::Str(_) = self.peek_kind() {
@@ -670,6 +714,7 @@ impl Parser {
             is_pub,
             import_module,
             import_name,
+            link_lib,
             name,
             name_span,
             sig_span: start.merge(sig_end),

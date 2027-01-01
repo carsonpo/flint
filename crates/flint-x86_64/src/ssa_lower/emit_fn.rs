@@ -1036,6 +1036,11 @@ pub(super) fn emit_ssa_fn(
         any_stack_val = needs_stack_val.iter().any(|&b| b);
     }
 
+    // A C caller on Windows also expects these back.
+    if a.windows && f.c_abi.is_some() {
+        used_callee_saved.extend([RSI, RDI]);
+    }
+
     // 6. Stack frame layout (negative offsets below RBP, starting after pushed callee-saved regs)
     let saved_bytes = (used_callee_saved.len() as i32) * 8;
     let mut off: i32 = saved_bytes;
@@ -1113,7 +1118,7 @@ pub(super) fn emit_ssa_fn(
     if let Some(cabi) = &f.c_abi {
         any_alloca = true;
         if let CAbiArg::Struct(st) = &cabi.ret {
-            if st.sysv_classes.is_empty() {
+            if win_abi::by_address(a.windows, st) {
                 c_abi_sret_save_off = Some(alloc_frame(&mut off, 8, 8));
             } else {
                 let sz = ((st.c_size as i32 + 15) & !15).max(16);
@@ -1122,7 +1127,7 @@ pub(super) fn emit_ssa_fn(
         }
         for p in &cabi.params {
             if let CAbiArg::Struct(st) = p {
-                if !st.sysv_classes.is_empty() {
+                if !win_abi::by_address(a.windows, st) {
                     let sz = ((st.c_size as i32 + 15) & !15).max(16);
                     c_abi_param_buf_offs.push(Some(alloc_frame(&mut off, sz, 16)));
                 } else {
@@ -1133,6 +1138,12 @@ pub(super) fn emit_ssa_fn(
             }
         }
     }
+
+    let win_xmm_save: Option<i32> = if a.windows && f.c_abi.is_some() {
+        Some(alloc_frame(&mut off, win_abi::SAVED_XMM_BYTES, 16))
+    } else {
+        None
+    };
 
     let has_stack_params = {
         let mut gi = 0usize;
@@ -1162,18 +1173,26 @@ pub(super) fn emit_ssa_fn(
         && slot_stack_off.iter().all(Option::is_none)
         && !any_stack_val
         && !any_alloca;
-    let total_below_rbp = if frameless { 0 } else { (off + 15) & !15 };
+    let mut total_below_rbp = if frameless { 0 } else { (off + 15) & !15 };
+    if a.windows && !frameless {
+        total_below_rbp +=
+            win_abi::outgoing_bytes(f, &val_ty, |name| rt.flint_callee(fn_labels, name).is_some());
+    }
     let local_sub = total_below_rbp - saved_bytes;
 
     // 7. Prologue
     if !frameless {
-        a.push(RBP);
-        a.mov_reg(RBP, RSP);
-        for &r in &used_callee_saved {
-            a.push(r);
-        }
-        if local_sub > 0 {
-            a.sub_imm32(RSP, local_sub);
+        if a.windows {
+            win_abi::emit_prologue(a, &used_callee_saved, local_sub, win_xmm_save, rt.win.probe_stack);
+        } else {
+            a.push(RBP);
+            a.mov_reg(RBP, RSP);
+            for &r in &used_callee_saved {
+                a.push(r);
+            }
+            if local_sub > 0 {
+                a.sub_imm32(RSP, local_sub);
+            }
         }
         if let Some(aoff) = argv_off {
             // `_start` passes RDI = argc, RSI = argv
@@ -1183,7 +1202,17 @@ pub(super) fn emit_ssa_fn(
     }
 
     // Save non-direct incoming SysV AMD64 parameters (both register and stack overflow `[rbp + 16 + off]`)
-    if let Some(cabi) = &f.c_abi {
+    if let (Some(cabi), true) = (&f.c_abi, a.windows) {
+        win_abi::emit_c_params(
+            a,
+            cabi,
+            &f.blocks[0].params,
+            &val_home,
+            c_abi_ret_buf_off,
+            c_abi_sret_save_off,
+            &c_abi_param_buf_offs,
+        )?;
+    } else if let Some(cabi) = &f.c_abi {
         let mut p_idx = 0usize;
         let mut gi = 0usize;
         let mut xi = 0u8;
@@ -1686,11 +1715,11 @@ pub(super) fn emit_ssa_fn(
                     commit_gpr(a, *dst, rd);
                 }
                 SsaInst::Alloc { dst, size } => {
-                    read_gpr_into(a, *size, RDI);
+                    read_gpr_into(a, *size, c_arg_gprs(a)[0]);
                     if uses_ymm_zmm {
                         a.vzeroupper();
                     }
-                    a.call_import("malloc");
+                    call_libc(a, "malloc");
                     commit_gpr(a, *dst, RAX);
                 }
                 SsaInst::AllocZero {
@@ -1698,11 +1727,11 @@ pub(super) fn emit_ssa_fn(
                     count,
                     elem_size,
                 } => {
-                    marshal_gpr_call_args(a, &[*count, *elem_size], &val_home, &const_reg)?;
+                    marshal_gpr_call_args(a, c_arg_gprs(a), &[*count, *elem_size], &val_home, &const_reg)?;
                     if uses_ymm_zmm {
                         a.vzeroupper();
                     }
-                    a.call_import("calloc");
+                    call_libc(a, "calloc");
                     commit_gpr(a, *dst, RAX);
                 }
                 SsaInst::MemCopy {
@@ -1710,29 +1739,29 @@ pub(super) fn emit_ssa_fn(
                     src_ptr,
                     bytes,
                 } => {
-                    marshal_gpr_call_args(a, &[*dst_ptr, *src_ptr, *bytes], &val_home, &const_reg)?;
+                    marshal_gpr_call_args(a, c_arg_gprs(a), &[*dst_ptr, *src_ptr, *bytes], &val_home, &const_reg)?;
                     if uses_ymm_zmm {
                         a.vzeroupper();
                     }
-                    a.call_import("memcpy");
+                    call_libc(a, "memcpy");
                 }
                 SsaInst::MemSet {
                     dst_ptr,
                     byte_val,
                     bytes,
                 } => {
-                    marshal_gpr_call_args(a, &[*dst_ptr, *byte_val, *bytes], &val_home, &const_reg)?;
+                    marshal_gpr_call_args(a, c_arg_gprs(a), &[*dst_ptr, *byte_val, *bytes], &val_home, &const_reg)?;
                     if uses_ymm_zmm {
                         a.vzeroupper();
                     }
-                    a.call_import("memset");
+                    call_libc(a, "memset");
                 }
                 SsaInst::Free { ptr } => {
-                    read_gpr_into(a, *ptr, RDI);
+                    read_gpr_into(a, *ptr, c_arg_gprs(a)[0]);
                     if uses_ymm_zmm {
                         a.vzeroupper();
                     }
-                    a.call_import("free");
+                    call_libc(a, "free");
                 }
                 SsaInst::ClockNowNs { dst } => {
                     if uses_ymm_zmm {
@@ -1756,7 +1785,7 @@ pub(super) fn emit_ssa_fn(
                     a.call_label(rt.print_f64);
                 }
                 SsaInst::PrintStr { ptr, len } => {
-                    marshal_gpr_call_args(a, &[*ptr, *len], &val_home, &const_reg)?;
+                    marshal_gpr_call_args(a, &ARG_GPRS, &[*ptr, *len], &val_home, &const_reg)?;
                     if uses_ymm_zmm {
                         a.vzeroupper();
                     }
@@ -1783,7 +1812,7 @@ pub(super) fn emit_ssa_fn(
                     out_pair_ptr,
                     path_ptr,
                 } => {
-                    marshal_gpr_call_args(a, &[*path_ptr, *out_pair_ptr], &val_home, &const_reg)?;
+                    marshal_gpr_call_args(a, &ARG_GPRS, &[*path_ptr, *out_pair_ptr], &val_home, &const_reg)?;
                     if uses_ymm_zmm {
                         a.vzeroupper();
                     }
@@ -1795,7 +1824,7 @@ pub(super) fn emit_ssa_fn(
                     count,
                 } => {
                     let (runner_lbl, _) = rt.run_jobs[callee];
-                    marshal_gpr_call_args(a, &[*jobs_ptr, *count], &val_home, &const_reg)?;
+                    marshal_gpr_call_args(a, &ARG_GPRS, &[*jobs_ptr, *count], &val_home, &const_reg)?;
                     if uses_ymm_zmm {
                         a.vzeroupper();
                     }
@@ -1823,7 +1852,11 @@ pub(super) fn emit_ssa_fn(
                     if uses_ymm_zmm {
                         a.vzeroupper();
                     }
-                    a.call_import("pthread_join");
+                    if a.windows {
+                        a.call_label(rt.win.join_thread);
+                    } else {
+                        a.call_import("pthread_join");
+                    }
                 }
                 SsaInst::Check { cond, id } => {
                     let ok_lbl = a.new_label(format!("{}_chk_{id}", f.name));
@@ -1831,8 +1864,16 @@ pub(super) fn emit_ssa_fn(
                     a.test_reg(rc, rc);
                     a.jcc(Cc::Ne, ok_lbl);
                     a.mov_imm64(RDI, (*id).max(1) as u64);
-                    a.mov_imm64(RAX, 60);
-                    a.syscall();
+                    if a.windows {
+                        if *id % 256 == 0 {
+                            // Shells often keep only the low byte of an exit code.
+                            a.mov_imm64(RDI, *id as u64 + 1);
+                        }
+                        a.call_label(rt.win.check_failed);
+                    } else {
+                        a.mov_imm64(RAX, 60);
+                        a.syscall();
+                    }
                     a.bind(ok_lbl);
                 }
                 SsaInst::Not { dst, val } => {
@@ -3368,12 +3409,60 @@ pub(super) fn emit_ssa_fn(
                     a.mov_reg(rd, RAX);
                     commit_gpr(a, *dst, rd);
                 }
+                // Calls to C on Windows
+                SsaInst::Call { dst, args, ret_ty, .. }
+                | SsaInst::CallIndirect { dst, args, ret_ty, .. }
+                    if a.windows && rt.win_c_callee(fn_labels, inst).is_some() =>
+                {
+                    let callee = rt.win_c_callee(fn_labels, inst).unwrap();
+                    let places = args
+                        .iter()
+                        .map(|&v| win_abi::scalar_arg(v, val_ty[v.0 as usize]))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    win_abi::emit_c_call(a, callee, &places, &val_home, &const_reg, uses_ymm_zmm)?;
+                    if let Some(d) = dst {
+                        if is_fp_or_vec(*ret_ty) {
+                            commit_vec(a, *d, 0);
+                        } else {
+                            commit_gpr(a, *d, RAX);
+                        }
+                    }
+                }
+                SsaInst::CallC { dst, args, arg_abis, ret_abi, ret_ptr, .. }
+                | SsaInst::CallIndirectC { dst, args, arg_abis, ret_abi, ret_ptr, .. }
+                    if a.windows =>
+                {
+                    let callee = rt.win_c_callee(fn_labels, inst).ok_or("C call without a callee")?;
+                    if let Some(rp) = ret_ptr {
+                        let r = read_gpr_reg(a, *rp, SCRATCH_A);
+                        a.store_rbp64(c_ret_ptr_off.expect("c_ret_ptr_off reserved"), r);
+                    }
+                    let places = win_abi::c_args(args, arg_abis, ret_abi, *ret_ptr)?;
+                    win_abi::emit_c_call(a, callee, &places, &val_home, &const_reg, uses_ymm_zmm)?;
+                    match ret_abi {
+                        CAbiArg::Scalar(ret_ty, _) => {
+                            if let Some(d) = dst {
+                                if is_fp_or_vec(*ret_ty) {
+                                    commit_vec(a, *d, 0);
+                                } else {
+                                    commit_gpr(a, *d, RAX);
+                                }
+                            }
+                        }
+                        CAbiArg::Struct(st) if !win_abi::by_address(true, st) => {
+                            a.load_rbp64(SCRATCH_B, c_ret_ptr_off.expect("c_ret_ptr_off"));
+                            a.store_mem64(SCRATCH_B, 0, RAX);
+                        }
+                        CAbiArg::Struct(_) => {} // the callee wrote it
+                    }
+                }
                 SsaInst::Call {
                     dst,
                     callee,
                     args,
                     ret_ty,
                 } => {
+                    let flint_callee = rt.flint_callee(fn_labels, callee);
                     let mut gpr_reg_moves: Vec<(u8, u8)> = Vec::new();
                     let mut gpr_non_reg: Vec<(u8, ValId)> = Vec::new();
                     let mut vec_reg_moves: Vec<(u8, u8, SsaTy)> = Vec::new();
@@ -3415,8 +3504,12 @@ pub(super) fn emit_ssa_fn(
                         }
                     }
                     let stack_pad = (stack_out_off + 15) & !15;
-                    if stack_pad > 0 {
+                    // On Windows the frame already has room for the arguments of every call.
+                    let move_rsp = stack_pad > 0 && !a.windows;
+                    if move_rsp {
                         a.sub_imm32(RSP, stack_pad);
+                    }
+                    if stack_pad > 0 {
                         for (arg, aty, off) in &stack_args {
                             if is_fp_or_vec(*aty) {
                                 let xr = read_vec_reg(a, *arg, XMM_SCRATCH_A);
@@ -3445,13 +3538,12 @@ pub(super) fn emit_ssa_fn(
                     if uses_ymm_zmm && !has_wide_vec_arg {
                         a.vzeroupper();
                     }
-                    if let Some(&target) = fn_labels.get(callee) {
+                    if let Some(target) = flint_callee {
                         a.call_label(target);
                     } else {
-                        let c_name = rt.import_syms.get(callee).map(String::as_str).unwrap_or(callee.as_str());
-                        a.call_import(c_name);
+                        a.call_import(rt.import_name(callee));
                     }
-                    if stack_pad > 0 {
+                    if move_rsp {
                         a.add_imm32(RSP, stack_pad);
                     }
                     if let Some(d) = dst {
@@ -3558,8 +3650,7 @@ pub(super) fn emit_ssa_fn(
                     if let Some(&target) = fn_labels.get(callee) {
                         a.lea_rip_label(rd, target);
                     } else {
-                        let c_name = rt.import_syms.get(callee).map(String::as_str).unwrap_or(callee.as_str());
-                        a.load_import_addr(rd, c_name);
+                        a.load_import_addr(rd, rt.import_name(callee));
                     }
                     commit_gpr(a, *dst, rd);
                 }
@@ -3777,8 +3868,7 @@ pub(super) fn emit_ssa_fn(
                         if let Some(&target) = fn_labels.get(callee) {
                             a.call_label(target);
                         } else {
-                            let c_name = rt.import_syms.get(callee).map(String::as_str).unwrap_or(callee);
-                            a.call_import(c_name);
+                            a.call_import(rt.import_name(callee));
                         }
                     } else {
                         a.call_reg(R10);
@@ -3827,7 +3917,7 @@ pub(super) fn emit_ssa_fn(
                 }
                 SsaInst::TargetOs { dst } => {
                     let rd = dst_gpr_for(*dst, SCRATCH_A);
-                    a.mov_imm64(rd, 2); // Linux x86-64
+                    a.mov_imm64(rd, if a.windows { 3 } else { 2 });
                     commit_gpr(a, *dst, rd);
                 }
             }
@@ -3928,7 +4018,9 @@ pub(super) fn emit_ssa_fn(
                 let mut ret_is_wide = false;
                 if let Some(cabi) = &f.c_abi {
                     if let CAbiArg::Struct(st) = &cabi.ret {
-                        if st.sysv_classes.is_empty() {
+                        if a.windows && !win_abi::by_address(true, st) {
+                            a.load_rbp64(RAX, c_abi_ret_buf_off.unwrap());
+                        } else if a.windows || st.sysv_classes.is_empty() {
                             // SysV MEMORY (>16B): return hidden sret pointer in RAX
                             a.load_rbp64(RAX, c_abi_sret_save_off.unwrap());
                         } else {
@@ -3970,6 +4062,9 @@ pub(super) fn emit_ssa_fn(
                 }
                 if uses_ymm_zmm && !ret_is_wide {
                     a.vzeroupper();
+                }
+                if let Some(at) = win_xmm_save {
+                    win_abi::restore_xmm(a, at);
                 }
                 if !frameless {
                     if local_sub > 0 {
@@ -4017,6 +4112,10 @@ pub(super) fn emit_ssa_fn(
                 has_check: false,
             });
         }
+    }
+
+    if a.windows && !frameless {
+        win_abi::end_function(a);
     }
 
     // 10. Build per-loop codegen & live-register-pressure diagnostics

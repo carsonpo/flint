@@ -2,6 +2,8 @@
 
 pub mod ar;
 pub mod diag;
+pub mod elf;
+pub mod pe;
 pub mod sha256;
 pub mod span;
 
@@ -128,6 +130,15 @@ pub enum TargetArch {
     Wasm32,
 }
 
+/// The operating system a native program is made for (`None` for `wasm32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetOs {
+    Macos,
+    Linux,
+    Windows,
+    None,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SimdWidth {
     W128,
@@ -138,6 +149,7 @@ pub enum SimdWidth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TargetConfig {
     pub arch: TargetArch,
+    pub os: TargetOs,
     pub simd: SimdWidth,
 }
 
@@ -151,39 +163,34 @@ impl TargetConfig {
     pub fn default_host() -> Self {
         #[cfg(target_arch = "x86_64")]
         {
-            Self {
-                arch: TargetArch::X86_64,
-                simd: SimdWidth::W128,
-            }
+            Self::x86_64(SimdWidth::W128)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            Self {
-                arch: TargetArch::Arm64,
-                simd: SimdWidth::W128,
-            }
+            Self::arm64()
         }
     }
 
+    /// macOS on Apple silicon.
     pub fn arm64() -> Self {
-        Self {
-            arch: TargetArch::Arm64,
-            simd: SimdWidth::W128,
-        }
+        Self { arch: TargetArch::Arm64, os: TargetOs::Macos, simd: SimdWidth::W128 }
+    }
+
+    pub fn arm64_linux() -> Self {
+        Self { arch: TargetArch::Arm64, os: TargetOs::Linux, simd: SimdWidth::W128 }
     }
 
     pub fn wasm32() -> Self {
-        Self {
-            arch: TargetArch::Wasm32,
-            simd: SimdWidth::W128,
-        }
+        Self { arch: TargetArch::Wasm32, os: TargetOs::None, simd: SimdWidth::W128 }
     }
 
+    /// Linux on x86-64.
     pub fn x86_64(simd: SimdWidth) -> Self {
-        Self {
-            arch: TargetArch::X86_64,
-            simd,
-        }
+        Self { arch: TargetArch::X86_64, os: TargetOs::Linux, simd }
+    }
+
+    pub fn x86_64_windows(simd: SimdWidth) -> Self {
+        Self { arch: TargetArch::X86_64, os: TargetOs::Windows, simd }
     }
 
     pub fn simd_bits(self) -> usize {
@@ -207,30 +214,36 @@ impl TargetConfig {
     }
 
     pub fn cache_tag(self) -> &'static str {
-        match (self.arch, self.simd) {
-            (TargetArch::Arm64, _) => "arm64-w128",
-            (TargetArch::Wasm32, _) => "wasm32-w128",
-            (TargetArch::X86_64, SimdWidth::W128) => "x86_64-w128",
-            (TargetArch::X86_64, SimdWidth::W256) => "x86_64-w256",
-            (TargetArch::X86_64, SimdWidth::W512) => "x86_64-w512",
+        match (self.arch, self.os, self.simd) {
+            (TargetArch::Arm64, TargetOs::Linux, _) => "arm64-linux-w128",
+            (TargetArch::Arm64, _, _) => "arm64-w128",
+            (TargetArch::Wasm32, _, _) => "wasm32-w128",
+            (TargetArch::X86_64, TargetOs::Windows, SimdWidth::W128) => "x86_64-windows-w128",
+            (TargetArch::X86_64, TargetOs::Windows, SimdWidth::W256) => "x86_64-windows-w256",
+            (TargetArch::X86_64, TargetOs::Windows, SimdWidth::W512) => "x86_64-windows-w512",
+            (TargetArch::X86_64, _, SimdWidth::W128) => "x86_64-w128",
+            (TargetArch::X86_64, _, SimdWidth::W256) => "x86_64-w256",
+            (TargetArch::X86_64, _, SimdWidth::W512) => "x86_64-w512",
         }
     }
 
-    /// Return the active `@cfg(...)` flags for this target plus any user-supplied `--cfg` flags.
+    /// Return the active `@cfg(...)` flags for this target (its architecture and its operating
+    /// system) plus any user-supplied `--cfg` flags.
     pub fn active_cfgs(self, extra_cfgs: &[String]) -> std::collections::BTreeSet<String> {
         let mut set = std::collections::BTreeSet::new();
-        match self.arch {
-            TargetArch::Arm64 => {
-                set.insert("arm64".to_string());
-                set.insert("macos".to_string());
+        set.insert(
+            match self.arch {
+                TargetArch::Arm64 => "arm64",
+                TargetArch::X86_64 => "x86_64",
+                TargetArch::Wasm32 => "wasm32",
             }
-            TargetArch::X86_64 => {
-                set.insert("x86_64".to_string());
-                set.insert("linux".to_string());
-            }
-            TargetArch::Wasm32 => {
-                set.insert("wasm32".to_string());
-            }
+            .to_string(),
+        );
+        match self.os {
+            TargetOs::Macos => drop(set.insert("macos".to_string())),
+            TargetOs::Linux => drop(set.insert("linux".to_string())),
+            TargetOs::Windows => drop(set.insert("windows".to_string())),
+            TargetOs::None => {}
         }
         for c in extra_cfgs {
             set.insert(c.clone());

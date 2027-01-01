@@ -412,7 +412,7 @@ tokenizer = "packages/tokenizer"
 
 ## Compile for one target
 
-`@cfg` keeps an item only if the flag is set. The compiler sets these flags: `arm64` and `macos`, `x86_64` and `linux`, or `wasm32`. To add a flag, use `--cfg name`. To reverse a flag, write `@cfg("!name")`.
+`@cfg` keeps an item only if the flag is set. The compiler sets these flags: `arm64` or `x86_64` for the processor and `macos`, `linux` or `windows` for the system, or `wasm32`. To add a flag, use `--cfg name`. To reverse a flag, write `@cfg("!name")`.
 
 ```flint
 @cfg(arm64)
@@ -426,6 +426,15 @@ test "one definition remains" {
   check arch() > 0
 }
 ```
+
+`@cfg` goes before a function, a type, a constant, a `test`, an `impl` block, a method or a `use`:
+
+```text
+@cfg(windows)
+use "./registry.fl"
+```
+
+In a function, `Os.is_windows()`, `Os.is_linux()` and `Os.is_macos()` give the system. The compiler keeps only the branch for that system, but it examines all of them, so a function that exists on one system only needs `@cfg`.
 
 ## Tests
 
@@ -447,7 +456,7 @@ flint test file.fl
 flint test file.fl --target wasm32
 ```
 
-The WebAssembly target runs the tests in Node.js.
+The WebAssembly target runs the tests in Node.js. For Windows, refer to [Windows programs on other systems](CLI.md#windows-programs-on-other-systems).
 
 ## Reserved keywords
 

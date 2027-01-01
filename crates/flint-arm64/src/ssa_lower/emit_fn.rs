@@ -1499,7 +1499,7 @@ pub(super) fn emit_ssa_fn(
     // Save non-direct incoming AAPCS64 parameters into stack homes first
     // Flint's ARM64 backend targets Apple Darwin Mach-O (`is_darwin = true`), where C-ABI
     // sub-8-byte scalars and f32 HFAs pack at their natural size/alignment on the stack.
-    let is_darwin_arm64 = true;
+    let is_darwin_arm64 = !a.linux;
     if let Some(cabi) = &f.c_abi {
         let mut p_idx = 0usize;
         // Hidden `__sret` (param 0) when returning a C-ABI struct
@@ -2175,8 +2175,21 @@ pub(super) fn emit_ssa_fn(
                     a.bl_import("_free");
                 }
                 SsaInst::ClockNowNs { dst } => {
-                    a.mov_imm64(0, 4); // CLOCK_MONOTONIC_RAW on macOS
-                    a.bl_import("_clock_gettime_nsec_np");
+                    if a.linux {
+                        a.sub_imm(31, 31, 16); // struct timespec
+                        a.mov_imm64(0, 1); // CLOCK_MONOTONIC
+                        a.mov_sp(1, 31);
+                        a.bl_import("_clock_gettime");
+                        a.ldr_u64(0, 31, 0);
+                        a.mov_imm64(1, 1_000_000_000);
+                        a.mul(0, 0, 1);
+                        a.ldr_u64(1, 31, 8);
+                        a.add_reg(0, 0, 1);
+                        a.add_imm(31, 31, 16);
+                    } else {
+                        a.mov_imm64(0, 4); // CLOCK_MONOTONIC_RAW on macOS
+                        a.bl_import("_clock_gettime_nsec_np");
+                    }
                     commit_dst(a, *dst, 0);
                 }
                 SsaInst::PrintU64 { val } => {
@@ -3762,7 +3775,7 @@ pub(super) fn emit_ssa_fn(
                 }
                 SsaInst::TargetOs { dst } => {
                     let rd = dst_reg_for(*dst, SCRATCH_A);
-                    a.mov_imm64(rd, 1); // macOS ARM64
+                    a.mov_imm64(rd, if a.linux { 2 } else { 1 });
                     commit_dst(a, *dst, rd);
                 }
             }

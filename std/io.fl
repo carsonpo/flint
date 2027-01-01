@@ -1,7 +1,10 @@
 // std/io.fl — Raw POSIX Stdio & Language Server Protocol (LSP) Framing (`0` Unsafe, `0` @trusted).
-// Works identically on macOS ARM64 and Linux x86-64.
+// Works identically on macOS ARM64, Linux x86-64 and Windows: bytes pass without a change. On a
+// Windows console, output is shown as UTF-8.
 
 use "std/string.fl"
+@cfg(windows)
+use "std/windows/base.fl"
 
 // ---- Platform-specific POSIX C bindings ----
 
@@ -13,14 +16,39 @@ extern "C" fn io_posix_errno_ptr() -> u64 with { Fs }
 @link_name("__errno_location")
 extern "C" fn io_posix_errno_ptr() -> u64 with { Fs }
 
+@cfg("!windows")
 @link_name("read")
 extern "C" fn io_posix_read(fd: i32, buf: u64, count: usize) -> i64 with { Fs }
 
+@cfg("!windows")
 @link_name("write")
 extern "C" fn io_posix_write(fd: i32, buf: u64, count: usize) -> i64 with { Fs }
 
+@cfg(windows)
+fn io_posix_read(fd: i32, buf: u64, count: usize) -> i64 with { Fs } {
+  provide { Ffi } { return win_read(fd, buf, count, 0) }
+}
+
+@cfg(windows)
+fn io_posix_write(fd: i32, buf: u64, count: usize) -> i64 with { Fs } {
+  provide { Ffi } { return win_write_fd(fd, buf, count) }
+}
+
+@cfg("!windows")
+const IO_EINVAL: i32 = 22
+@cfg(windows)
+const IO_EINVAL: i32 = 13  // ERROR_INVALID_DATA
+@cfg("!windows")
+const IO_EIO: i32 = 5
+@cfg(windows)
+const IO_EIO: i32 = 29  // ERROR_WRITE_FAULT
+
 // ---- Internal helpers ----
 
+@cfg(windows)
+fn io_last_errno() -> i32 with { Fs, Ffi } { win_get_error() as i32 }
+
+@cfg("!windows")
 fn io_last_errno() -> i32 with { Fs, Ffi } {
   let p = io_posix_errno_ptr()
   if p == 0 {
@@ -52,7 +80,7 @@ fn io_fd_write_all(fd: i32, data: Slice<u8>) -> Result<usize, i32> with { Fs, Ff
   while off < data.len {
     let n = io_fd_write(fd, data[off..data.len])?
     if n == 0 {
-      return Err(5 as i32)  // EIO
+      return Err(IO_EIO)  // EIO
     }
     off = off + n
   }
@@ -210,7 +238,7 @@ pub fn read_lsp_frame() -> Result<Option<Buf<u8>>, i32> with { Fs, Ffi, Alloc } 
       if first {
         return Ok(None)  // Clean EOF before any header
       }
-      return Err(22 as i32)  // Truncated headers
+      return Err(IO_EINVAL)  // Truncated headers
     }
     first = false
     let s = line.as_slice()
@@ -221,7 +249,7 @@ pub fn read_lsp_frame() -> Result<Option<Buf<u8>>, i32> with { Fs, Ffi, Alloc } 
       let val_slice = str_trim(s[15..s.len])
       let parsed = str_parse_u64(val_slice)
       if !parsed.ok {
-        return Err(22 as i32)
+        return Err(IO_EINVAL)
       }
       content_len = parsed.val as usize
       has_len = true
@@ -229,7 +257,7 @@ pub fn read_lsp_frame() -> Result<Option<Buf<u8>>, i32> with { Fs, Ffi, Alloc } 
   }
 
   if !has_len {
-    return Err(22 as i32)  // Missing Content-Length header
+    return Err(IO_EINVAL)  // Missing Content-Length header
   }
 
   let mut payload = BufU8::with_cap(content_len)
@@ -242,7 +270,7 @@ pub fn read_lsp_frame() -> Result<Option<Buf<u8>>, i32> with { Fs, Ffi, Alloc } 
   }
   if !ok {
     payload.free()
-    return Err(5 as i32)  // EIO: truncated payload
+    return Err(IO_EIO)  // EIO: truncated payload
   }
   Ok(Some(payload))
 }

@@ -12,7 +12,7 @@ use flint_arm64::{compile_ssa_arm64_with_faults, Arm64Faults};
 use flint_check::check;
 use flint_ir::{lower_to_ssa_with_faults, SsaFaults};
 use flint_syntax::parse;
-use flint_wasm::compile_wasm;
+use flint_wasm::{compile_wasm_with_options, WasmOptOptions};
 use flint_x86_64::compile_ssa_x86_64;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -49,7 +49,7 @@ impl Rng {
     }
 }
 
-/// Compile and run a generated Flint program on ARM64 & WASM32, comparing against `expected`.
+/// Compile and run a generated Flint program on ARM64 & WASM32 (plain and size-optimized), comparing against `expected`.
 /// Returns `Ok(())` if all invariants and outputs match, or `Err(reason)` if a bug is caught.
 fn check_program_in_dir(
     tmp: &Path,
@@ -94,41 +94,44 @@ fn check_program_in_dir(
 
     // 2. WASM32 via Node.js (skip only when testing ARM64-only faults)
     if !arm_faults.naive_parallel_moves && !arm_faults.caller_saved_across_call {
-        let wasm_art =
-            compile_wasm(&ssa).map_err(|e| format!("[{tag}] wasm32 codegen failed: {e}"))?;
-        let wp = tmp.join(format!("flint_fuzz_{tag}_{uid}.wasm"));
-        let jp = tmp.join(format!("flint_fuzz_{tag}_{uid}.mjs"));
-        std::fs::write(&wp, &wasm_art.wasm).unwrap();
-        let js = format!(
-            "import fs from 'node:fs';\nconst {{ instance }} = await WebAssembly.instantiate(fs.readFileSync({:?}));\nconst v = BigInt.asUintN(64, instance.exports.main());\nconsole.log(v.toString());\n",
-            wp.to_str().unwrap()
-        );
-        std::fs::write(&jp, js).unwrap();
-        let wasm_out = Command::new("node").arg(&jp).output().expect("run node");
-        let _ = std::fs::remove_file(&wp);
-        let _ = std::fs::remove_file(&jp);
-        if !wasm_out.status.success() {
-            return Err(format!(
-                "[{tag}] wasm32 crashed: {}",
-                String::from_utf8_lossy(&wasm_out.stderr)
-            ));
-        }
-        let wasm_val: u64 = String::from_utf8_lossy(&wasm_out.stdout)
-            .trim()
-            .parse()
-            .map_err(|e| {
-                format!(
-                    "[{tag}] wasm32 bad stdout {:?}: {e}",
-                    String::from_utf8_lossy(&wasm_out.stdout)
-                )
-            })?;
-        if let Some(m) = arm_mismatch {
-            return Err(format!("{m}; WASM32={wasm_val}\n--- source ---\n{src}"));
-        }
-        if wasm_val != expected {
-            return Err(format!(
-                "[{tag}] WASM32 ({wasm_val}) != Rust oracle ({expected}); ARM64={arm_val}\n--- source ---\n{src}"
-            ));
+        for opt_size in [false, true] {
+            let opts = WasmOptOptions { opt_size, strip_unused_runtime: opt_size, ..Default::default() };
+            let wasm_art = compile_wasm_with_options(&ssa, &Default::default(), opts)
+                .map_err(|e| format!("[{tag}] wasm32 opt_size={opt_size} codegen failed: {e}"))?;
+            let wp = tmp.join(format!("flint_fuzz_{tag}_{uid}.wasm"));
+            let jp = tmp.join(format!("flint_fuzz_{tag}_{uid}.mjs"));
+            std::fs::write(&wp, &wasm_art.wasm).unwrap();
+            let js = format!(
+                "import fs from 'node:fs';\nconst {{ instance }} = await WebAssembly.instantiate(fs.readFileSync({:?}));\nconst v = BigInt.asUintN(64, instance.exports.main());\nconsole.log(v.toString());\n",
+                wp.to_str().unwrap()
+            );
+            std::fs::write(&jp, js).unwrap();
+            let wasm_out = Command::new("node").arg(&jp).output().expect("run node");
+            let _ = std::fs::remove_file(&wp);
+            let _ = std::fs::remove_file(&jp);
+            if !wasm_out.status.success() {
+                return Err(format!(
+                    "[{tag}] wasm32 opt_size={opt_size} crashed: {}",
+                    String::from_utf8_lossy(&wasm_out.stderr)
+                ));
+            }
+            let wasm_val: u64 = String::from_utf8_lossy(&wasm_out.stdout)
+                .trim()
+                .parse()
+                .map_err(|e| {
+                    format!(
+                        "[{tag}] wasm32 opt_size={opt_size} bad stdout {:?}: {e}",
+                        String::from_utf8_lossy(&wasm_out.stdout)
+                    )
+                })?;
+            if let Some(m) = &arm_mismatch {
+                return Err(format!("{m}; WASM32={wasm_val}\n--- source ---\n{src}"));
+            }
+            if wasm_val != expected {
+                return Err(format!(
+                    "[{tag}] WASM32 opt_size={opt_size} ({wasm_val}) != Rust oracle ({expected}); ARM64={arm_val}\n--- source ---\n{src}"
+                ));
+            }
         }
     } else if let Some(m) = arm_mismatch {
         return Err(m);

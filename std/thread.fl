@@ -2,32 +2,44 @@
 // Uses typed `extern "C" fn` bindings gated by the `Thread` effect and linear structs
 // to guarantee `pthread_mutex_destroy` / `pthread_cond_destroy` teardown.
 
+@cfg("!windows")
 @link_name("pthread_mutex_init")
 extern "C" fn posix_mutex_init(mtx: u64, attr: u64) -> i64 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_mutex_lock")
 extern "C" fn posix_mutex_lock(mtx: u64) -> i64 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_mutex_unlock")
 extern "C" fn posix_mutex_unlock(mtx: u64) -> i64 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_mutex_destroy")
 extern "C" fn posix_mutex_destroy(mtx: u64) -> i64 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_init")
 extern "C" fn posix_cond_init(cv: u64, attr: u64) -> i64 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_wait")
 extern "C" fn posix_cond_wait(cv: u64, mtx: u64) -> i64 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_signal")
 extern "C" fn posix_cond_signal(cv: u64) -> i64 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_broadcast")
 extern "C" fn posix_cond_broadcast(cv: u64) -> i64 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_destroy")
 extern "C" fn posix_cond_destroy(cv: u64) -> i64 with { Thread }
+
+@cfg(windows)
+use "std/windows/sync.fl"
 
 linear struct Mutex {
   // 64 bytes covers both macOS ARM64 (`sizeof(pthread_mutex_t)=64`) and Linux x86-64 (`40`).

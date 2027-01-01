@@ -1,4 +1,4 @@
-//! General SSA IR (`SsaProgram`) -> Linux x86-64 ELF64 compiler.
+//! General SSA IR (`SsaProgram`) -> x86-64 compiler, for Linux (ELF64) and Windows (PE32+).
 //! Features:
 //! - Flat `u64`-bitset backward liveness & loop-weighted interference-coloring register allocator
 //!   (`rbx, r12..r15` callee-saved + `rdi, rsi, rdx, rcx, r8..r10` caller-saved + `xmm/ymm/zmm0..12`)
@@ -15,8 +15,11 @@ mod helpers;
 mod runtime;
 #[cfg(test)]
 mod tests;
+mod win_abi;
+mod win_runtime;
 
 use crate::elf::Elf64Builder;
+use flint_core::pe::Subsystem;
 use emit_fn::*;
 use helpers::*;
 use runtime::*;
@@ -26,8 +29,8 @@ use crate::enc::{
 };
 use flint_ir::{
     AtomicOrdering, AtomicWidth, BlockId, CAbiArg, CpuFeatureKind, EightbyteClass, FnOptReport,
-    SsaBinOp, SsaFBinOp, SsaFCastKind, SsaFCmpOp, SsaFUnaryOp, SsaFn, SsaInst, SsaLink,
-    SsaLinkKind, SsaProgram, SsaTy, Terminator, ValId, VecKind,
+    SsaBinOp, SsaFBinOp, SsaFCastKind, SsaFCmpOp, SsaFUnaryOp, SsaFn, SsaInst,
+    SsaProgram, SsaTy, Terminator, ValId, VecKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,7 +76,8 @@ struct FmaLabels {
     f64x1: Label,
     f32x4: Label,
     f64x2: Label,
-    /// A `.o` file has no writable slot for the flag, so it always calls the C library.
+    /// A `.o` file and a Windows program have no writable slot for the flag, so they always call the
+    /// C library.
     has_flag: bool,
 }
 
@@ -124,6 +128,39 @@ struct RuntimeLabels<'a> {
     fma: FmaLabels,
     run_jobs: &'a BTreeMap<String, (Label, Label)>,
     import_syms: &'a BTreeMap<String, String>,
+    win: win_runtime::WinLabels,
+}
+
+impl RuntimeLabels<'_> {
+    fn import_name<'s>(&'s self, callee: &'s str) -> &'s str {
+        self.import_syms.get(callee).map(String::as_str).unwrap_or(callee)
+    }
+
+    /// The code of a callee that follows Flint's own calling convention.
+    fn flint_callee(&self, fn_labels: &BTreeMap<String, Label>, callee: &str) -> Option<Label> {
+        fn_labels.get(callee).copied().or_else(|| self.win.by_name(self.import_name(callee)))
+    }
+
+    /// The callee of an instruction that calls C code on Windows.
+    fn win_c_callee<'s>(
+        &'s self,
+        fn_labels: &BTreeMap<String, Label>,
+        inst: &'s SsaInst,
+    ) -> Option<win_abi::WinCallee<'s>> {
+        match inst {
+            SsaInst::Call { callee, .. } if self.flint_callee(fn_labels, callee).is_none() => {
+                Some(win_abi::WinCallee::Import(self.import_name(callee)))
+            }
+            SsaInst::CallC { callee, .. } => Some(match fn_labels.get(callee) {
+                Some(&l) => win_abi::WinCallee::Label(l),
+                None => win_abi::WinCallee::Import(self.import_name(callee)),
+            }),
+            SsaInst::CallIndirect { fn_ptr, .. } | SsaInst::CallIndirectC { fn_ptr, .. } => {
+                Some(win_abi::WinCallee::Pointer(*fn_ptr))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn is_callee_saved_gpr(r: u8) -> bool {
@@ -326,8 +363,8 @@ fn emit_parallel_vec_moves(a: &mut X64Asm, moves: &[(u8, u8, SsaTy)]) -> Result<
 /// Resolve Flint `@link(lib = "...")` directives into deduplicated Linux ELF `DT_NEEDED` names
 /// (macOS `@link(framework = ...)` directives are cleanly ignored on Linux).
 /// The libraries of the program, and `libm` if a helper calls it.
-fn linux_so_libs(links: &[SsaLink], imports: &[String]) -> Vec<String> {
-    let mut libs = resolve_linux_so_links(links);
+fn linux_so_libs(links: &[flint_ir::SsaLink], imports: &[String]) -> Vec<String> {
+    let mut libs = flint_ir::ssa::linux_so_names(links);
     let libm = "libm.so.6".to_string();
     if imports.iter().any(|i| i == "fma" || i == "fmaf") && !libs.contains(&libm) {
         libs.push(libm);
@@ -335,35 +372,77 @@ fn linux_so_libs(links: &[SsaLink], imports: &[String]) -> Vec<String> {
     libs
 }
 
-fn resolve_linux_so_links(links: &[SsaLink]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    for l in links {
-        if l.kind != SsaLinkKind::Lib {
-            continue;
-        }
-        let soname = if l.name.contains(".so") || l.name.starts_with('/') {
-            l.name.clone()
-        } else {
-            match l.name.as_str() {
-                "c" | "libc" => "libc.so.6".to_string(),
-                "dl" | "libdl" => "libdl.so.2".to_string(),
-                "m" | "libm" => "libm.so.6".to_string(),
-                "pthread" | "libpthread" => "libpthread.so.0".to_string(),
-                "z" | "libz" => "libz.so.1".to_string(),
-                other if other.starts_with("lib") => format!("{other}.so"),
-                other => format!("lib{other}.so"),
-            }
-        };
-        if soname != "libc.so.6" && soname != "libdl.so.2" && seen.insert(soname.clone()) {
-            out.push(soname);
-        }
-    }
-    out
+/// The name that each `extern fn` has in the assembler.
+fn import_syms(prog: &SsaProgram, windows: bool) -> BTreeMap<String, String> {
+    prog.imports
+        .iter()
+        .map(|imp| {
+            let sym = if windows {
+                crate::win_libs::import_key(imp, &prog.links)
+            } else {
+                imp.import_name.clone()
+            };
+            (imp.name.clone(), sym)
+        })
+        .collect()
 }
 
+fn emit_linux_start(
+    a: &mut X64Asm,
+    prog: &SsaProgram,
+    start_lbl: Label,
+    main_lbl: Label,
+    main_ret: SsaTy,
+    rt: &RuntimeLabels<'_>,
+) {
+    // Linux ELF64 `_start`: pass (argc, argv) to `main`, print returned scalar (matching ARM64), exit 0
+    a.bind(start_lbl);
+    a.xor_reg(RBP, RBP);
+    a.load_mem64(RDI, RSP, 0); // argc
+    a.mov_reg(RSI, RSP);
+    a.add_imm32(RSI, 8); // argv
+    a.and_imm32(RSP, -16);
+    a.call_label(main_lbl);
+    if prog.http_server.is_none() {
+        match main_ret {
+            SsaTy::I64 => {
+                a.mov_reg(RDI, RAX);
+                a.call_label(rt.print_u64);
+            }
+            SsaTy::F64 => {
+                a.call_label(rt.print_f64);
+            }
+            SsaTy::F32 => {
+                a.cvtss2sd(0, 0);
+                a.call_label(rt.print_f64);
+            }
+            _ => {}
+        }
+    }
+    a.xor_reg(RDI, RDI);
+    a.mov_imm64(RAX, 60); // SYS_exit(0)
+    a.syscall();
+}
+
+/// Compile for Linux: a dynamic ELF64 executable.
 pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
+    compile_exe(prog, None)
+}
+
+/// Compile for Windows: a PE32+ executable.
+pub fn compile_ssa_x86_64_windows(
+    prog: &SsaProgram,
+    subsystem: Subsystem,
+) -> Result<X64Artifact, String> {
+    compile_exe(prog, Some(subsystem))
+}
+
+fn compile_exe(prog: &SsaProgram, windows: Option<Subsystem>) -> Result<X64Artifact, String> {
+    if windows.is_some() && prog.http_server.is_some() {
+        return Err("`@http_server` programs are made for `arm64` and `x86_64-linux`".to_string());
+    }
     let mut a = X64Asm::new();
+    a.windows = windows.is_some();
 
     // Reachability pruning from `main` (or HTTP server handler)
     let fn_by_name: BTreeMap<&str, &SsaFn> =
@@ -453,7 +532,7 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
     } else {
         *fn_labels
             .get("main")
-            .ok_or_else(|| "x86-64 Linux build requires `fn main()`".to_string())?
+            .ok_or_else(|| "x86-64 build requires `fn main()`".to_string())?
     };
 
     let clock_now_ns_lbl = a.new_label("__flint_x64_clock_now_ns");
@@ -464,7 +543,7 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
     let mmap_file_lbl = a.new_label("__flint_x64_mmap_file");
     let parse_threads_lbl = a.new_label("__flint_x64_parse_threads");
     let cpu_features_lbl = a.new_label("__flint_x64_cpu_features");
-    let fma = FmaLabels::new(&mut a, true);
+    let fma = FmaLabels::new(&mut a, windows.is_none());
     if needs_clock_helper {
         a.add_symbol("__flint_x64_clock_now_ns", clock_now_ns_lbl);
     }
@@ -505,33 +584,33 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
         }
     }
 
-    // Linux ELF64 `_start`: pass (argc, argv) to `main`, print returned scalar (matching ARM64), exit 0
-    a.bind(start_lbl);
-    a.xor_reg(RBP, RBP);
-    a.load_mem64(RDI, RSP, 0); // argc
-    a.mov_reg(RSI, RSP);
-    a.add_imm32(RSI, 8); // argv
-    a.and_imm32(RSP, -16);
-    a.call_label(main_lbl);
-    if prog.http_server.is_none() {
-        match main_ret {
-            SsaTy::I64 => {
-                a.mov_reg(RDI, RAX);
-                a.call_label(print_u64_lbl);
-            }
-            SsaTy::F64 => {
-                a.call_label(print_f64_lbl);
-            }
-            SsaTy::F32 => {
-                a.cvtss2sd(0, 0);
-                a.call_label(print_f64_lbl);
-            }
-            _ => {}
-        }
+    let win = win_runtime::WinLabels::new(&mut a);
+    let import_syms = import_syms(prog, a.windows);
+    let rt = RuntimeLabels {
+        clock_now_ns: clock_now_ns_lbl,
+        print_u64: print_u64_lbl,
+        print_f64: print_f64_lbl,
+        print_str: print_str_lbl,
+        spawn_thread: spawn_thread_lbl,
+        mmap_file: mmap_file_lbl,
+        parse_threads: parse_threads_lbl,
+        cpu_features: cpu_features_lbl,
+        fma,
+        run_jobs: &run_jobs_callees,
+        import_syms: &import_syms,
+        win,
+    };
+
+    if a.windows {
+        let needs_argv = prog.funcs.iter().filter(|f| reachable.contains(&f.name)).any(|f| {
+            f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(i, SsaInst::ArgvPath { .. } | SsaInst::ArgvThreads { .. })
+            })
+        });
+        win_runtime::emit_start(&mut a, start_lbl, &rt, main_lbl, main_ret, needs_argv);
+    } else {
+        emit_linux_start(&mut a, prog, start_lbl, main_lbl, main_ret, &rt);
     }
-    a.xor_reg(RDI, RDI);
-    a.mov_imm64(RAX, 60); // SYS_exit(0)
-    a.syscall();
 
     if let Some(http) = &prog.http_server {
         let handler_lbl = *fn_labels
@@ -553,25 +632,6 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
         b.push(0);
         str_offs.push(a.add_rodata(&b));
     }
-
-    let import_syms: BTreeMap<String, String> = prog
-        .imports
-        .iter()
-        .map(|imp| (imp.name.clone(), imp.import_name.clone()))
-        .collect();
-    let rt = RuntimeLabels {
-        clock_now_ns: clock_now_ns_lbl,
-        print_u64: print_u64_lbl,
-        print_f64: print_f64_lbl,
-        print_str: print_str_lbl,
-        spawn_thread: spawn_thread_lbl,
-        mmap_file: mmap_file_lbl,
-        parse_threads: parse_threads_lbl,
-        cpu_features: cpu_features_lbl,
-        fma,
-        run_jobs: &run_jobs_callees,
-        import_syms: &import_syms,
-    };
 
     let reachable_fns: Vec<&SsaFn> = prog
         .funcs
@@ -635,40 +695,57 @@ pub fn compile_ssa_x86_64(prog: &SsaProgram) -> Result<X64Artifact, String> {
         }
     }
 
-    if needs_clock_helper {
-        emit_clock_now_ns(&mut a, clock_now_ns_lbl);
-    }
-    if needs_print_u64 {
-        emit_print_u64(&mut a, print_u64_lbl);
-    }
-    if needs_print_f64 {
-        emit_print_f64(&mut a, print_f64_lbl);
-    }
-    if needs_print_str {
-        emit_print_str(&mut a, print_str_lbl);
-    }
-    if needs_spawn_thread {
-        emit_spawn_thread(&mut a, spawn_thread_lbl);
-    }
-    if needs_mmap_helper {
-        emit_mmap_file(&mut a, mmap_file_lbl);
-    }
-    if needs_threads_helper {
-        emit_parse_threads(&mut a, parse_threads_lbl);
-    }
-    if needs_cpu_features {
-        emit_cpu_features(&mut a, cpu_features_lbl);
-    }
-    fma.emit(&mut a, uses_fma, cpu_features_lbl);
-    for (callee, (runner_lbl, tramp_lbl)) in &run_jobs_callees {
-        let callee_lbl = fn_labels[callee];
-        emit_run_slice_jobs(&mut a, *runner_lbl, *tramp_lbl, callee_lbl);
+    if a.windows {
+        fma.emit(&mut a, uses_fma, cpu_features_lbl);
+        let jobs: Vec<(Label, Label, Label, bool)> = run_jobs_callees
+            .iter()
+            .map(|(callee, &(runner, entry))| {
+                let is_c = fn_by_name[callee.as_str()].c_abi.is_some();
+                (runner, entry, fn_labels[callee], is_c)
+            })
+            .collect();
+        win_runtime::emit_used(&mut a, &rt, &jobs);
+    } else {
+        if needs_clock_helper {
+            emit_clock_now_ns(&mut a, clock_now_ns_lbl);
+        }
+        if needs_print_u64 {
+            emit_print_u64(&mut a, print_u64_lbl);
+        }
+        if needs_print_f64 {
+            emit_print_f64(&mut a, print_f64_lbl);
+        }
+        if needs_print_str {
+            emit_print_str(&mut a, print_str_lbl);
+        }
+        if needs_spawn_thread {
+            emit_spawn_thread(&mut a, spawn_thread_lbl);
+        }
+        if needs_mmap_helper {
+            emit_mmap_file(&mut a, mmap_file_lbl);
+        }
+        if needs_threads_helper {
+            emit_parse_threads(&mut a, parse_threads_lbl);
+        }
+        if needs_cpu_features {
+            emit_cpu_features(&mut a, cpu_features_lbl);
+        }
+        fma.emit(&mut a, uses_fma, cpu_features_lbl);
+        for (callee, (runner_lbl, tramp_lbl)) in &run_jobs_callees {
+            let callee_lbl = fn_labels[callee];
+            emit_run_slice_jobs(&mut a, *runner_lbl, *tramp_lbl, callee_lbl);
+        }
     }
 
     let code_bytes = a.code.len();
     let imports = a.imports.clone();
-    let extra_libs = linux_so_libs(&prog.links, &imports);
-    let binary = Elf64Builder::build_with_links(a, start_lbl, &extra_libs).map_err(|e| e.0)?;
+    let binary = match windows {
+        Some(subsystem) => crate::pe::build_exe(a, start_lbl, subsystem)?,
+        None => {
+            let extra_libs = linux_so_libs(&prog.links, &imports);
+            Elf64Builder::build_with_links(a, start_lbl, &extra_libs).map_err(|e| e.0)?
+        }
+    };
 
     Ok(X64Artifact {
         binary,
@@ -827,11 +904,7 @@ fn assemble_ssa_x86_64_exports(
         str_offs.push(a.add_rodata(&b));
     }
 
-    let import_syms: BTreeMap<String, String> = prog
-        .imports
-        .iter()
-        .map(|imp| (imp.name.clone(), imp.import_name.clone()))
-        .collect();
+    let import_syms = import_syms(prog, false);
     let rt = RuntimeLabels {
         clock_now_ns: clock_now_ns_lbl,
         print_u64: print_u64_lbl,
@@ -844,6 +917,7 @@ fn assemble_ssa_x86_64_exports(
         fma,
         run_jobs: &run_jobs_callees,
         import_syms: &import_syms,
+        win: win_runtime::WinLabels::new(&mut a),
     };
 
     for f in &prog.funcs {

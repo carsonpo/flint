@@ -1,6 +1,6 @@
 // std/sys_tests.fl — Comprehensive live integration test suite for
 // `std/fs.fl`, `std/process.fl`, `std/io.fl`, and `std/env.fl`.
-// Runs LIVE on both macOS ARM64 and Linux x86-64.
+// Runs LIVE on macOS ARM64, Linux x86-64 and Windows.
 
 use "std/string.fl"
 use "std/fs.fl"
@@ -277,6 +277,8 @@ test "std/fs mkdir_all, write/read/append, linear File pread/seek, mtime_ns, sor
   }
 }
 
+// The same steps with the programs of Windows are in `crates/flint/tests/windows/std.fl`.
+@cfg("!windows")
 test "std/process Command echo, non-zero exit, env override, cwd, spawn/kill/wait" {
   provide { Fs, Env, Clock, Ffi, Alloc } {
     check current_pid() > 0

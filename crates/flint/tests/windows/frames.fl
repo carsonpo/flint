@@ -1,0 +1,52 @@
+// Functions with large frames: Windows grows the stack one page at a time.
+
+fn large(n: u64) -> u64 {
+  let mut xs: [20000]u64 = [0; 20000]
+  let mut i: usize = 0
+  while i < 20000 {
+    xs[i] = n.wrapping_add(i as u64)
+    i = i + 1
+  }
+  xs[0].wrapping_add(xs[19999])
+}
+
+fn deep(n: u64) -> u64 {
+  let mut xs: [1200]u64 = [0; 1200]
+  xs[(n % 1200) as usize] = n
+  if n == 0 { return 0 }
+  let below = deep(n - 1)
+  below.wrapping_add(xs[(n % 1200) as usize])
+}
+
+extern "C" fn from_c(a: u64, b: u64) -> i32 {
+  let mut xs: [3000]u64 = [0; 3000]
+  xs[(a % 3000) as usize] = b
+  if xs[(a % 3000) as usize] == b { 1 } else { 0 }
+}
+
+test "a frame of 160 KB" {
+  check large(3) == 20005
+}
+
+test "1000 calls with frames of 10 KB" {
+  check deep(1000) == 500500
+}
+
+test "a callback with a large frame" {
+  provide { Ffi } {
+    let f = Ffi.fn_ptr(from_c) as extern "C" fn(u64, u64) -> i32
+    check f(7, 9) == 1
+  }
+}
+
+test "large frames on other threads" {
+  provide { Tasks } {
+    let mut out: [4]u64 = [0; 4]
+    scope {
+      for i in 0..4 {
+        spawn { out[i] = large(i as u64) }
+      }
+    }
+    check out[0] == 19999 && out[3] == 20005
+  }
+}

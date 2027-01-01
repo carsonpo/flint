@@ -152,8 +152,23 @@ pub(super) fn emit_gpr_mem_store(
     }
 }
 
+/// Where a C function with integer arguments only looks for them.
+pub(super) fn c_arg_gprs(a: &X64Asm) -> &'static [u8] {
+    if a.windows { &win_abi::WIN_ARG_GPRS } else { &ARG_GPRS }
+}
+
+/// Call a function of the C library.
+pub(super) fn call_libc(a: &mut X64Asm, sym: &str) {
+    if a.windows {
+        a.call_import(&format!("{}!{sym}", crate::win_libs::CRT));
+    } else {
+        a.call_import(sym);
+    }
+}
+
 pub(super) fn marshal_gpr_call_args(
     a: &mut X64Asm,
+    arg_gprs: &[u8],
     args: &[ValId],
     val_home: &[ValHome],
     const_reg: &BTreeMap<u64, u8>,
@@ -161,7 +176,7 @@ pub(super) fn marshal_gpr_call_args(
     let mut reg_moves: Vec<(u8, u8)> = Vec::new();
     let mut non_reg: Vec<(u8, ValId)> = Vec::new();
     for (gi, &arg) in args.iter().enumerate() {
-        let dst_g = ARG_GPRS[gi];
+        let dst_g = arg_gprs[gi];
         match val_home[arg.0 as usize] {
             ValHome::Reg(sr) => reg_moves.push((dst_g, sr)),
             ValHome::Imm(c) if const_reg.contains_key(&c) => {

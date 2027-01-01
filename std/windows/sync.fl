@@ -1,0 +1,119 @@
+// std/windows/sync.fl — The `pthread` functions under `std/sync.fl` and `std/thread.fl` on Windows.
+// A mutex is an SRWLOCK and a condition is a CONDITION_VARIABLE: one word each, 0 at the start, and
+// nothing to free.
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("SwitchToThread")
+extern "C" fn win_switch_thread() -> i32 with { Thread }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("AcquireSRWLockExclusive")
+extern "C" fn win_lock(mtx: u64) with { Thread }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("TryAcquireSRWLockExclusive")
+extern "C" fn win_try_lock(mtx: u64) -> u8 with { Thread }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("ReleaseSRWLockExclusive")
+extern "C" fn win_unlock(mtx: u64) with { Thread }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("SleepConditionVariableSRW")
+extern "C" fn win_cond_wait(cv: u64, mtx: u64, ms: u32, flags: u32) -> i32 with { Thread }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("WakeConditionVariable")
+extern "C" fn win_wake_one(cv: u64) with { Thread }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("WakeAllConditionVariable")
+extern "C" fn win_wake_all(cv: u64) with { Thread }
+
+@cfg(windows)
+fn sync_sched_yield() -> i32 with { Thread } {
+  let _ = win_switch_thread()
+  0
+}
+
+@cfg(windows)
+fn sync_pthread_mutex_init(_mtx: u64, _attr: u64) -> i32 with { Thread } { 0 }
+
+@cfg(windows)
+fn sync_pthread_mutex_lock(mtx: u64) -> i32 with { Thread } {
+  win_lock(mtx)
+  0
+}
+
+@cfg(windows)
+fn sync_pthread_mutex_trylock(mtx: u64) -> i32 with { Thread } {
+  if win_try_lock(mtx) != 0 { 0 } else { 1 }
+}
+
+@cfg(windows)
+fn sync_pthread_mutex_unlock(mtx: u64) -> i32 with { Thread } {
+  win_unlock(mtx)
+  0
+}
+
+@cfg(windows)
+fn sync_pthread_mutex_destroy(_mtx: u64) -> i32 with { Thread } { 0 }
+
+@cfg(windows)
+fn sync_pthread_cond_init(_cv: u64, _attr: u64) -> i32 with { Thread } { 0 }
+
+@cfg(windows)
+fn sync_pthread_cond_wait(cv: u64, mtx: u64) -> i32 with { Thread } {
+  if win_cond_wait(cv, mtx, 0xFFFF_FFFF, 0) != 0 { 0 } else { 1 }
+}
+
+@cfg(windows)
+fn sync_pthread_cond_signal(cv: u64) -> i32 with { Thread } {
+  win_wake_one(cv)
+  0
+}
+
+@cfg(windows)
+fn sync_pthread_cond_broadcast(cv: u64) -> i32 with { Thread } {
+  win_wake_all(cv)
+  0
+}
+
+@cfg(windows)
+fn sync_pthread_cond_destroy(_cv: u64) -> i32 with { Thread } { 0 }
+
+// The names in `std/thread.fl`
+
+@cfg(windows)
+fn posix_mutex_init(mtx: u64, attr: u64) -> i64 with { Thread } { sync_pthread_mutex_init(mtx, attr) as i64 }
+
+@cfg(windows)
+fn posix_mutex_lock(mtx: u64) -> i64 with { Thread } { sync_pthread_mutex_lock(mtx) as i64 }
+
+@cfg(windows)
+fn posix_mutex_unlock(mtx: u64) -> i64 with { Thread } { sync_pthread_mutex_unlock(mtx) as i64 }
+
+@cfg(windows)
+fn posix_mutex_destroy(mtx: u64) -> i64 with { Thread } { sync_pthread_mutex_destroy(mtx) as i64 }
+
+@cfg(windows)
+fn posix_cond_init(cv: u64, attr: u64) -> i64 with { Thread } { sync_pthread_cond_init(cv, attr) as i64 }
+
+@cfg(windows)
+fn posix_cond_wait(cv: u64, mtx: u64) -> i64 with { Thread } { sync_pthread_cond_wait(cv, mtx) as i64 }
+
+@cfg(windows)
+fn posix_cond_signal(cv: u64) -> i64 with { Thread } { sync_pthread_cond_signal(cv) as i64 }
+
+@cfg(windows)
+fn posix_cond_broadcast(cv: u64) -> i64 with { Thread } { sync_pthread_cond_broadcast(cv) as i64 }
+
+@cfg(windows)
+fn posix_cond_destroy(cv: u64) -> i64 with { Thread } { sync_pthread_cond_destroy(cv) as i64 }

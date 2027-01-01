@@ -1,0 +1,39 @@
+// The parts of `std` for Windows in files that have a name (`use .. as`).
+
+use "std/string.fl"
+use "std/env.fl" as env
+use "std/fs.fl" as fs
+use "std/net.fl" as net
+use "std/process.fl" as process
+
+test "a directory has one full path" {
+  provide { Env, Fs, Ffi, Alloc } {
+    let dir = env::temp_dir()
+    defer { dir.free() }
+    check fs::exists(dir.as_slice())
+    match fs::canonicalize(dir.as_slice()) {
+      Ok(p) => {
+        check p.len() > 2
+        p.free()
+      }
+      Err(_) => { check false }
+    }
+  }
+}
+
+test "a file that is open at its end" {
+  provide { Env, Fs, Ffi, Alloc } {
+    let mut path = env::temp_dir()
+    defer { path.free() }
+    path.push_str("/flint_named_import.txt")
+    match fs::File::open_append(path.as_slice()) {
+      Ok(f) => { let _ = f.close() }
+      Err(_) => { check false }
+    }
+    check fs::exists(path.as_slice())
+  }
+}
+
+test "this process" {
+  provide { Env } { check process::current_pid() > 0 }
+}

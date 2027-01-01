@@ -13,6 +13,7 @@ mod types;
 mod verify;
 
 pub use opt::detect_natural_loops;
+pub use types::linux_so_names;
 pub use types::{
     AtomicOrdering, AtomicWidth, BlockId, CAbiArg, CAbiFnSig, CStructAbi, CpuFeatureKind,
     EightbyteClass, FnOptReport, HttpServerSpec, InlineHint, LoopCodegenDiag, LoopLineCost,
@@ -294,6 +295,7 @@ fn lower_to_ssa_opts(
                     name: ef.name.clone(),
                     module: ef.import_module.clone(),
                     import_name: ef.import_name.clone(),
+                    link_lib: ef.link_lib.clone(),
                     params: p_tys,
                     ret: r_ty,
                     effects: ef.effects.clone(),

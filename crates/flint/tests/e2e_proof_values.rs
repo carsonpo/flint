@@ -274,3 +274,67 @@ fn an_array_literal_after_an_assignment_to_an_element() {
         "1",
     );
 }
+
+/// The checker reads `@cfg("!x")` as the compiler does, so that it can tell the two apart.
+#[test]
+fn one_function_for_each_system() {
+    let pair = |a: &str, b: &str, value: &str| {
+        let f = |cfg: &str, v: &str| {
+            format!("@cfg({cfg})\nfn f(x: u64) -> u64\n  ensures result == 2\n{{ {v} }} proof {{ omega }}\n")
+        };
+        format!("{}{}", f(a, "2"), f(b, value))
+    };
+    // This system is the second of each pair, which is the one with a proof to make.
+    let (here, other) = if cfg!(target_os = "macos") { ("macos", "linux") } else { ("linux", "macos") };
+    for (i, (a, b)) in [
+        (format!("\"!{here}\""), format!("\"{here}\"")),
+        (format!("\"{other}\""), format!("\"!{other}\"")),
+        ("windows".to_string(), "\"!windows\"".to_string()),
+        ("windows".to_string(), "not(windows)".to_string()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let good = pair(a, b, "2");
+        proofs::accept(&format!("cfg_{i}"), &good);
+        proofs::reject(&format!("cfg_{i}_false"), &good, &pair(a, b, "3"));
+    }
+}
+
+/// Each file of `std` that has a part for Windows, with a name and without, in a program that has a
+/// proof of a generic function (the checker then finds the type of each call in all files).
+#[test]
+fn a_proof_in_a_program_that_uses_the_system() {
+    for name in ["env", "fs", "io", "net", "process", "sync", "thread", "tls"] {
+        for (i, alias) in ["", " as part"].iter().enumerate() {
+            twin(
+                &format!("std_{name}_{i}"),
+                &format!(
+                    "use \"std/{name}.fl\"{alias}\nfn same<T>(x: T) -> T\n  ensures result == x\n{{ x }} proof {{ omega }}\n\
+                     fn f(x: u64) -> u64\n  requires x < 9\n  ensures result == x + 1\n{{ same(x) + @ }} proof {{ omega }}\n"
+                ),
+                "1",
+                "2",
+            );
+        }
+    }
+}
+
+/// An `extern fn` has no body. The checker must not read the next function as one.
+#[test]
+fn a_generic_function_after_an_extern_function() {
+    for (i, signature) in ["a(x: u64)", "a(x: u64) with { Ffi }", "a(x: u64) -> i32", "a(x: u64) -> i32 with { Ffi }"]
+        .iter()
+        .enumerate()
+    {
+        twin(
+            &format!("extern_{i}"),
+            &format!(
+                "extern \"C\" fn {signature}\nfn f(x: u64) -> u64\n  requires x < 9\n  ensures result == x + 1\n{{ same(x) + @ }} proof {{ omega }}\n\
+                 extern \"C\" fn b() -> i32\nfn same<T>(x: T) -> T\n  ensures result == x\n{{ x }} proof {{ omega }}\n"
+            ),
+            "1",
+            "2",
+        );
+    }
+}

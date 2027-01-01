@@ -1,0 +1,249 @@
+// std/windows/base.fl — What the Windows parts of the library share: handles, errors, strings, paths.
+//
+// Flint has UTF-8 and Windows has UTF-16, so each string is converted at the call, and only the `W`
+// functions are used. A path that Windows gives back has `/` between its parts: every Windows
+// function accepts it, and a program can then treat paths in the same way on all systems.
+
+use "std/string.fl"
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetLastError")
+extern "C" fn win_get_error() -> u32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("SetLastError")
+extern "C" fn win_set_error(code: u32) with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("CloseHandle")
+extern "C" fn win_close_handle(h: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetStdHandle")
+extern "C" fn win_std_handle(which: u32) -> u64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("ReadFile")
+extern "C" fn win_read_file(
+  h: u64,
+  buf: u64,
+  bytes: u32,
+  done: u64,
+  overlapped: u64,
+) -> i32 with { Ffi }
+
+@cfg(windows)
+@link_name("__flint_win_write")
+extern "C" fn win_write(h: u64, buf: u64, bytes: usize) -> i64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("MultiByteToWideChar")
+extern "C" fn win_to_wide(
+  page: u32,
+  flags: u32,
+  src: u64,
+  bytes: i32,
+  dst: u64,
+  units: i32,
+) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("WideCharToMultiByte")
+extern "C" fn win_from_wide(
+  page: u32,
+  flags: u32,
+  src: u64,
+  units: i32,
+  dst: u64,
+  bytes: i32,
+  other: u64,
+  used: u64,
+) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetFullPathNameW")
+extern "C" fn win_full_path(path: u64, units: u32, out: u64, name: u64) -> u32 with { Ffi }
+
+@cfg(windows)
+const WIN_UTF8: u32 = 65001
+/// The code of a read from a pipe that all writers have closed, and of a read after the end.
+@cfg(windows)
+const WIN_BROKEN_PIPE: u32 = 109
+@cfg(windows)
+const WIN_HANDLE_EOF: u32 = 38
+/// Windows functions take a path of up to 247 characters without the prefix `\\?\`.
+@cfg(windows)
+const WIN_SHORT_PATH: usize = 240
+
+/// The handle of a file descriptor. 0, 1 and 2 are the standard streams; any other number is the
+/// handle itself. Windows uses only 32 bits of a handle, and each handle is a multiple of 4.
+@cfg(windows)
+fn win_handle(fd: i32) -> u64 with { Ffi } {
+  if fd >= 0 && fd <= 2 {
+    // STD_INPUT_HANDLE is -10, STD_OUTPUT_HANDLE is -11, STD_ERROR_HANDLE is -12.
+    return win_std_handle((-10 - fd) as u32)
+  }
+  (fd as i64) as u64
+}
+
+/// Read as `read` does: the number of bytes, 0 at the end, or -1 with the code in `GetLastError`.
+@cfg(windows)
+fn win_read(fd: i32, buf: u64, count: usize, overlapped: u64) -> i64 with { Ffi } {
+  let bytes: u32 = if count > 0x4000_0000 { 0x4000_0000 } else { count as u32 }
+  let mut done: [2]u32 = [0; 2]
+  let ok = win_read_file(win_handle(fd), buf, bytes, Ffi.slice_ptr(done[0..2]), overlapped)
+  if ok == 0 {
+    let err = win_get_error()
+    if err == WIN_BROKEN_PIPE || err == WIN_HANDLE_EOF { return 0 }
+    return -1
+  }
+  done[0] as i64
+}
+
+@cfg(windows)
+fn win_write_fd(fd: i32, buf: u64, count: usize) -> i64 with { Ffi } {
+  win_write(win_handle(fd), buf, count)
+}
+
+/// Give 0 for success, or -1. Write this last: to free a buffer can change `GetLastError`.
+@cfg(windows)
+fn win_result(ok: bool, err: u32) -> i32 with { Ffi } {
+  if ok { return 0 }
+  win_set_error(err)
+  return -1
+}
+
+/// UTF-16 with a 0 at the end. `bytes` is -1 if the text ends with a 0 byte. Text that is not UTF-8
+/// gives an empty string, which no Windows function accepts as a name.
+@cfg(windows)
+fn win_wide_at(src: u64, bytes: i32) -> Buf<u16> with { Ffi, Alloc } {
+  let mut out = Buf<u16>::new()
+  if bytes != 0 {
+    // MB_ERR_INVALID_CHARS = 8
+    let n = win_to_wide(WIN_UTF8, 8, src, bytes, 0, 0)
+    if n > 0 {
+      out.resize(n as usize, 0)
+      let _ = win_to_wide(WIN_UTF8, 8, src, bytes, Ffi.buf_ptr(out), n)
+    }
+  }
+  if out.len == 0 || bytes >= 0 { out.push(0) }
+  out
+}
+
+@cfg(windows)
+fn win_wide(s: Slice<u8>) -> Buf<u16> with { Ffi, Alloc } {
+  win_wide_at(Ffi.slice_ptr(s), s.len as i32)
+}
+
+@cfg(windows)
+fn win_append_utf8(inout out: StrBuf, src: u64, units: usize) with { Ffi, Alloc } {
+  if units == 0 { return }
+  let n = win_from_wide(WIN_UTF8, 0, src, units as i32, 0, 0, 0, 0)
+  if n <= 0 { return }
+  let tmp = BufU8::zeros(n as usize)
+  defer { tmp.free() }
+  let _ = win_from_wide(WIN_UTF8, 0, src, units as i32, Ffi.buf_ptr(tmp), n, 0, 0)
+  out.push_str(tmp.as_slice())
+}
+
+/// The number of units before the 0 at the end.
+@cfg(windows)
+fn win_wide_len(src: u64) -> usize with { Ffi } {
+  let mut n: usize = 0
+  while Ffi.read_u16(src + (n as u64) * 2) != 0 { n = n + 1 }
+  n
+}
+
+@cfg(windows)
+fn win_utf8(src: u64) -> StrBuf with { Ffi, Alloc } {
+  let mut out = StrBuf::new()
+  if src != 0 { win_append_utf8(inout out, src, win_wide_len(src)) }
+  out
+}
+
+@cfg(windows)
+fn win_is_sep(u: u16) -> bool { u == 92 || u == 47 }
+
+@cfg(windows)
+fn path_is_sep(b: u8) -> bool { b == b'/' || b == b'\\' }
+
+/// Whether the byte before `i` is a separator.
+@cfg(windows)
+fn path_sep_before(p: Slice<u8>, i: usize) -> bool {
+  if i == 0 { return false }
+  let at = i - 1
+  at < p.len && path_is_sep(p[at])
+}
+
+@cfg(windows)
+fn win_unit(w: Buf<u16>, i: usize) -> u16 {
+  if i < w.len { w[i] } else { 0 }
+}
+
+/// A path for the `W` functions, with a 0 at the end. A long path, or one that is long after the
+/// working directory is put before it, gets the prefix that lifts the limit of 260 characters.
+@cfg(windows)
+fn win_path(src: u64) -> Buf<u16> with { Ffi, Alloc } {
+  let w = win_wide_at(src, -1)
+  let two_seps = win_is_sep(win_unit(w, 0)) && win_is_sep(win_unit(w, 1))
+  let device = two_seps && (win_unit(w, 2) == 63 || win_unit(w, 2) == 46)  // `\\?\` or `\\.\`
+  let drive = win_unit(w, 1) == 58 && win_is_sep(win_unit(w, 2))
+  if w.len <= 1 || device || (w.len < WIN_SHORT_PATH && (two_seps || drive)) { return w }
+  let n = win_full_path(Ffi.buf_ptr(w), 0, 0, 0) as usize
+  if n < WIN_SHORT_PATH { return w }
+  let mut full = Buf<u16>::new()
+  defer { full.free() }
+  full.resize(n + 1, 0)
+  let got = win_full_path(Ffi.buf_ptr(w), full.len as u32, Ffi.buf_ptr(full), 0) as usize
+  if got == 0 || got >= full.len { return w }
+  w.free()
+  let mut out = win_wide("\\\\?\\")
+  let _ = out.pop()
+  let mut from: usize = 0
+  if win_is_sep(win_unit(full, 0)) {
+    // `\\server\share` becomes `\\?\UNC\server\share`.
+    out.push(85) out.push(78) out.push(67)
+    from = 1
+  }
+  while from < got && from < full.len {
+    out.push(full[from])
+    from = from + 1
+  }
+  out.push(0)
+  out
+}
+
+/// A path from Windows, as Flint shows it: `/` between the parts, a capital drive letter, and no
+/// `\\?\` before it.
+@cfg(windows)
+fn win_path_utf8(src: u64, units: usize) -> StrBuf with { Ffi, Alloc } {
+  let mut raw = StrBuf::new()
+  defer { raw.free() }
+  win_append_utf8(inout raw, src, units)
+  let s = raw.as_slice()
+  let mut out = StrBuf::with_cap(s.len)
+  let mut i: usize = 0
+  if str_starts_with(s, "\\\\?\\UNC\\") {
+    out.push_str("//")
+    i = 8
+  } else if str_starts_with(s, "\\\\?\\") {
+    i = 4
+  }
+  if i + 1 < s.len && s[i + 1] == b':' && s[i] >= b'a' && s[i] <= b'z' {
+    out.push_byte(s[i] - 32)
+    i = i + 1
+  }
+  while i < s.len {
+    out.push_byte(if s[i] == b'\\' { b'/' } else { s[i] })
+    i = i + 1
+  }
+  out
+}

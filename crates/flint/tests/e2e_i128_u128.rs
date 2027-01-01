@@ -774,7 +774,7 @@ test "extra_edge_cases" {
     let art_oz = compile_wasm_with_options(
         &ssa_wasm,
         &BTreeMap::new(),
-        WasmOptOptions { opt_size: true, strip_unused_runtime: false },
+        WasmOptOptions { opt_size: true, strip_unused_runtime: false, ..Default::default() },
     )
     .expect("wasm -Oz");
     let wasm_p = std::env::temp_dir().join(format!("flint_i128_oz_{}.wasm", std::process::id()));

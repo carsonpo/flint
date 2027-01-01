@@ -519,7 +519,7 @@ fn p1_verified_simd_cross_target_parity_all_5_widths() {
     let art_wasm = compile_wasm_with_options(
         &ssa_wasm,
         &BTreeMap::new(),
-        WasmOptOptions { opt_size: false, strip_unused_runtime: false },
+        WasmOptOptions { opt_size: false, strip_unused_runtime: false, ..Default::default() },
     )
     .expect("wasm32 codegen");
     let wasm_p = std::env::temp_dir().join(format!("flint_p1_simd_{pid}.wasm"));
@@ -835,7 +835,7 @@ test "all 11 u8xN SIMD lane primitives match scalar model across all edge patter
     let art_wasm = compile_wasm_with_options(
         &ssa_wasm,
         &BTreeMap::new(),
-        WasmOptOptions { opt_size: false, strip_unused_runtime: false },
+        WasmOptOptions { opt_size: false, strip_unused_runtime: false, ..Default::default() },
     )
     .expect("wasm32 codegen");
     let wasm_p = std::env::temp_dir().join(format!("flint_p4_prims_{pid}.wasm"));

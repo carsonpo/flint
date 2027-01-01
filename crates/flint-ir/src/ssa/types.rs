@@ -3,7 +3,7 @@
 
 use flint_check::Ty;
 use flint_syntax::Expr;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ValId(pub u32);
@@ -543,6 +543,8 @@ pub struct SsaImport {
     pub name: String,
     pub module: String,
     pub import_name: String,
+    /// The library that `@link(lib = "...")` names for this function (on Windows, its DLL).
+    pub link_lib: Option<String>,
     pub params: Vec<SsaTy>,
     pub ret: SsaTy,
     pub effects: Vec<String>,
@@ -773,3 +775,31 @@ pub(super) enum InoutWriteback {
     Place { cell_slot: SlotId, place: Box<Expr>, ty: Ty },
 }
 
+/// Resolve Flint `@link(lib = "...")` directives into deduplicated Linux ELF `DT_NEEDED` names
+/// (macOS `@link(framework = ...)` directives are cleanly ignored on Linux).
+pub fn linux_so_names(links: &[SsaLink]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for l in links {
+        if l.kind != SsaLinkKind::Lib {
+            continue;
+        }
+        let soname = if l.name.contains(".so") || l.name.starts_with('/') {
+            l.name.clone()
+        } else {
+            match l.name.as_str() {
+                "c" | "libc" => "libc.so.6".to_string(),
+                "dl" | "libdl" => "libdl.so.2".to_string(),
+                "m" | "libm" => "libm.so.6".to_string(),
+                "pthread" | "libpthread" => "libpthread.so.0".to_string(),
+                "z" | "libz" => "libz.so.1".to_string(),
+                other if other.starts_with("lib") => format!("{other}.so"),
+                other => format!("lib{other}.so"),
+            }
+        };
+        if soname != "libc.so.6" && soname != "libdl.so.2" && seen.insert(soname.clone()) {
+            out.push(soname);
+        }
+    }
+    out
+}

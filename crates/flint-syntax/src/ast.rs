@@ -151,6 +151,8 @@ pub struct ExternFnDecl {
     pub is_pub: bool,
     pub import_module: String,
     pub import_name: String,
+    /// The library that `@link(lib = "...")` names for this function (on Windows, its DLL).
+    pub link_lib: Option<String>,
     pub name: String,
     pub name_span: Span,
     pub sig_span: Span,

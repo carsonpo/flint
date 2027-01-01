@@ -531,6 +531,8 @@ fn audit3_all_shipped_fl_files_check_clean_with_contextual_exists_and_witness() 
     for top in ["std", "packages", "examples", "benchmarks"] {
         collect_fl_files(&root.join(top), &mut files);
     }
+    // These are parts of `std/` only when it is compiled for Windows, which `e2e_windows.rs` does.
+    files.retain(|f| !f.starts_with(root.join("std/windows")));
     assert!(
         files.len() >= 100,
         "expected >= 100 shipped .fl files, found {}",

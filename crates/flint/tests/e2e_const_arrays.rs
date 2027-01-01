@@ -107,7 +107,7 @@ fn run_program_all_backends(tag: &str, prog: &Program) {
         .unwrap_or_else(|e| panic!("[{tag}] wasm32 default codegen failed: {e}"));
     run_wasm_bytes_in_node(&format!("{tag}_def"), &art_wasm_def.wasm, ssa_wasm.test_names.len());
 
-    let oz_opts = WasmOptOptions { opt_size: true, strip_unused_runtime: true };
+    let oz_opts = WasmOptOptions { opt_size: true, strip_unused_runtime: true, ..Default::default() };
     let art_wasm_oz = compile_wasm_with_options(&ssa_wasm, &BTreeMap::new(), oz_opts)
         .unwrap_or_else(|e| panic!("[{tag}] wasm32 -Oz codegen failed: {e}"));
     run_wasm_bytes_in_node(&format!("{tag}_oz"), &art_wasm_oz.wasm, ssa_wasm.test_names.len());
@@ -445,7 +445,7 @@ fn sum_k() -> u32 {
         let art = compile_wasm_with_options(
             &ssa,
             &BTreeMap::new(),
-            WasmOptOptions { opt_size: true, strip_unused_runtime: true },
+            WasmOptOptions { opt_size: true, strip_unused_runtime: true, ..Default::default() },
         )
         .expect("wasm");
         art.wasm.len()

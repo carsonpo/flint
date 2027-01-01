@@ -11,6 +11,52 @@ use "std/http.fl"
 use "std/tls.fl"
 use "std/ws.fl"
 
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("CreateThread")
+extern "C" fn test_create_thread(
+  security: u64,
+  stack: usize,
+  start_fn: extern "C" fn(u64) -> u64,
+  arg: u64,
+  flags: u32,
+  id: u64,
+) -> u64 with { Thread, Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("WaitForSingleObject")
+extern "C" fn test_wait(h: u64, ms: u32) -> u32 with { Thread, Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("Sleep")
+extern "C" fn test_sleep(ms: u32) with { Net }
+
+@cfg(windows)
+fn test_pthread_create(
+  tid_out: u64,
+  _attr: u64,
+  start_fn: extern "C" fn(u64) -> u64,
+  arg: u64,
+) -> i32 with { Thread, Ffi } {
+  let h = test_create_thread(0, 0, start_fn, arg, 0, 0)
+  Ffi.write_u64(tid_out, h)
+  if h != 0 { 0 } else { 1 }
+}
+
+@cfg(windows)
+fn test_pthread_join(tid: u64, _retval_out: u64) -> i32 with { Thread, Ffi } {
+  test_wait(tid, 0xFFFF_FFFF) as i32
+}
+
+@cfg(windows)
+fn test_usleep(usec: u32) -> i32 with { Net } {
+  test_sleep(usec / 1000)
+  0
+}
+
+@cfg("!windows")
 @link_name("pthread_create")
 extern "C" fn test_pthread_create(
   tid_out: u64,
@@ -19,9 +65,11 @@ extern "C" fn test_pthread_create(
   arg: u64,
 ) -> i32 with { Thread, Ffi }
 
+@cfg("!windows")
 @link_name("pthread_join")
 extern "C" fn test_pthread_join(tid: u64, retval_out: u64) -> i32 with { Thread, Ffi }
 
+@cfg("!windows")
 @link_name("usleep")
 extern "C" fn test_usleep(usec: u32) -> i32 with { Net }
 

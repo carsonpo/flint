@@ -15,7 +15,10 @@ const VAL_F64: u8 = 0x7C;
 const VAL_V128: u8 = 0x7B;
 
 const DATA_BASE: u32 = 1024;
-const STACK_TOP: i32 = 65536; // minimum shadow stack top (grows downward)
+/// Bytes of the shadow stack, which grows downward from the heap to the data.
+pub const DEFAULT_STACK_SIZE: u32 = 65536;
+/// The sizes that `WasmOptOptions::stack_size` may have.
+pub const STACK_SIZES: std::ops::RangeInclusive<u32> = 1024..=1 << 30;
 const HEAP_HDR_SIZE: i32 = 16;
 /// Allocated-block header magic (`"FLAM"`). Low 4 bits are `0xD != 0`, so it can
 /// never collide with any 16-byte-aligned free-block size stored at the same offset.
@@ -61,13 +64,17 @@ pub struct WasmAbiSig {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WasmOptOptions {
     /// Enable whole-program dead-fn & dead-rodata pruning, rodata deduplication,
-    /// compact 1-byte string packing, type-grouped locals, and `local.tee`/stack-elision.
+    /// compact 1-byte string packing, and the optimizer in `opt`.
     pub opt_size: bool,
     /// Omit unused `__flint_alloc`/`__flint_free`/`__flint_alloc_zero` runtime exports
     /// and helpers when `--no-glue` is enabled (`__flint_reset_heap` is always exported
     /// whenever linear memory is exported, and internal free-list recycling is retained
     /// whenever live functions execute `SsaInst::Free`).
     pub strip_unused_runtime: bool,
+    /// Bytes of linear memory for the shadow stack, which holds arrays, structs and
+    /// spilled values of every active call. `None` is [`DEFAULT_STACK_SIZE`]. The
+    /// stack costs memory at run time, and nothing in the file.
+    pub stack_size: Option<u32>,
 }
 
 pub fn compile_wasm(prog: &SsaProgram) -> Result<WasmArtifact, String> {
@@ -330,9 +337,17 @@ pub fn compile_wasm_with_options(
 
     // Dynamic layout so arbitrarily large `@embed_bytes` / `@embed_str` assets never collide with stack/heap.
     let data_end = DATA_BASE + data_blob.len() as u32;
-    let stack_top = (((data_end + 65536 + 15) & !15).max(STACK_TOP as u32)) as i32;
+    let stack_size = opts.stack_size.unwrap_or(DEFAULT_STACK_SIZE);
+    if !STACK_SIZES.contains(&stack_size) {
+        return Err(format!(
+            "stack size {stack_size} is out of range ({} to {} bytes)",
+            STACK_SIZES.start(),
+            STACK_SIZES.end()
+        ));
+    }
+    let stack_top = ((data_end + stack_size + 15) & !15) as i32;
     let heap_base = stack_top;
-    // Start compactly (data + 64 KiB shadow stack + >= 64 KiB initial heap); allocator grows on demand.
+    // Start compactly (data + shadow stack + >= 64 KiB initial heap); allocator grows on demand.
     let init_pages = (heap_base as u32).div_ceil(65536) + 1;
 
     // 3. Emit function bodies
@@ -366,10 +381,28 @@ pub fn compile_wasm_with_options(
             &fn_param_tys,
             &str_addrs,
             rt_fns,
-            opts.opt_size,
         )?);
     }
     bodies.extend(abi_thunks);
+    if opts.opt_size {
+        let imported = import_entries.iter().map(|e| e.2);
+        let small = crate::opt::Module {
+            types: &types,
+            functions: imported.chain(defined_type_indices.iter().copied()).collect(),
+            bodies,
+            exports: export_funcs.iter().map(|e| e.1).collect(),
+        }
+        .optimize()?;
+        types = small.types;
+        for (entry, ty) in import_entries.iter_mut().zip(&small.functions) {
+            entry.2 = *ty;
+        }
+        defined_type_indices = small.functions[import_entries.len()..].to_vec();
+        for (_, idx) in &mut export_funcs {
+            *idx = small.index[*idx as usize];
+        }
+        bodies = small.bodies;
+    }
 
     // 4. Assemble WASM binary module
     let mut wasm = Vec::new();
@@ -412,7 +445,7 @@ pub fn compile_wasm_with_options(
         put_section(&mut wasm, 3, &sec);
     }
 
-    // Section 5: Memory (at least 16 pages = 1 MiB, growable)
+    // Section 5: Memory (data, stack and the first of the heap; growable)
     {
         let mut sec = Vec::new();
         put_uleb(&mut sec, 1);
@@ -472,16 +505,8 @@ pub fn compile_wasm_with_options(
         put_section(&mut wasm, 10, &sec);
     }
 
-    // Section 11: Data (active segment at DATA_BASE for string literals)
-    if !data_blob.is_empty() {
-        let mut sec = Vec::new();
-        put_uleb(&mut sec, 1); // 1 segment
-        sec.push(0x00); // active memory 0
-        sec.push(0x41);
-        put_sleb32(&mut sec, DATA_BASE as i32);
-        sec.push(0x0B);
-        put_uleb(&mut sec, data_blob.len() as u32);
-        sec.extend_from_slice(&data_blob);
+    // Section 11: Data (active segments for the string literals and other static bytes)
+    if let Some(sec) = crate::data::data_section(&data_blob, DATA_BASE) {
         put_section(&mut wasm, 11, &sec);
     }
 
@@ -1162,10 +1187,6 @@ struct WasmFnEmitter<'a> {
     /// Stack of enclosing WASM structured labels: `(target_bb, depth_at_open)`.
     label_stack: Vec<(BlockId, u32)>,
     cur_depth: u32,
-    opt_size: bool,
-    val_uses: Vec<u32>,
-    /// Tracks an immediately preceding `local.set` for single-use stack elision / `local.tee` folding under `-Oz`.
-    last_set: Option<(usize, usize, ValId)>,
     /// Values of the constants emitted so far.
     consts: BTreeMap<ValId, u64>,
     code: Vec<u8>,
@@ -1177,7 +1198,6 @@ fn emit_ssa_fn_body(
     fn_param_tys: &BTreeMap<String, Vec<SsaTy>>,
     str_addrs: &[u32],
     rt_fns: WasmRuntimeFns,
-    opt_size: bool,
 ) -> Result<Vec<u8>, String> {
     let mut val_local: BTreeMap<ValId, (u32, SsaTy)> = BTreeMap::new();
     let mut extra_locals: Vec<u8> = Vec::new();
@@ -1185,53 +1205,6 @@ fn emit_ssa_fn_body(
 
     for (i, &(v, ty)) in f.blocks[0].params.iter().enumerate() {
         val_local.insert(v, (i as u32, ty));
-    }
-
-    // Count value uses for `-Oz` single-use stack elision / `local.tee` folding
-    let mut val_uses = vec![0u32; f.next_val as usize];
-    if opt_size {
-        for blk in &f.blocks {
-            for &(v, _) in &blk.params {
-                if let Some(c) = val_uses.get_mut(v.0 as usize) {
-                    *c = u32::MAX;
-                }
-            }
-            for inst in &blk.insts {
-                for u in inst.uses() {
-                    if let Some(c) = val_uses.get_mut(u.0 as usize) {
-                        *c = c.saturating_add(1);
-                    }
-                }
-                // Instructions whose WASM lowering reads an operand multiple times must never be stack-elided
-                let multi_read = matches!(
-                    inst,
-                    SsaInst::BinOp { op: SsaBinOp::UMulHi, .. }
-                        | SsaInst::VecBinOp { kind: VecKind::U8x16, op: SsaFBinOp::Avg, .. }
-                        | SsaInst::VecHsum { .. }
-                        | SsaInst::AtomicFetchAdd { .. }
-                        | SsaInst::AtomicFetchSub { .. }
-                        | SsaInst::AtomicSwap { .. }
-                        | SsaInst::AtomicCas { .. }
-                );
-                if multi_read {
-                    for u in inst.uses() {
-                        if let Some(c) = val_uses.get_mut(u.0 as usize) {
-                            *c = c.saturating_add(4);
-                        }
-                    }
-                    if let Some((d, _)) = inst.dst() {
-                        if let Some(c) = val_uses.get_mut(d.0 as usize) {
-                            *c = c.saturating_add(4);
-                        }
-                    }
-                }
-            }
-            for u in blk.term.uses() {
-                if let Some(c) = val_uses.get_mut(u.0 as usize) {
-                    *c = c.saturating_add(1);
-                }
-            }
-        }
     }
 
     let mut alloca_off: BTreeMap<ValId, i32> = BTreeMap::new();
@@ -1252,87 +1225,34 @@ fn emit_ssa_fn_body(
             .any(|inst| matches!(inst, SsaInst::BinOp { op: SsaBinOp::UMulHi, .. }))
     });
     let mut slot_local = vec![(0u32, SsaTy::I64); f.slots.len()];
-    let frame_base_local;
-    let umulhi_locals;
-
-    if opt_size {
-        // Group all extra locals by WASM type for compact local-header encoding
-        enum LocalOwner {
-            FrameBase,
-            Slot(usize, SsaTy),
-            Val(ValId, SsaTy),
-        }
-        let mut by_ty: BTreeMap<u8, Vec<LocalOwner>> = BTreeMap::new();
-        if frame_size > 0 {
-            by_ty.entry(VAL_I32).or_default().push(LocalOwner::FrameBase);
-        }
-        for (si, &sty) in f.slots.iter().enumerate() {
-            by_ty.entry(ssa_to_wasm_ty(sty)?).or_default().push(LocalOwner::Slot(si, sty));
-        }
-        for (bi, blk) in f.blocks.iter().enumerate() {
-            if bi > 0 {
-                for &(v, ty) in &blk.params {
-                    by_ty.entry(ssa_to_wasm_ty(ty)?).or_default().push(LocalOwner::Val(v, ty));
-                }
-            }
-            for inst in &blk.insts {
-                if let Some((v, ty)) = inst.dst() {
-                    by_ty.entry(ssa_to_wasm_ty(ty)?).or_default().push(LocalOwner::Val(v, ty));
-                }
-            }
-        }
-        let mut fb_loc = None;
-        for (wty, owners) in by_ty {
-            for owner in owners {
-                let idx = num_params + extra_locals.len() as u32;
-                extra_locals.push(wty);
-                match owner {
-                    LocalOwner::FrameBase => fb_loc = Some(idx),
-                    LocalOwner::Slot(si, sty) => slot_local[si] = (idx, sty),
-                    LocalOwner::Val(v, ty) => {
-                        val_local.insert(v, (idx, ty));
-                    }
-                }
-            }
-        }
-        frame_base_local = fb_loc;
-        umulhi_locals = if has_umulhi {
-            let base = num_params + extra_locals.len() as u32;
-            extra_locals.extend_from_slice(&[VAL_I64, VAL_I64, VAL_I64, VAL_I64]);
-            Some((base, base + 1, base + 2, base + 3))
-        } else {
-            None
-        };
+    let mut alloc_local = |wty: u8| -> u32 {
+        let idx = num_params + extra_locals.len() as u32;
+        extra_locals.push(wty);
+        idx
+    };
+    let frame_base_local = if frame_size > 0 { Some(alloc_local(VAL_I32)) } else { None };
+    let umulhi_locals = if has_umulhi {
+        Some((
+            alloc_local(VAL_I64),
+            alloc_local(VAL_I64),
+            alloc_local(VAL_I64),
+            alloc_local(VAL_I64),
+        ))
     } else {
-        let mut alloc_local = |wty: u8| -> u32 {
-            let idx = num_params + extra_locals.len() as u32;
-            extra_locals.push(wty);
-            idx
-        };
-        frame_base_local = if frame_size > 0 { Some(alloc_local(VAL_I32)) } else { None };
-        umulhi_locals = if has_umulhi {
-            Some((
-                alloc_local(VAL_I64),
-                alloc_local(VAL_I64),
-                alloc_local(VAL_I64),
-                alloc_local(VAL_I64),
-            ))
-        } else {
-            None
-        };
-        for (si, &sty) in f.slots.iter().enumerate() {
-            slot_local[si] = (alloc_local(ssa_to_wasm_ty(sty)?), sty);
-        }
-        for (bi, blk) in f.blocks.iter().enumerate() {
-            if bi > 0 {
-                for &(v, ty) in &blk.params {
-                    val_local.insert(v, (alloc_local(ssa_to_wasm_ty(ty)?), ty));
-                }
+        None
+    };
+    for (si, &sty) in f.slots.iter().enumerate() {
+        slot_local[si] = (alloc_local(ssa_to_wasm_ty(sty)?), sty);
+    }
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if bi > 0 {
+            for &(v, ty) in &blk.params {
+                val_local.insert(v, (alloc_local(ssa_to_wasm_ty(ty)?), ty));
             }
-            for inst in &blk.insts {
-                if let Some((v, ty)) = inst.dst() {
-                    val_local.insert(v, (alloc_local(ssa_to_wasm_ty(ty)?), ty));
-                }
+        }
+        for inst in &blk.insts {
+            if let Some((v, ty)) = inst.dst() {
+                val_local.insert(v, (alloc_local(ssa_to_wasm_ty(ty)?), ty));
             }
         }
     }
@@ -1351,9 +1271,6 @@ fn emit_ssa_fn_body(
         frame_size,
         label_stack: Vec::new(),
         cur_depth: 0,
-        opt_size,
-        val_uses,
-        last_set: None,
         consts: BTreeMap::new(),
         code: Vec::new(),
     };
@@ -1408,7 +1325,6 @@ impl<'a> WasmFnEmitter<'a> {
                 return;
             }
         }
-        self.last_set = None; // `count` is read again after this test
         self.get_as(count, SsaTy::I64);
         if let Some(e) = elem_size {
             self.get_as(e, SsaTy::I64);
@@ -1422,23 +1338,6 @@ impl<'a> WasmFnEmitter<'a> {
 
     fn get_as(&mut self, v: ValId, want: SsaTy) {
         let (idx, have) = self.val_local[&v];
-        if self.opt_size {
-            if let Some((start, end, lv)) = self.last_set.take() {
-                if lv == v && end == self.code.len() {
-                    if self.val_uses.get(v.0 as usize).copied().unwrap_or(2) == 1 {
-                        self.code.truncate(start);
-                    } else {
-                        self.code[start] = 0x22; // local.tee
-                    }
-                    match (have, want) {
-                        (SsaTy::I64, SsaTy::Ptr) => self.code.push(0xA7),
-                        (SsaTy::Ptr, SsaTy::I64) => self.code.push(0xAD),
-                        _ => {}
-                    }
-                    return;
-                }
-            }
-        }
         self.code.push(0x20);
         put_uleb(&mut self.code, idx);
         match (have, want) {
@@ -1450,12 +1349,8 @@ impl<'a> WasmFnEmitter<'a> {
 
     fn set_val(&mut self, v: ValId) {
         let (idx, _) = self.val_local[&v];
-        let start = self.code.len();
         self.code.push(0x21);
         put_uleb(&mut self.code, idx);
-        if self.opt_size {
-            self.last_set = Some((start, self.code.len(), v));
-        }
     }
 
     fn find_label_depth(&self, target: BlockId) -> Option<u32> {
@@ -1663,7 +1558,6 @@ impl<'a> WasmFnEmitter<'a> {
     }
 
     fn emit_block_insts(&mut self, blk: &SsaBlock) -> Result<(), String> {
-        self.last_set = None;
         for inst in &blk.insts {
             match inst {
                 SsaInst::ConstI64 { dst, val } => {
@@ -2475,7 +2369,6 @@ impl<'a> WasmFnEmitter<'a> {
                             self.code.extend_from_slice(&[0x28, 0x02, 0x00]);
                             self.code.push(0xAD);
                             self.set_val(*dst);
-                            self.last_set = None;
                             // Store old +/- val
                             self.get_as(*ptr, SsaTy::Ptr);
                             self.get_as(*dst, SsaTy::Ptr);
@@ -2486,7 +2379,6 @@ impl<'a> WasmFnEmitter<'a> {
                         AtomicWidth::W64 => {
                             self.code.extend_from_slice(&[0x29, 0x03, 0x00]);
                             self.set_val(*dst);
-                            self.last_set = None;
                             self.get_as(*ptr, SsaTy::Ptr);
                             self.get_as(*dst, SsaTy::I64);
                             self.get_as(*val, SsaTy::I64);
@@ -2502,7 +2394,6 @@ impl<'a> WasmFnEmitter<'a> {
                             self.code.extend_from_slice(&[0x28, 0x02, 0x00]);
                             self.code.push(0xAD);
                             self.set_val(*dst);
-                            self.last_set = None;
                             self.get_as(*ptr, SsaTy::Ptr);
                             self.get_as(*val, SsaTy::Ptr);
                             self.code.extend_from_slice(&[0x36, 0x02, 0x00]);
@@ -2510,7 +2401,6 @@ impl<'a> WasmFnEmitter<'a> {
                         AtomicWidth::W64 => {
                             self.code.extend_from_slice(&[0x29, 0x03, 0x00]);
                             self.set_val(*dst);
-                            self.last_set = None;
                             self.get_as(*ptr, SsaTy::Ptr);
                             self.get_as(*val, SsaTy::I64);
                             self.code.extend_from_slice(&[0x37, 0x03, 0x00]);
@@ -2686,7 +2576,7 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn put_uleb(out: &mut Vec<u8>, mut val: u32) {
+pub(crate) fn put_uleb(out: &mut Vec<u8>, mut val: u32) {
     loop {
         let mut byte = (val & 0x7F) as u8;
         val >>= 7;
@@ -2700,7 +2590,7 @@ fn put_uleb(out: &mut Vec<u8>, mut val: u32) {
     }
 }
 
-fn put_sleb32(out: &mut Vec<u8>, mut val: i32) {
+pub(crate) fn put_sleb32(out: &mut Vec<u8>, mut val: i32) {
     loop {
         let byte = (val & 0x7F) as u8;
         val >>= 7;
@@ -2712,7 +2602,7 @@ fn put_sleb32(out: &mut Vec<u8>, mut val: i32) {
     }
 }
 
-fn put_sleb64(out: &mut Vec<u8>, mut val: i64) {
+pub(crate) fn put_sleb64(out: &mut Vec<u8>, mut val: i64) {
     loop {
         let byte = (val & 0x7F) as u8;
         val >>= 7;

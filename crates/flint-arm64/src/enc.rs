@@ -113,6 +113,9 @@ pub struct Asm {
     fixups: Vec<Fixup>,
     pub rodata: Vec<u8>,
     pub imports: Vec<String>,
+    /// For Linux: imported names have no leading underscore, and C's calling convention is the
+    /// standard AAPCS64 one.
+    pub linux: bool,
     /// Named function symbols `(name, label)` emitted into Mach-O `LC_SYMTAB`.
     pub symbols: Vec<(String, Label)>,
 }
@@ -143,12 +146,18 @@ impl Asm {
             fixups: Vec::new(),
             rodata: Vec::new(),
             imports: Vec::new(),
+            linux: false,
             symbols: Vec::new(),
         }
     }
 
     pub fn add_symbol(&mut self, name: impl Into<String>, label: Label) {
         self.symbols.push((name.into(), label));
+    }
+
+    /// The byte offset of a bound label in the code.
+    pub fn label_offset(&self, label: Label) -> Option<usize> {
+        self.labels[label.0].map(|word| word * 4)
     }
 
     pub fn label_count(&self) -> usize {
@@ -171,6 +180,7 @@ impl Asm {
             fixups: Vec::new(),
             rodata: Vec::new(),
             imports: Vec::new(),
+            linux: self.linux,
             symbols: Vec::new(),
         }
     }
@@ -201,7 +211,7 @@ impl Asm {
         let import_remap: Vec<usize> = chunk
             .imports
             .iter()
-            .map(|sym| self.intern_import(sym))
+            .map(|sym| self.intern_symbol(sym))
             .collect();
         let remap_lbl = |l: Label| -> Label {
             if l.0 < global_label_count {
@@ -469,7 +479,13 @@ impl Asm {
         off
     }
 
+    /// The GOT slot of `sym`, a Mach-O name (`_malloc`): an ELF one goes without the underscore.
     pub fn intern_import(&mut self, sym: &str) -> usize {
+        let sym = if self.linux { sym.strip_prefix('_').unwrap_or(sym) } else { sym };
+        self.intern_symbol(sym)
+    }
+
+    fn intern_symbol(&mut self, sym: &str) -> usize {
         if let Some(pos) = self.imports.iter().position(|s| s == sym) {
             return pos;
         }

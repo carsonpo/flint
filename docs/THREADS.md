@@ -31,7 +31,7 @@ test "parallel" {
 }
 ```
 
-Each `spawn` starts one thread of the operating system with a 16 MiB stack (on both macOS ARM64 and Linux x86-64). For a large quantity of work, divide it into approximately one part for each CPU core.
+Each `spawn` starts one thread of the operating system with a 16 MiB stack (on macOS, Linux and Windows). For a large quantity of work, divide it into approximately one part for each CPU core.
 
 ### What the compiler examines
 

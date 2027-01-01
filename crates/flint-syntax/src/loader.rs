@@ -427,6 +427,10 @@ pub fn compute_module_interface_hash(
                 h.update(ef.import_module.as_bytes());
                 h.update(b":");
                 h.update(ef.import_name.as_bytes());
+                if let Some(lib) = &ef.link_lib {
+                    h.update(b"@");
+                    h.update(lib.as_bytes());
+                }
                 for p in &ef.params {
                     hash_type_expr(&mut h, &p.ty);
                 }

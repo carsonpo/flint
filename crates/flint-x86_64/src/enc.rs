@@ -1,6 +1,8 @@
 //! Bit-exact x86-64 + SSE2/SSSE3/SSE4.2 + VEX/AVX2/FMA3 + EVEX/AVX-512 instruction encoder
 //! with label, rodata, and GOT fixups.
 
+use flint_core::pe::Unwind;
+
 pub const RAX: u8 = 0;
 pub const RCX: u8 = 1;
 pub const RDX: u8 = 2;
@@ -94,17 +96,14 @@ struct Fixup {
     kind: FixupKind,
 }
 
-/// An import with this prefix is not a function. It is a weak symbol that no library has, so the
-/// loader writes 0 in its GOT slot, and the program uses the slot as a writable word.
-pub const FLAG_PREFIX: &str = "__flint_flag_";
-
-/// The ELF `st_info` of an import: `STB_WEAK` for a flag word, `STB_GLOBAL` for a function.
-pub fn import_st_info(sym: &str) -> u8 {
-    if sym.starts_with(FLAG_PREFIX) { 0x22 } else { 0x12 }
-}
+pub use flint_core::elf::{import_st_info, FLAG_PREFIX};
 
 #[derive(Debug, Clone)]
 pub struct X64Asm {
+    /// Code for Windows: C functions are called with the Microsoft x64 convention.
+    pub windows: bool,
+    /// The prologues of the functions so far, in code order (Windows only).
+    pub unwind: Vec<Unwind>,
     pub code: Vec<u8>,
     pub inst_count: usize,
     pub rodata: Vec<u8>,
@@ -124,6 +123,8 @@ impl Default for X64Asm {
 impl X64Asm {
     pub fn new() -> Self {
         Self {
+            windows: false,
+            unwind: Vec::new(),
             code: Vec::new(),
             inst_count: 0,
             rodata: Vec::new(),
@@ -147,6 +148,8 @@ impl X64Asm {
     /// for parallel per-function emission.
     pub fn new_chunk(&self) -> Self {
         Self {
+            windows: self.windows,
+            unwind: Vec::new(),
             code: Vec::new(),
             inst_count: 0,
             rodata: Vec::new(),
@@ -164,6 +167,11 @@ impl X64Asm {
         let local_label_base = self.labels.len();
         self.code.extend_from_slice(&chunk.code);
         self.inst_count += chunk.inst_count;
+        self.unwind.extend(chunk.unwind.into_iter().map(|u| Unwind {
+            begin: byte_base + u.begin,
+            end: byte_base + u.end,
+            ops: u.ops,
+        }));
         for id in 0..global_label_count {
             if let Some(pos) = chunk.labels[id] {
                 self.labels[id] = Some(byte_base + pos);
@@ -218,6 +226,11 @@ impl X64Asm {
 
     pub fn label_offset(&self, lbl: Label) -> Option<usize> {
         self.labels[lbl.0]
+    }
+
+    /// Whether any code so far refers to `lbl`.
+    pub fn is_used(&self, lbl: Label) -> bool {
+        self.fixups.iter().any(|f| matches!(f.kind, FixupKind::Rel32Label(l) if l == lbl))
     }
 
     pub fn add_rodata(&mut self, bytes: &[u8]) -> usize {
@@ -749,6 +762,23 @@ impl X64Asm {
         self.rex(false, dst, 0, base);
         self.code.push(0x8B);
         self.emit_modrm_disp32(dst, base, disp);
+    }
+
+    /// `mov dst32, src32`: clears the upper half of `dst`.
+    pub fn mov_r32_r32(&mut self, dst: u8, src: u8) {
+        self.inst_count += 1;
+        self.rex(false, src, 0, dst);
+        self.code.push(0x89);
+        self.emit_modrm_rr(src, dst);
+    }
+
+    /// Read the byte at `[base]` and keep only flags.
+    pub fn touch_mem8(&mut self, base: u8) {
+        self.inst_count += 1;
+        self.rex(false, 0, 0, base);
+        self.code.push(0x80); // cmp byte [base + 0], 0
+        self.emit_modrm_disp32(7, base, 0);
+        self.code.push(0);
     }
 
     pub fn movzx_r64_rm8(&mut self, dst: u8, base: u8, disp: i32) {
@@ -2168,10 +2198,20 @@ impl X64Asm {
     }
 
     pub fn finalize(
-        mut self,
+        self,
         text_va: u64,
         rodata_va: u64,
         got_va: u64,
+    ) -> Result<FinalizedX64, String> {
+        self.finalize_with_slots(text_va, rodata_va, |slot| got_va + (slot as u64) * 8)
+    }
+
+    /// Like `finalize`, with the address of the pointer to each import from `slot_va`.
+    pub fn finalize_with_slots(
+        mut self,
+        text_va: u64,
+        rodata_va: u64,
+        slot_va: impl Fn(usize) -> u64,
     ) -> Result<FinalizedX64, String> {
         for f in self.fixups {
             let next_ip = text_va + f.next_ip_off as u64;
@@ -2183,7 +2223,7 @@ impl X64Asm {
                     text_va + off as u64
                 }
                 FixupKind::RipRodata(off) => rodata_va + off as u64,
-                FixupKind::RipGot(slot) => got_va + (slot as u64) * 8,
+                FixupKind::RipGot(slot) => slot_va(slot),
             };
             let delta = (target_va as i64) - (next_ip as i64);
             let d32 = i32::try_from(delta)

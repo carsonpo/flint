@@ -72,15 +72,17 @@ Add `-Oz`. This table shows the size of the `dot` module:
 
 | Command | `dot.wasm` |
 |---|---:|
-| `flint build --emit js` | 1,242 bytes |
-| `flint build --emit js -Oz` | 1,094 bytes |
-| `flint build --target wasm32 --no-glue -Oz` | 475 bytes |
+| `flint build --emit js` | 1,386 bytes |
+| `flint build --emit js -Oz` | 923 bytes |
+| `flint build --target wasm32 --no-glue -Oz` | 308 bytes |
+
+`-Oz` and `-Os` keep values out of local variables where they can, put small integers in 32 bits, and write equal code once. They do not change what the program does.
 
 With `--no-glue`, `-Oz` also removes the parts of the runtime that the program does not use.
 
 ### Example
 
-[canary_wasm_zip_battery.fl](../examples/canary_wasm_zip_battery.fl) is a compression library for the browser. It exports DEFLATE, CRC-32 and a ZIP reader, and it has no imports. `-Oz` changes its size from 249 KB to 203 KB.
+[canary_wasm_zip_battery.fl](../examples/canary_wasm_zip_battery.fl) is a compression library for the browser. It exports DEFLATE, CRC-32 and a ZIP reader, and it has no imports. `-Oz` changes its size from 206 KB to 33 KB.
 
 ## Build only the WebAssembly file
 
@@ -91,3 +93,15 @@ flint build --target wasm32 --no-glue dot.fl -o dot.wasm
 ```
 
 WebAssembly builds recycle freed heap blocks via a coalescing free list. Even with `--no-glue` and `-Oz`, every module exports `__flint_reset_heap()` so a host can reset linear memory cleanly between independent calls without growing the heap.
+
+## Set the stack size
+
+A WebAssembly module keeps local arrays and structs on a stack in linear memory. The stack has 65,536 bytes. If your program has large local arrays or deep recursion, make the stack larger:
+
+```bash
+flint build --target wasm32 --stack-size 1048576 dot.fl -o dot.wasm
+```
+
+The size can be from 1,024 to 1,073,741,824 bytes. A larger stack uses more memory when the module runs. It does not make the file larger.
+
+There is no check for the end of the stack. If the stack is too small, the program can write over its own constants.

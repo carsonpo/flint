@@ -134,7 +134,7 @@ fn run_fl_tests_all_backends(tag: &str, fl_path: &Path, also_test_oz: bool) {
         let art_wasm = compile_wasm_with_options(
             &ssa_wasm,
             &BTreeMap::new(),
-            WasmOptOptions { opt_size: oz, strip_unused_runtime: oz },
+            WasmOptOptions { opt_size: oz, strip_unused_runtime: oz, ..Default::default() },
         )
         .unwrap_or_else(|e| panic!("[{tag}] wasm32 codegen failed (oz={oz}): {e}"));
         let wasm_p = std::env::temp_dir().join(format!("flint_1c5_{tag}_oz{oz}_{pid}.wasm"));

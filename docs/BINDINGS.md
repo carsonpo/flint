@@ -98,6 +98,20 @@ test "the process has an id" {
 
 Put `@link` at the top of the file. Use `framework` for a macOS framework, and `lib` for a library. To link on one system only, put `@cfg` before it.
 
+#### Windows
+
+A Windows program contains the name of the DLL for each C function. Put `@link` before the function:
+
+```text
+@cfg(windows)
+@link(lib = "user32")
+extern "C" fn GetSystemMetrics(index: i32) -> i32 with { Ffi }
+```
+
+The functions of the C library, such as `strlen` and `qsort`, need no `@link`: they come from `ucrtbase.dll`, which is part of Windows. If a library exports a function with another name, such as `_isatty`, use `@link_name`. A function that no library contains is an error only if the program calls it.
+
+`extern "C"` has the calling convention of Microsoft on Windows, in both directions. Thus you can give a window procedure or a table of COM methods to Windows.
+
 C structs go to and from a function by value:
 
 ```flint title="inset.fl"

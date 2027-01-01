@@ -39,10 +39,33 @@ fn tls_dlopen_libssl() -> u64 with { Ffi } {
   if h != 0 { return h }
   h = Ffi.dlopen("/usr/lib/x86_64-linux-gnu/libssl.so.3", 1)
   if h != 0 { return h }
+  h = Ffi.dlopen("/lib/aarch64-linux-gnu/libssl.so.3", 1)
+  if h != 0 { return h }
+  h = Ffi.dlopen("/usr/lib/aarch64-linux-gnu/libssl.so.3", 1)
+  if h != 0 { return h }
   h = Ffi.dlopen("/usr/lib64/libssl.so.3", 1)
   if h != 0 { return h }
   Ffi.dlopen("libssl.so", 1)
 }
+
+// OpenSSL is not a part of Windows. These are the names that its installers use; Windows looks in the
+// directory of the program, in the system directory and in `PATH`.
+@cfg(windows)
+fn tls_dlopen_libssl() -> u64 with { Ffi } {
+  let h = Ffi.dlopen("libssl-3-x64.dll", 1)
+  if h != 0 { return h }
+  Ffi.dlopen("libssl-1_1-x64.dll", 1)
+}
+
+/// On Windows the certificates that the system trusts are not in a file. OpenSSL 3.2 can read them.
+@cfg(windows)
+fn tls_add_system_roots(lib: u64, ctx: u64) with { Ffi } {
+  let load = Ffi.dlsym(lib, "SSL_CTX_load_verify_store")
+  if load != 0 { let _ = Ffi.call2(load, ctx, Ffi.slice_ptr("org.openssl.winstore://\0")) }
+}
+
+@cfg("!windows")
+fn tls_add_system_roots(_lib: u64, _ctx: u64) with { Ffi } {}
 
 pub struct TlsSymbols {
   lib_handle: u64,
@@ -169,6 +192,7 @@ impl TlsClient {
 
     if verify_cert {
       let _ = Ffi.call1(syms.ssl_ctx_set_default_verify_paths, ctx)
+      tls_add_system_roots(syms.lib_handle, ctx)
       let _ = Ffi.call3(syms.ssl_ctx_set_verify, ctx, TLS_VERIFY_PEER as u64, 0)
     } else {
       let _ = Ffi.call3(syms.ssl_ctx_set_verify, ctx, TLS_VERIFY_NONE as u64, 0)

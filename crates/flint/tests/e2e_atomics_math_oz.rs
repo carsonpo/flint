@@ -134,7 +134,7 @@ fn run_tests_all_backends(tag: &str, src: &str, base_dir: Option<&Path>) -> Disa
         let art_wasm = compile_wasm_with_options(
             &ssa_wasm,
             &BTreeMap::new(),
-            WasmOptOptions { opt_size: oz, strip_unused_runtime: oz },
+            WasmOptOptions { opt_size: oz, strip_unused_runtime: oz, ..Default::default() },
         )
         .unwrap_or_else(|e| panic!("[{tag}] wasm32 codegen failed (oz={oz}): {e}"));
         let wasm_p = std::env::temp_dir().join(format!("flint_1b_{tag}_oz{oz}_{pid}.wasm"));
@@ -404,7 +404,7 @@ fn compute(n: u64) -> u64 {
     let art_oz = compile_wasm_with_options(
         &ssa_oz,
         &BTreeMap::new(),
-        WasmOptOptions { opt_size: true, strip_unused_runtime: true },
+        WasmOptOptions { opt_size: true, strip_unused_runtime: true, ..Default::default() },
     )
     .expect("wasm Oz");
 

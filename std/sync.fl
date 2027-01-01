@@ -1,38 +1,53 @@
 // std/sync.fl — Composable, memory-safe concurrency primitives (`0` Unsafe, `0` `@trusted`).
 // Provides `SpinLock`, `RawMutex`, `Condvar`, `WaitGroup`, generic `Mutex<T>`, and
 // thread-safe MPSC/MPMC bounded & unbounded `Channel<T>` backed by a growable power-of-two ring buffer.
-// Works natively on macOS ARM64 (`libSystem.B.dylib`) and Linux x86-64 (`libc.so.6`).
+// Works natively on macOS ARM64 (`libSystem.B.dylib`) and Linux x86-64 (`libc.so.6`), and on
+// Windows with the functions in `std/windows/sync.fl`.
 
+@cfg(windows)
+use "std/windows/sync.fl"
+
+@cfg("!windows")
 @link_name("sched_yield")
 extern "C" fn sync_sched_yield() -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_mutex_init")
 extern "C" fn sync_pthread_mutex_init(mtx: u64, attr: u64) -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_mutex_lock")
 extern "C" fn sync_pthread_mutex_lock(mtx: u64) -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_mutex_trylock")
 extern "C" fn sync_pthread_mutex_trylock(mtx: u64) -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_mutex_unlock")
 extern "C" fn sync_pthread_mutex_unlock(mtx: u64) -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_mutex_destroy")
 extern "C" fn sync_pthread_mutex_destroy(mtx: u64) -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_init")
 extern "C" fn sync_pthread_cond_init(cv: u64, attr: u64) -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_wait")
 extern "C" fn sync_pthread_cond_wait(cv: u64, mtx: u64) -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_signal")
 extern "C" fn sync_pthread_cond_signal(cv: u64) -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_broadcast")
 extern "C" fn sync_pthread_cond_broadcast(cv: u64) -> i32 with { Thread }
 
+@cfg("!windows")
 @link_name("pthread_cond_destroy")
 extern "C" fn sync_pthread_cond_destroy(cv: u64) -> i32 with { Thread }
 

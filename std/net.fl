@@ -2,56 +2,76 @@
 // Uses typed `extern "C" fn` declarations for universal POSIX socket/poll/DNS APIs,
 // `@cfg(macos)` / `@cfg(linux)` for OS-specific constants & ABI details, and effect-gated
 // `Ffi.dlsym` for OS-specific `kqueue` (macOS) vs `epoll` (Linux) so the same source runs live
-// on both macOS ARM64 and Linux x86-64.
+// on both macOS ARM64 and Linux x86-64. The functions for Windows are at the end.
 
+@cfg(windows)
+use "std/windows/base.fl"
+
+@cfg("!windows")
 @link_name("socket")
 extern "C" fn posix_socket(domain: u32, kind: u32, proto: u32) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("setsockopt")
 extern "C" fn posix_setsockopt(fd: i64, level: u32, optname: u32, optval: u64, optlen: u32) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("bind")
 extern "C" fn posix_bind(fd: i64, addr: u64, addrlen: u32) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("listen")
 extern "C" fn posix_listen(fd: i64, backlog: u32) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("accept")
 extern "C" fn posix_accept(fd: i64, addr: u64, addrlen: u64) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("connect")
 extern "C" fn posix_connect(fd: i64, addr: u64, addrlen: u32) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("getsockname")
 extern "C" fn posix_getsockname(fd: i64, addr: u64, addrlen: u64) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("read")
 extern "C" fn posix_read(fd: i64, buf: u64, count: usize) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("write")
 extern "C" fn posix_write(fd: i64, buf: u64, count: usize) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("send")
 extern "C" fn posix_send(fd: i32, buf: u64, count: usize, flags: i32) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("recv")
 extern "C" fn posix_recv(fd: i32, buf: u64, count: usize, flags: i32) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("shutdown")
 extern "C" fn posix_shutdown(fd: i32, how: i32) -> i32 with { Net }
 
+@cfg("!windows")
 @link_name("close")
 extern "C" fn posix_close(fd: i64) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("poll")
 extern "C" fn posix_poll(fds: u64, nfds: u32, timeout_ms: i64) -> i64 with { Net }
 
+@cfg("!windows")
 @link_name("signal")
 extern "C" fn posix_signal(sig: i32, handler: u64) -> u64 with { Net }
 
+@cfg("!windows")
 @link_name("getaddrinfo")
 extern "C" fn posix_getaddrinfo(node: u64, service: u64, hints: u64, res: u64) -> i32 with { Net }
 
+@cfg("!windows")
 @link_name("freeaddrinfo")
 extern "C" fn posix_freeaddrinfo(res: u64) with { Net }
 
@@ -119,36 +139,52 @@ pub const NET_EPOLLRDHUP: u32 = 0x2000
 pub fn net_sol_socket() -> u32 { 65535 }
 @cfg(linux)
 pub fn net_sol_socket() -> u32 { 1 }
+@cfg(windows)
+pub fn net_sol_socket() -> u32 { 65535 }
 
 @cfg(macos)
 pub fn net_so_reuseaddr() -> u32 { 4 }
 @cfg(linux)
 pub fn net_so_reuseaddr() -> u32 { 2 }
+// On Windows a port is free again at once, and SO_REUSEADDR would let another program take a port
+// that is in use. 0 is no option.
+@cfg(windows)
+pub fn net_so_reuseaddr() -> u32 { 0 }
 
 @cfg(macos)
 pub fn net_so_reuseport() -> u32 { 512 }
 @cfg(linux)
 pub fn net_so_reuseport() -> u32 { 15 }
+@cfg(windows)
+pub fn net_so_reuseport() -> u32 { 0 }
 
 @cfg(macos)
 pub fn net_o_nonblock() -> i32 { 0x0004 }
 @cfg(linux)
+pub fn net_o_nonblock() -> i32 { 0x0800 }
+@cfg(windows)
 pub fn net_o_nonblock() -> i32 { 0x0800 }
 
 @cfg(macos)
 pub fn net_msg_nosignal() -> i32 { 0 }
 @cfg(linux)
 pub fn net_msg_nosignal() -> i32 { 0x4000 }
+@cfg(windows)
+pub fn net_msg_nosignal() -> i32 { 0 }
 
 @cfg(macos)
 pub fn net_msg_dontwait() -> i32 { 0x80 }
 @cfg(linux)
 pub fn net_msg_dontwait() -> i32 { 0x40 }
+@cfg(windows)
+pub fn net_msg_dontwait() -> i32 { 0 }
 
 @cfg(macos)
 pub fn net_pollrdhup() -> u16 { 0 }
 @cfg(linux)
 pub fn net_pollrdhup() -> u16 { 0x2000 }
+@cfg(windows)
+pub fn net_pollrdhup() -> u16 { 0 }
 
 // Offset of `ai_addr` inside `struct addrinfo` (48 bytes total on both 64-bit platforms;
 // BSD/macOS places `ai_canonname` at +24 and `ai_addr` at +32, whereas Linux glibc places
@@ -157,6 +193,8 @@ pub fn net_pollrdhup() -> u16 { 0x2000 }
 fn net_addrinfo_addr_off() -> u64 { 32 }
 @cfg(linux)
 fn net_addrinfo_addr_off() -> u64 { 24 }
+@cfg(windows)
+fn net_addrinfo_addr_off() -> u64 { 32 }
 
 @cfg(macos)
 pub fn net_set_nosigpipe(fd: i32) with { Net, Alloc } {
@@ -170,9 +208,9 @@ pub fn net_set_nosigpipe(fd: i32) with { Net, Alloc } {
   one.free()
 }
 
-@cfg(linux)
+@cfg("!macos")
 pub fn net_set_nosigpipe(_fd: i32) with { Net, Alloc } {
-  // Linux uses MSG_NOSIGNAL on send(); nothing extra required per-fd.
+  // Linux uses MSG_NOSIGNAL on send(), and Windows has no signal; nothing extra required per-fd.
 }
 
 pub fn net_ignore_sigpipe() with { Net } {
@@ -631,6 +669,7 @@ pub fn tcp_close(fd: i32) -> i32 with { Net } {
 
 // ---- Cross-platform OS event loop: `kqueue` (macOS) / `epoll` (Linux) ----
 
+@cfg("!windows")
 fn rtld_default_handle() -> u64 {
   if Os.is_macos() {
     return 0xFFFF_FFFF_FFFF_FFFE
@@ -638,6 +677,14 @@ fn rtld_default_handle() -> u64 {
   0
 }
 
+// Linux `struct epoll_event` is `u32 events` and `u64 data`: 12 bytes packed on x86-64 (data at 4),
+// 16 bytes on ARM64 (data at 8).
+@cfg("!windows")
+fn epoll_data_off() -> usize {
+  if Target.is_x86_64() { 4 } else { 8 }
+}
+
+@cfg("!windows")
 fn event_loop_create() -> i64 with { Net, Ffi } {
   let h = rtld_default_handle()
   if Os.is_macos() {
@@ -654,6 +701,7 @@ fn event_loop_create() -> i64 with { Net, Ffi } {
   Ffi.call1(fp, 0) as i64
 }
 
+@cfg("!windows")
 fn event_loop_add_read(ev_fd: i64, target_fd: i64) -> i64 with { Net, Ffi, Alloc } {
   let h = rtld_default_handle()
   if Os.is_macos() {
@@ -679,21 +727,22 @@ fn event_loop_add_read(ev_fd: i64, target_fd: i64) -> i64 with { Net, Ffi, Alloc
   if fp == 0 {
     return -1
   }
-  // Linux x86-64 `struct epoll_event` (12 bytes packed): [0..4] events = EPOLLIN|EPOLLRDHUP, [4..12] data = target_fd
+  // `struct epoll_event`: events = EPOLLIN|EPOLLRDHUP, data = target_fd
   let mut ev = BufU8::zeros(16)
   let i0: usize = 0
-  let i4: usize = 4
+  let at = epoll_data_off()
   if i0 + 4 <= ev.len {
     ev.store_u32_le(i0, NET_EPOLLIN | NET_EPOLLRDHUP)
   }
-  if i4 + 8 <= ev.len {
-    ev.store_u64_le(i4, target_fd as u64)
+  if at <= ev.len && at + 8 <= ev.len {
+    ev.store_u64_le(at, target_fd as u64)
   }
   let rc = Ffi.call4(fp, ev_fd as u64, 1, target_fd as u64, Ffi.buf_ptr(ev)) as i64
   ev.free()
   rc
 }
 
+@cfg("!windows")
 fn event_loop_wait_one(ev_fd: i64, timeout_ms: i64) -> i64 with { Net, Ffi, Alloc } {
   let h = rtld_default_handle()
   if Os.is_macos() {
@@ -734,6 +783,7 @@ pub struct EventWaitResult {
 }
 
 // Wait for 1 event on `kqueue` (detecting `EV_EOF`/`EV_ERROR`) or `epoll` (detecting `EPOLLRDHUP`/`EPOLLHUP`/`EPOLLERR`).
+@cfg("!windows")
 pub fn event_loop_wait_event(ev_fd: i32, timeout_ms: i32) -> EventWaitResult with { Net, Ffi, Alloc } {
   let h = rtld_default_handle()
   if Os.is_macos() {
@@ -776,13 +826,437 @@ pub fn event_loop_wait_event(ev_fd: i32, timeout_ms: i32) -> EventWaitResult wit
   let mut eof = false
   let mut err = false
   let i0: usize = 0
-  let i4: usize = 4
-  if rc > 0 && out_ev.len >= 12 {
+  let at = epoll_data_off()
+  if rc > 0 && out_ev.len >= 16 && at <= out_ev.len && at + 8 <= out_ev.len {
     let evs = out_ev.load_u32_le(i0)
-    fd = out_ev.load_u64_le(i4) as i32
+    fd = out_ev.load_u64_le(at) as i32
     eof = (evs & (NET_EPOLLRDHUP | NET_EPOLLHUP)) != 0
     err = (evs & NET_EPOLLERR) != 0
   }
   out_ev.free()
   EventWaitResult { ready: rc as i32, fd: fd, eof: eof, err: err }
 }
+
+// ---- Windows ----
+
+// The socket functions under `std/net.fl` on Windows, with the names, arguments
+// and results that they have on POSIX systems. A socket is a handle, so it fits in the `i32` of a file
+// descriptor, but only `tcp_close` and not `close` ends it.
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("WSAStartup")
+extern "C" fn win_net_start(version: u32, data: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("WSASocketW")
+extern "C" fn win_socket(
+  domain: i32,
+  kind: i32,
+  proto: i32,
+  info: u64,
+  group: u32,
+  flags: u32,
+) -> u64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("setsockopt")
+extern "C" fn win_setsockopt(
+  s: u64,
+  level: i32,
+  name: i32,
+  value: u64,
+  bytes: i32,
+) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("bind")
+extern "C" fn win_bind(s: u64, addr: u64, bytes: i32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("listen")
+extern "C" fn win_listen(s: u64, backlog: i32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("accept")
+extern "C" fn win_accept(s: u64, addr: u64, bytes: u64) -> u64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("connect")
+extern "C" fn win_connect(s: u64, addr: u64, bytes: i32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("getsockname")
+extern "C" fn win_getsockname(s: u64, addr: u64, bytes: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("send")
+extern "C" fn win_send(s: u64, buf: u64, bytes: i32, flags: i32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("recv")
+extern "C" fn win_recv(s: u64, buf: u64, bytes: i32, flags: i32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("shutdown")
+extern "C" fn win_shutdown(s: u64, how: i32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("closesocket")
+extern "C" fn win_closesocket(s: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("ioctlsocket")
+extern "C" fn win_ioctlsocket(s: u64, command: i32, value: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("WSAPoll")
+extern "C" fn win_poll(list: u64, count: u32, timeout_ms: i32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("getaddrinfo")
+extern "C" fn win_getaddrinfo(node: u64, service: u64, hints: u64, res: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "ws2_32")
+@link_name("freeaddrinfo")
+extern "C" fn win_freeaddrinfo(res: u64) with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("SetHandleInformation")
+extern "C" fn win_set_handle_flags(h: u64, mask: u32, flags: u32) -> i32 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("CreateFileMappingW")
+extern "C" fn win_create_mapping(
+  file: u64,
+  security: u64,
+  access: u32,
+  high: u32,
+  low: u32,
+  name: u64,
+) -> u64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("MapViewOfFile")
+extern "C" fn win_map_view(
+  h: u64,
+  access: u32,
+  high: u32,
+  low: u32,
+  bytes: usize,
+) -> u64 with { Ffi }
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("UnmapViewOfFile")
+extern "C" fn win_unmap_view(p: u64) -> i32 with { Ffi }
+
+@cfg(windows)
+fn win_sock(fd: i64) -> u64 { fd as u64 }
+
+@cfg(windows)
+fn win_bytes(count: usize) -> i32 {
+  if count > 0x4000_0000 { 0x4000_0000 } else { count as i32 }
+}
+
+/// Windows wants one call before the others. It counts the calls, so more of them do no harm.
+@cfg(windows)
+fn win_net_ready() with { Net } {
+  provide { Ffi, Alloc } {
+    let data = BufU64::zeros(64)  // WSADATA has 408 bytes
+    let _ = win_net_start(0x0202, Ffi.buf_ptr(data))
+    data.free()
+  }
+}
+
+@cfg(windows)
+fn posix_socket(domain: u32, kind: u32, proto: u32) -> i64 with { Net } {
+  win_net_ready()
+  provide { Ffi } {
+    // WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT. The value of an error is -1.
+    return win_socket(domain as i32, kind as i32, proto as i32, 0, 0, 0x81) as i64
+  }
+}
+
+/// Option 0 stands for the ones that `net_so_reuseaddr` and `net_so_reuseport` do not have.
+@cfg(windows)
+fn posix_setsockopt(fd: i64, level: u32, optname: u32, optval: u64, optlen: u32) -> i64 with { Net } {
+  if optname == 0 { return 0 }
+  provide { Ffi } {
+    return win_setsockopt(win_sock(fd), level as i32, optname as i32, optval, optlen as i32) as i64
+  }
+}
+
+@cfg(windows)
+fn posix_bind(fd: i64, addr: u64, addrlen: u32) -> i64 with { Net } {
+  provide { Ffi } { return win_bind(win_sock(fd), addr, addrlen as i32) as i64 }
+}
+
+@cfg(windows)
+fn posix_listen(fd: i64, backlog: u32) -> i64 with { Net } {
+  provide { Ffi } { return win_listen(win_sock(fd), backlog as i32) as i64 }
+}
+
+@cfg(windows)
+fn posix_accept(fd: i64, addr: u64, addrlen: u64) -> i64 with { Net } {
+  provide { Ffi } {
+    let s = win_accept(win_sock(fd), addr, addrlen)
+    // HANDLE_FLAG_INHERIT: programs that this one starts must not keep the connection open.
+    if s != 0xFFFF_FFFF_FFFF_FFFF { let _ = win_set_handle_flags(s, 1, 0) }
+    return s as i64
+  }
+}
+
+@cfg(windows)
+fn posix_connect(fd: i64, addr: u64, addrlen: u32) -> i64 with { Net } {
+  provide { Ffi } { return win_connect(win_sock(fd), addr, addrlen as i32) as i64 }
+}
+
+@cfg(windows)
+fn posix_getsockname(fd: i64, addr: u64, addrlen: u64) -> i64 with { Net } {
+  provide { Ffi } { return win_getsockname(win_sock(fd), addr, addrlen) as i64 }
+}
+
+@cfg(windows)
+fn posix_send(fd: i32, buf: u64, count: usize, flags: i32) -> i64 with { Net } {
+  provide { Ffi } { return win_send(win_sock(fd as i64), buf, win_bytes(count), flags) as i64 }
+}
+
+@cfg(windows)
+fn posix_recv(fd: i32, buf: u64, count: usize, flags: i32) -> i64 with { Net } {
+  provide { Ffi } { return win_recv(win_sock(fd as i64), buf, win_bytes(count), flags) as i64 }
+}
+
+@cfg(windows)
+fn posix_read(fd: i64, buf: u64, count: usize) -> i64 with { Net } {
+  posix_recv(fd as i32, buf, count, 0)
+}
+
+@cfg(windows)
+fn posix_write(fd: i64, buf: u64, count: usize) -> i64 with { Net } {
+  posix_send(fd as i32, buf, count, 0)
+}
+
+@cfg(windows)
+fn posix_shutdown(fd: i32, how: i32) -> i32 with { Net } {
+  provide { Ffi } { return win_shutdown(win_sock(fd as i64), how) }
+}
+
+/// Close a socket, or an event loop, which is a handle of another kind.
+@cfg(windows)
+fn posix_close(fd: i64) -> i64 with { Net } {
+  provide { Ffi } {
+    if win_closesocket(win_sock(fd)) == 0 { return 0 }
+    // WSAENOTSOCK
+    if win_get_error() == 10038 && win_close_handle(win_sock(fd)) != 0 { return 0 }
+    return -1
+  }
+}
+
+/// A socket that the other side closed gives an error to `send` and never a signal.
+@cfg(windows)
+fn posix_signal(_sig: i32, _handler: u64) -> u64 with { Net } { 0 }
+
+@cfg(windows)
+fn posix_getaddrinfo(node: u64, service: u64, hints: u64, res: u64) -> i32 with { Net } {
+  win_net_ready()
+  provide { Ffi } { return win_getaddrinfo(node, service, hints, res) }
+}
+
+@cfg(windows)
+fn posix_freeaddrinfo(res: u64) with { Net } {
+  provide { Ffi } { win_freeaddrinfo(res) }
+}
+
+/// Windows has no call that reads the flags of a socket, so `F_GETFL` gives 0.
+@cfg(windows)
+fn posix_fcntl_arg(fd: i32, cmd: i32, arg: i64) -> i32 with { Net } {
+  if cmd != NET_F_SETFL { return 0 }
+  provide { Ffi } {
+    let mut on: [2]u32 = [0; 2]
+    let p = Ffi.slice_ptr(on[0..2])
+    Ffi.write_u32(p, if (arg & (net_o_nonblock() as i64)) != 0 { 1 } else { 0 })
+    return win_ioctlsocket(win_sock(fd as i64), -2147195266, p)  // FIONBIO = 0x8004667E
+  }
+}
+
+@cfg(windows)
+fn win_poll_events(events: u16) -> u16 {
+  let mut out: u16 = 0
+  if (events & NET_POLLIN) != 0 { out = out | 0x0300 }  // POLLRDNORM | POLLRDBAND
+  if (events & NET_POLLOUT) != 0 { out = out | 0x0010 }  // POLLWRNORM
+  out
+}
+
+@cfg(windows)
+fn win_poll_result(events: u16) -> u16 {
+  let mut out: u16 = 0
+  if (events & 0x0300) != 0 { out = out | NET_POLLIN }
+  if (events & 0x0010) != 0 { out = out | NET_POLLOUT }
+  if (events & 0x0001) != 0 { out = out | NET_POLLERR }
+  if (events & 0x0002) != 0 { out = out | NET_POLLHUP }
+  if (events & 0x0004) != 0 { out = out | NET_POLLNVAL }
+  out
+}
+
+/// `poll` for sockets. Entries have the POSIX form: an `i32`, the events, and the results.
+@cfg(windows)
+fn posix_poll(fds: u64, nfds: u32, timeout_ms: i64) -> i64 with { Net } {
+  provide { Ffi, Alloc } {
+    let list = BufU64::zeros((nfds as usize) * 2)
+    defer { list.free() }
+    let p = Ffi.buf_ptr(list)
+    for i in 0..nfds {
+      let from = fds + (i as u64) * 8
+      let to = p + (i as u64) * 16
+      Ffi.write_u64(to, win_sock(Ffi.read_i32(from) as i64))
+      Ffi.write_u16(to + 8, win_poll_events(Ffi.read_u16(from + 4)))
+    }
+    let rc = win_poll(p, nfds, timeout_ms as i32)
+    for i in 0..nfds {
+      let result = win_poll_result(Ffi.read_u16(p + (i as u64) * 16 + 10))
+      Ffi.write_u16(fds + (i as u64) * 8 + 6, result)
+    }
+    return rc as i64
+  }
+}
+
+// ---- Event loop ----
+//
+// An event loop is a handle to shared memory with the list of its sockets, so that it fits in an
+// `i32` and needs no table in the program: the number of entries, the entry to start from, and the
+// sockets. `WSAPoll` waits for them. Only one thread at a time can add a socket.
+
+@cfg(windows)
+const WIN_LOOP_BYTES: u32 = 65536
+@cfg(windows)
+const WIN_LOOP_SOCKETS: u64 = 4000
+/// How long a wait can miss a socket that another thread adds.
+@cfg(windows)
+const WIN_LOOP_SLICE_MS: i64 = 50
+
+@cfg(windows)
+fn event_loop_create() -> i64 with { Net, Ffi } {
+  win_net_ready()
+  // INVALID_HANDLE_VALUE: no file behind it. PAGE_READWRITE. Its bytes are 0 at the start.
+  let h = win_create_mapping(0xFFFF_FFFF_FFFF_FFFF, 0, 4, 0, WIN_LOOP_BYTES, 0)
+  if h == 0 { return -1 }
+  h as i64
+}
+
+@cfg(windows)
+fn win_loop_view(ev_fd: i64) -> u64 with { Ffi } {
+  win_map_view(ev_fd as u64, 6, 0, 0, 0)  // FILE_MAP_READ | FILE_MAP_WRITE
+}
+
+@cfg(windows)
+fn event_loop_add_read(ev_fd: i64, target_fd: i64) -> i64 with { Net, Ffi, Alloc } {
+  let list = win_loop_view(ev_fd)
+  if list == 0 { return -1 }
+  let count = Ffi.read_u64(list)
+  let mut at: u64 = 0
+  // A socket that is in the list already, or the place of one that was closed
+  while at < count && Ffi.read_u64(list + 16 + at * 8) != 0
+    && Ffi.read_u64(list + 16 + at * 8) != (target_fd as u64) { at = at + 1 }
+  let ok = at < WIN_LOOP_SOCKETS
+  if ok {
+    Ffi.write_u64(list + 16 + at * 8, target_fd as u64)
+    if at == count { Ffi.write_u64(list, count + 1) }
+  }
+  let _ = win_unmap_view(list)
+  if ok { 0 } else { -1 }
+}
+
+/// One turn of the wait: 1 with the socket and its events, 0 for none, -1 for an error.
+@cfg(windows)
+fn win_loop_turn(list: u64, timeout_ms: i32) -> EventWaitResult with { Ffi, Alloc } {
+  let mut out = EventWaitResult { ready: 0, fd: -1, eof: false, err: false }
+  let count = Ffi.read_u64(list)
+  let fds = BufU64::zeros((count as usize) * 2 + 2)
+  defer { fds.free() }
+  let p = Ffi.buf_ptr(fds)
+  let mut i: u64 = 0
+  let mut open: u64 = 0
+  while i < count {
+    let s = Ffi.read_u64(list + 16 + i * 8)
+    // A negative socket is not looked at.
+    Ffi.write_u64(p + i * 16, if s == 0 { 0xFFFF_FFFF_FFFF_FFFF } else { s })
+    Ffi.write_u16(p + i * 16 + 8, 0x0300)
+    if s != 0 { open = open + 1 }
+    i = i + 1
+  }
+  if open == 0 {
+    win_loop_sleep(if timeout_ms < 0 { 50 } else { timeout_ms as u32 })
+    return out
+  }
+  let rc = win_poll(p, count as u32, timeout_ms)
+  if rc <= 0 {
+    out.ready = rc
+    return out
+  }
+  // Start after the socket that was ready last, so that a busy one does not hide the others.
+  let first = Ffi.read_u64(list + 8)
+  i = 0
+  while i < count {
+    let at = (first + i) % count
+    let events = Ffi.read_u16(p + at * 16 + 10)
+    let s = Ffi.read_u64(list + 16 + at * 8)
+    if s != 0 && (events & 0x0004) != 0 {
+      // POLLNVAL: the socket was closed, and an event loop then forgets it.
+      Ffi.write_u64(list + 16 + at * 8, 0)
+    } else if s != 0 && events != 0 {
+      Ffi.write_u64(list + 8, at + 1)
+      out.ready = 1
+      out.fd = s as i32
+      out.eof = (events & 0x0002) != 0
+      out.err = (events & 0x0001) != 0
+      return out
+    }
+    i = i + 1
+  }
+  out
+}
+
+@cfg(windows)
+pub fn event_loop_wait_event(ev_fd: i32, timeout_ms: i32) -> EventWaitResult with { Net, Ffi, Alloc } {
+  let mut out = EventWaitResult { ready: -1, fd: -1, eof: false, err: true }
+  let list = win_loop_view(ev_fd as i64)
+  if list == 0 { return out }
+  let mut rest: i64 = if timeout_ms < 0 { 0x7FFF_FFFF_FFFF } else { timeout_ms as i64 }
+  while true {
+    let part = if rest > WIN_LOOP_SLICE_MS { WIN_LOOP_SLICE_MS } else { rest }
+    out = win_loop_turn(list, part as i32)
+    rest = rest - part
+    if out.ready != 0 || rest <= 0 { break }
+  }
+  let _ = win_unmap_view(list)
+  out
+}
+
+@cfg(windows)
+fn event_loop_wait_one(ev_fd: i64, timeout_ms: i64) -> i64 with { Net, Ffi, Alloc } {
+  event_loop_wait_event(ev_fd as i32, timeout_ms as i32).ready as i64
+}
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("Sleep")
+extern "C" fn win_loop_sleep(ms: u32) with { Ffi }

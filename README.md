@@ -6,6 +6,8 @@ The compiler is written in zero-dependency Rust (`edition = "2024"`, `#![forbid(
 - **macOS ARM64 (`--target arm64`)**: direct ARM64 + scalar FP (`f32`/`f64`) + NEON (`u8x16`/`f32x4`) Mach-O emitter with embedded SHA-256 ad-hoc code signing.
 - **WebAssembly (`--target wasm32`)**: direct WASM 1.0 + FP (`f32`/`f64`) + SIMD128 (`u8x16`/`f32x4`) binary emitter + `.mjs`/`.d.ts` glue.
 - **Linux x86-64 (`--target x86_64-linux`)**: direct ELF64 emitter with graph-coloring regalloc, SSE2, VEX AVX2 + FMA3 (`f32x8`/`f64x4`/`u8x32`), EVEX AVX-512 (`f32x16`/`f64x8`/`u8x64`), and `DT_NEEDED` dynamic imports *(verified via `objdump`; see live Linux execution caveat in [docs/BENCHMARKS.md](docs/BENCHMARKS.md))*.
+- **Linux ARM64 (`--target arm64-linux`)**: the ARM64 code generator with an ELF64 writer and dynamic imports from the C library (programs only).
+- **Windows x86-64 (`--target x86_64-windows`)**: direct PE32+ emitter with the Microsoft x64 convention at each call to C, import tables by DLL, and unwind tables *(run under Wine; see [docs/LIMITS.md](docs/LIMITS.md#windows))*.
 
 ---
 
