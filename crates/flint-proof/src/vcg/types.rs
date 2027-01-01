@@ -476,6 +476,8 @@ pub struct VcgContext<'a> {
     pub(super) loop_summaries: Vec<LoopCertSummary>,
     pub(super) lemmas_used: BTreeSet<String>,
     pub(super) fresh_counter: usize,
+    /// The list of marks, for the second look at a proof that fails.
+    pub(super) marks: super::explain::Marks,
 }
 
 impl<'a> VcgContext<'a> {

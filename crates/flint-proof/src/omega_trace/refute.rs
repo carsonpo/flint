@@ -38,6 +38,9 @@ pub(super) fn refute_rec(
             None => "proof trace search branch limit exceeded".to_string(),
         });
     }
+    if crate::vcg::out_of_time() {
+        return Err("proof trace search time limit exceeded".to_string());
+    }
     *budget -= 1;
 
     let mut flat = Vec::new();

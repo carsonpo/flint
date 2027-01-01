@@ -20,6 +20,7 @@ mod boundaries;
 mod calls;
 mod consts;
 mod desugar;
+mod explain;
 mod generic;
 mod lift;
 mod replay;
@@ -55,6 +56,8 @@ use self::types::{
     struct_path_var, subst_old_enum_to_var, validate_local_types_block,
     ret_leaves, validate_verified_return_type, validate_verified_type,
 };
+use self::explain::Why;
+pub(crate) use self::explain::{out_of_time, second_look, start_item};
 use self::wp::collect_modified;
 use crate::bigint::BigInt;
 use crate::logic::{Formula, Term};
@@ -133,6 +136,7 @@ fn make_base_ctx_full<'a>(
         array_lens: BTreeMap::new(),
         simd_env: BTreeMap::new(),
         mask_env: BTreeMap::new(),
+        marks: None,
         fn_ensures: Formula::True,
         rec_scc: BTreeSet::new(),
         in_contract: false,
@@ -337,6 +341,13 @@ fn prove_vc_with_witnesses_maybe_traced(
     obligation: &str,
     out_traces: &mut Vec<VcTrace>,
 ) -> Result<omega::ProofCert, String> {
+    match explain::next_proof() {
+        Some(true) => {
+            return Ok(omega::ProofCert { method: String::new(), branches_closed: 0, unfolded_steps: 0, forall_insts: 0 });
+        }
+        Some(false) => return Err("not proved".to_string()),
+        None => {}
+    }
     let aug_hyps = augment_hyps_with_recursive_spec_axioms(hyps, goal, verified_specs);
     let slow_vc_ms: Option<u128> = std::env::var("FLINT_SLOW_VC_MS")
         .ok()
@@ -730,6 +741,7 @@ pub(crate) fn verify_theorem(
     consts: &BTreeMap<String, ConstVal>,
     verified_theorems: &BTreeMap<String, VerifiedTheorem>,
     opts: VerifyOptions,
+    explain: bool,
     content_hash: String,
     out_traces: &mut Vec<VcTrace>,
     warnings: &mut Vec<Diag>,
@@ -780,6 +792,7 @@ pub(crate) fn verify_theorem(
         verified_theorems,
     );
     ctx.in_contract = true;
+    ctx.marks = explain.then(Default::default);
 
     let mut param_kinds = Vec::with_capacity(t.params.len());
     for p in &t.params {
@@ -912,7 +925,7 @@ pub(crate) fn verify_theorem(
         })?;
         obligations.push(format!("ensures_spec_wf [{}]", cert.method));
     }
-    let goal = Formula::and(thm_enss.clone());
+    let goal = Formula::and(t.ensures.iter().zip(&thm_enss).map(|(e, f)| ctx.mark_expr(e, f.clone(), Why::Ensures)).collect());
 
     let mut sorry_count = 0usize;
     if !ens_safety.is_empty() {
@@ -1010,6 +1023,7 @@ pub(crate) fn verify_fn_vcg(
     verified_theorems: &BTreeMap<String, VerifiedTheorem>,
     rec_scc: &BTreeSet<String>,
     opts: VerifyOptions,
+    explain: bool,
     content_hash: String,
     out_traces: &mut Vec<VcTrace>,
     warnings: &mut Vec<Diag>,
@@ -1136,6 +1150,7 @@ pub(crate) fn verify_fn_vcg(
         param_kinds.push((p.name.clone(), pk));
     }
 
+    ctx.marks = explain.then(Default::default);
     // Lift `requires` and `ensures` under strict contract rules (`in_contract = true`)
     ctx.in_contract = true;
     let mut pre_hyps = ctx.domain_axioms.clone();
@@ -1204,7 +1219,7 @@ pub(crate) fn verify_fn_vcg(
             .map_err(|m| Diag::error("F401", ens.span, m))?;
         let ef = ctx.lift_formula(ens).map_err(|m| Diag::error("F401", ens.span, m))?;
         ens_strs.push(ef.to_string());
-        ens_formulas.push(ef);
+        ens_formulas.push(ctx.mark_expr(ens, ef, Why::Ensures));
     }
     let mut fn_decreases_term: Option<Term> = None;
     let mut fn_decreases_entry_goal: Option<Formula> = None;

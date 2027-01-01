@@ -1,3 +1,4 @@
+use super::explain::Why;
 use super::lift::{EnumExprVal, struct_leaf_expr};
 use super::safety::value_arms;
 use super::simd::SimdEnvSnapshot;
@@ -1268,12 +1269,12 @@ impl<'a> VcgContext<'a> {
                 self.in_contract = true;
                 let mut spec_reqs = Vec::new();
                 let req_res = self.collect_spec_call_reqs(cond, &mut spec_reqs);
-                let c = self.lift_formula(cond);
+                let c = self.lift_formula(cond).map(|c| (self.mark_expr(cond, c.clone(), Why::Assert), c));
                 self.in_contract = prev;
                 req_res.map_err(|m| (cond.span, m))?;
-                let c = c.map_err(|m| (cond.span, m))?;
+                let (marked, c) = c.map_err(|m| (cond.span, m))?;
                 let mut parts = spec_reqs;
-                parts.push(c.clone());
+                parts.push(marked);
                 parts.push(Formula::implies(c, post));
                 Ok(Formula::and(parts))
             }
@@ -1283,7 +1284,7 @@ impl<'a> VcgContext<'a> {
                 self.in_contract = true;
                 let mut spec_reqs = Vec::new();
                 let req_res = self.collect_spec_call_reqs(pred, &mut spec_reqs);
-                let p = self.lift_formula(pred);
+                let p = self.lift_formula(pred).map(|p| (self.mark_expr(pred, p.clone(), Why::Assert), p));
                 let mut ws = Vec::with_capacity(witnesses.len());
                 if req_res.is_ok() && p.is_ok() {
                     for w in witnesses {
@@ -1302,9 +1303,9 @@ impl<'a> VcgContext<'a> {
                 }
                 self.in_contract = prev;
                 req_res.map_err(|m| (pred.span, m))?;
-                let p = p.map_err(|m| (pred.span, m))?;
+                let (marked, p) = p.map_err(|m| (pred.span, m))?;
                 let prove_p = if ws.is_empty() {
-                    p.clone()
+                    marked
                 } else {
                     let mut cur = p.clone();
                     for wt in &ws {
@@ -1389,6 +1390,8 @@ impl<'a> VcgContext<'a> {
                     inv_strs.push(f.to_string());
                     inv_list.push(f);
                 }
+                let inv_start = self.mark_invariants(invariants, &inv_list, Why::InvariantStart);
+                let inv_turn = self.mark_invariants(invariants, &inv_list, Why::InvariantTurn);
                 self.in_contract = prev_in_contract;
                 let inv_conj = Formula::and(inv_list);
                 let inv_wf = Formula::and(inv_spec_reqs);
@@ -1555,7 +1558,7 @@ impl<'a> VcgContext<'a> {
                 if inv_wf != Formula::True {
                     obligations.push(inv_wf.clone());
                 }
-                obligations.push(inv_conj.clone());
+                obligations.push(inv_start);
 
                 // 1. Loop guard arithmetic safety: `havoc_bounds ∧ inv[havoc] => arith_safety(cond)[havoc]`
                 let mut guard_safety = Vec::new();
@@ -1577,7 +1580,7 @@ impl<'a> VcgContext<'a> {
                 if inv_wf != Formula::True {
                     preserve_target.push(inv_wf);
                 }
-                preserve_target.push(inv_conj);
+                preserve_target.push(inv_turn);
                 for v in &mod_vars {
                     if self.var_enum_tys.contains_key(v) {
                         continue;
@@ -1619,7 +1622,7 @@ impl<'a> VcgContext<'a> {
                 let dec_after_goal = Formula::and(vec![
                     Formula::and(dec_safety.clone()),
                     Formula::Ge(dec_term.clone(), Term::int(0)),
-                    Formula::Lt(dec_term, dec_old.clone()),
+                    self.mark_expr(dec_expr, Formula::Lt(dec_term, dec_old.clone()), Why::Decreases),
                 ]);
                 let saved_loop_stack = std::mem::take(&mut self.loop_stack);
                 for outer in &saved_loop_stack {
@@ -1698,6 +1701,8 @@ impl<'a> VcgContext<'a> {
                     inv_strs.push(f.to_string());
                     inv_list.push(f);
                 }
+                let inv_start = self.mark_invariants(invariants, &inv_list, Why::InvariantStart);
+                let inv_turn = self.mark_invariants(invariants, &inv_list, Why::InvariantTurn);
                 self.in_contract = prev_in_contract;
                 let inv_conj = Formula::and(inv_list);
                 let inv_wf = Formula::and(inv_spec_reqs);
@@ -1914,7 +1919,7 @@ impl<'a> VcgContext<'a> {
                 if inv_wf != Formula::True {
                     base_goals.push(inv_wf.subst(var, &lo_bound));
                 }
-                base_goals.push(inv_conj.subst(var, &lo_bound));
+                base_goals.push(inv_start.subst(var, &lo_bound));
                 loop_obs.push(Formula::implies(lo_lt_hi.clone(), Formula::and(base_goals)));
 
                 // 3. Inductive preservation (`lo < hi ∧ havoc_bounds ∧ lo <= var_h < hi ∧ inv_h => wp(body, inv[var := var + 1])_h`).
@@ -1924,7 +1929,7 @@ impl<'a> VcgContext<'a> {
                 if inv_wf != Formula::True {
                     preserve_target.push(inv_wf.subst(var, &next_var));
                 }
-                preserve_target.push(inv_conj.subst(var, &next_var));
+                preserve_target.push(inv_turn.subst(var, &next_var));
                 for v in &mod_vars {
                     if self.var_enum_tys.contains_key(v) {
                         continue;

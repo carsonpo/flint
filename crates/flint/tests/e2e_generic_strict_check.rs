@@ -476,8 +476,8 @@ fn call_u8(a: u8) -> u8 {
     // 1. Prover MUST fail with F401 on `inc$g$u8$e` (x = 255 < 1000 overflows u8!)
     let err = check_flint_rejects_f401(&fl);
     assert!(
-        err.contains("255") && err.contains("(x + 1) > 255"),
-        "expected F401 u8 overflow counterexample (`(x + 1) > 255`), got:\n{err}"
+        err.contains("must be true here: (x + 1) <= 255") && err.contains("it is false for: x = 255\n"),
+        "expected F401 u8 overflow counterexample (`x = 255`), got:\n{err}"
     );
 
     // 2. Standalone checker MUST independently reject a forged trace for `inc$g$u8$e`!
@@ -583,7 +583,7 @@ fn use_i64(b: i64) -> i64 { keep(b) }
     // `keep$g$u64$e` is true (u64 >= 0), but `keep$g$i64$e` is FALSE (i64 can be negative)!
     let err = check_flint_rejects_f401(&fl);
     assert!(
-        err.contains("-9223372036854775808") && err.contains("x < 0"),
+        err.contains("must be true here: x >= 0") && err.contains("it is false for: x = -1\n"),
         "expected F401 i64 negative counterexample, got:\n{err}"
     );
 

@@ -57,6 +57,9 @@ pub(super) fn refute_formula(
                 ),
             });
         }
+        if crate::vcg::out_of_time() {
+            return Err("proof search time limit exceeded".to_string());
+        }
         *branch_budget -= 1;
 
         // Flatten conjunctions, Skolemize existential `Not(Forall)`, and defer `Or`/`Implies`

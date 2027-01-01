@@ -1,3 +1,4 @@
+use super::explain::Why;
 use super::lift::EnumExprVal;
 use super::types::{
     ENTRY_DECREASES_VAR, EnumSchema, IntType, LeafFieldKind, ParamKind, ResolvedFieldKind,
@@ -580,7 +581,7 @@ impl<'a> VcgContext<'a> {
                     return Err((span, m));
                 }
             };
-            reqs.push(subst_req(rf));
+            reqs.push(subst_req(self.mark_expr(r, rf, Why::Requires(span))));
         }
 
         if self.rec_scc.contains(callee_display_name) {
@@ -663,7 +664,7 @@ impl<'a> VcgContext<'a> {
             }
             let callee_dec = subst_req_term(dec_t);
             reqs.push(Formula::Ge(callee_dec.clone(), Term::int(0)));
-            reqs.push(Formula::Lt(callee_dec, Term::var(ENTRY_DECREASES_VAR)));
+            reqs.push(self.mark_call_decreases(Formula::Lt(callee_dec, Term::var(ENTRY_DECREASES_VAR)), span, dec_expr));
         }
 
         let res_var = self.fresh_var(&callee.name);

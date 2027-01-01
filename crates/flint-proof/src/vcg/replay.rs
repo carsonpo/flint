@@ -121,6 +121,9 @@ impl<'a> VcgContext<'a> {
             }
             match step {
                 ProofStep::Intro { var, span } => {
+                    if self.marks.is_some() {
+                        goal = super::explain::strip(&goal);
+                    }
                     let Formula::Forall { var: bv, lo, hi, body } = goal.clone() else {
                         return Err(Diag::error(
                             "F401",
@@ -155,6 +158,9 @@ impl<'a> VcgContext<'a> {
                 }
 
                 ProofStep::Witness { expr, span } => {
+                    if self.marks.is_some() {
+                        goal = super::explain::strip(&goal);
+                    }
                     // Check if all remaining steps from `idx` onward are `Witness*` followed by `omega`/`simp`.
                     // If so, discharge the original `Exists` goal directly via `GoalProof::IntroExists`!
                     let mut j = idx;
@@ -213,12 +219,11 @@ impl<'a> VcgContext<'a> {
                                 return Ok(true);
                             }
                             Err(reason) => {
-                                return Err(Diag::error(
-                                    "F401",
-                                    *span,
-                                    format!("verification condition `{label_prefix}` failed: {reason}"),
-                                )
-                                .with_note(format!("goal: {goal}")));
+                                let title = format!("verification condition `{label_prefix}`");
+                                return Err(self.explain(&hyps, &goal, &title, *span).unwrap_or_else(|| {
+                                    Diag::error("F401", *span, format!("{title} failed: {reason}"))
+                                        .with_note(format!("goal: {goal}"))
+                                }));
                             }
                         }
                     } else {
@@ -305,12 +310,10 @@ impl<'a> VcgContext<'a> {
                             hyps.push(p);
                         }
                         Err(reason) => {
-                            return Err(Diag::error(
-                                "F401",
-                                *span,
-                                format!("`assert` failed: {reason}"),
-                            )
-                            .with_note(format!("asserted predicate: {p}")));
+                            return Err(self.explain(&hyps, &vc_goal, "`assert`", *span).unwrap_or_else(|| {
+                                Diag::error("F401", *span, format!("`assert` failed: {reason}"))
+                                    .with_note(format!("asserted predicate: {p}"))
+                            }));
                         }
                     }
                 }
@@ -341,12 +344,11 @@ impl<'a> VcgContext<'a> {
                             hyps.push(ens_fact);
                         }
                         Err(reason) => {
-                            return Err(Diag::error(
-                                "F401",
-                                *span,
-                                format!("`{what}` precondition failed: {reason}"),
-                            )
-                            .with_note(format!("required: {req_goal}")));
+                            let title = format!("`{what}` precondition");
+                            return Err(self.explain(&hyps, &req_goal, &title, *span).unwrap_or_else(|| {
+                                Diag::error("F401", *span, format!("{title} failed: {reason}"))
+                                    .with_note(format!("required: {req_goal}"))
+                            }));
                         }
                     }
                 }
@@ -605,12 +607,11 @@ impl<'a> VcgContext<'a> {
                                 closed = true;
                             }
                             Err(reason) => {
-                                return Err(Diag::error(
-                                    "F401",
-                                    *span,
-                                    format!("verification condition `{label_prefix}` failed: {reason}"),
-                                )
-                                .with_note(format!("goal: {goal}")));
+                                let title = format!("verification condition `{label_prefix}`");
+                                return Err(self.explain(&hyps, &goal, &title, *span).unwrap_or_else(|| {
+                                    Diag::error("F401", *span, format!("{title} failed: {reason}"))
+                                        .with_note(format!("goal: {goal}"))
+                                }));
                             }
                         }
                     }

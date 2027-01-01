@@ -673,7 +673,7 @@ fn verify_selected(
             return out;
         }
 
-        let res = match job.kind {
+        let run = |opts: VerifyOptions, explain: bool, out: &mut JobOut| match job.kind {
             JobKind::Theorem(t) => vcg::verify_theorem(
                 t,
                 &verified_specs,
@@ -681,6 +681,7 @@ fn verify_selected(
                 &consts_c,
                 &theorems_c,
                 opts,
+                explain,
                 c.hash.clone(),
                 &mut out.traces,
                 &mut out.warnings,
@@ -715,12 +716,22 @@ fn verify_selected(
                 &theorems_c,
                 cg.recursive_sccs.get(&job.qname).unwrap_or(&none),
                 opts,
+                explain,
                 c.hash.clone(),
                 &mut out.traces,
                 &mut out.warnings,
             )
             .map(Some),
         };
+        vcg::start_item();
+        let mut res = run(opts, false, &mut out);
+        // Look at the failure again, to find the part that failed and an example.
+        if matches!(&res, Err(d) if d.code == "F401" && d.message.contains(" failed: ")) {
+            let again = VerifyOptions { emit_trace: false, ..opts };
+            if let Some(d) = vcg::second_look(|| run(again, true, &mut Default::default())) {
+                res = Err(d);
+            }
+        }
         match res {
             Ok(rec) => out.record = rec,
             Err(d) => out.diags.push(d),

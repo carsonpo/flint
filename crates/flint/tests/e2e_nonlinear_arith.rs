@@ -592,9 +592,9 @@ fn false_twins_of_products_are_rejected() {
     let comb = combined_output(&out);
     assert!(!out.status.success(), "{comb}");
     for (name, ..) in PRODUCTS {
-        // The error is at the `{ omega }` of the theorem.
+        // The error is at the `ensures` of the theorem.
         let start = src.find(&format!("theorem {name}(")).unwrap();
-        let line = src[..start].lines().count() + 4;
+        let line = src[..start].lines().count() + 3;
         assert!(comb.contains(&format!("products_false.fl:{line}:")), "`{name}` is false but accepted:\n{comb}");
     }
 

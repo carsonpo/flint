@@ -564,12 +564,27 @@ impl<'a> VcgContext<'a> {
         let mut bound = Vec::new();
         self.collect_arith_safety_bound(expr, expected, &mut bound, out)?;
         if let Some(dst) = expected {
+            let start = out.len();
             self.push_fits(expr, dst, &[], out)?;
+            self.mark_safety(expr, start, out);
         }
         Ok(())
     }
 
     fn collect_arith_safety_bound(
+        &self,
+        expr: &Expr,
+        expected: Option<IntType>,
+        forall_bound: &mut Vec<String>,
+        out: &mut Vec<Formula>,
+    ) -> Result<(), String> {
+        let start = out.len();
+        self.collect_arith_safety_inner(expr, expected, forall_bound, out)?;
+        self.mark_safety(expr, start, out);
+        Ok(())
+    }
+
+    fn collect_arith_safety_inner(
         &self,
         expr: &Expr,
         expected: Option<IntType>,

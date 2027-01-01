@@ -78,6 +78,43 @@ fn fill_zero(inout b: Buf<u64>)
 
 If the proof of a loop fails, find the fact that the next iteration needs. Add that fact as an `invariant`.
 
+## Find why a proof fails
+
+The error marks the part of the condition that is not proved. If it can, it also gives values that make this part false:
+
+```flint title="count.fl" error=F401
+fn count_up(n: u32) -> u32
+  requires n < 100
+  ensures result == n
+{
+  let mut i: u32 = 0
+  while i < n
+    invariant i <= n && i < 50
+    decreases n - i
+  {
+    i = i + 1
+  }
+  i
+} proof { omega }
+```
+
+```text
+error[F401]: … cannot prove that each turn of the loop keeps this `invariant`
+ 7 |     invariant i <= n && i < 50
+   |                         ^^^^^^
+   = note: must be true here: (i + 1) < 50
+   = note: it is false for: i = 49, n = 50
+```
+
+| The note | What to do |
+|---|---|
+| `it is false for: …` | Examine the values. If they are possible, correct the code or the condition. |
+| `it is false for: …`, but the values are not possible | The proof knows only the `invariant` of a loop, and the `ensures` of a called function. Add the fact that is missing there. |
+| `no example was found` | The condition can be true, but the prover needs more facts. Add an `assert`, or use a theorem. |
+| `the search stopped at its limit` | The step is too large. Prove smaller steps with `assert` first. |
+
+`f(...)` is the result of a call of `f`. If the condition contains more than one call, `f(...)#2` is the result of the second one.
+
 ## Compare the old and the new values
 
 For an `inout` parameter, `old(...)` is the value before the call. Also state what does **not** change. If you do not, a caller cannot know it.
