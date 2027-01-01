@@ -221,7 +221,8 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
                 idx += 1;
                 if let Some(t) = args.get(idx) {
                     target = match t.as_str() {
-                        "arm64" | "native" => "arm64",
+                        "arm64" => "arm64",
+                        "native" => target,
                         "x86_64" | "x86_64-linux" | "linux" => "x86_64-linux",
                         other => {
                             eprintln!("unsupported --perf target `{other}`");
@@ -350,7 +351,8 @@ pub(crate) fn cmd_explain(args: &[String]) -> i32 {
                 idx += 1;
                 if let Some(t) = args.get(idx) {
                     target = match t.as_str() {
-                        "arm64" | "native" => "arm64",
+                        "arm64" => "arm64",
+                        "native" => target,
                         "x86_64" | "x86_64-linux" | "linux" => "x86_64-linux",
                         other => {
                             eprintln!("unsupported --asm target `{other}`");

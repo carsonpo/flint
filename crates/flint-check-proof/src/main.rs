@@ -26,6 +26,14 @@ pub(crate) use logic::{
 
 use std::time::Instant;
 
+/// `0.1.0`, and the commit if the build gives one in `FLINT_COMMIT`.
+fn version() -> String {
+    match option_env!("FLINT_COMMIT") {
+        Some(c) if !c.is_empty() => format!("{} ({c})", env!("CARGO_PKG_VERSION")),
+        _ => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut trace_path, mut source_path, mut allow_unbound_fn, mut strict_termination, mut allow_sorry): (
@@ -40,6 +48,9 @@ fn main() {
         let a = &args[ai];
         if a == "--help" || a == "-h" {
             eprintln!("usage: flint-check-proof <trace.json> [--source <file.fl>] [--allow-unbound-fn] [--strict-termination] [--allow-sorry]");
+            std::process::exit(0);
+        } else if a == "--version" || a == "-V" {
+            println!("flint-check-proof {}", version());
             std::process::exit(0);
         } else if a == "--source" {
             ai += 1;

@@ -1,0 +1,102 @@
+# Makes and tests the files of a release. A tag `v<version>` also publishes them.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.89.0"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - system: macos-arm64
+            os: macos-14
+          # Debian 11 has glibc 2.31: the program runs there and on all later systems.
+          - system: linux-x86_64
+            os: ubuntu-latest
+            container: rust:1.89.0-bullseye
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      FLINT_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        if: ${{ !matrix.container }}
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - name: Build
+        run: cargo build --release --locked -p flint -p flint-check-proof
+      - name: Pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "the tag is $GITHUB_REF_NAME, but Cargo.toml has $version"; exit 1
+          fi
+          name="flint-$version-${{ matrix.system }}"
+          mkdir "$name"
+          cp target/release/flint target/release/flint-check-proof LICENSE "$name/"
+          cp -R std "$name/std"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flint-${{ matrix.system }}
+          path: flint-v*.tar.gz
+          if-no-files-found: error
+
+  check:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: macos-arm64, os: macos-14 }
+          - { system: macos-arm64, os: macos-latest }
+          - { system: linux-x86_64, os: ubuntu-22.04 }
+          - { system: linux-x86_64, os: ubuntu-latest }
+          - { system: linux-x86_64, os: ubuntu-latest, container: "debian:bullseye-slim" }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - uses: actions/download-artifact@v4
+        with:
+          name: flint-${{ matrix.system }}
+      - name: Use the release
+        run: |
+          tar xzf flint-v*.tar.gz && rm flint-v*.tar.gz
+          dir="$(echo flint-v*)"
+          version="${dir#flint-v}"
+          sh source/tools/check_release.sh "$dir" "${version%-${{ matrix.system }}}"
+
+  publish:
+    needs: check
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd files
+          sha256sum flint-v*.tar.gz | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Flint $GITHUB_REF_NAME" --generate-notes flint-v*.tar.gz SHA256SUMS

@@ -159,15 +159,25 @@ impl Default for TargetConfig {
     }
 }
 
+/// The name of the target for the computer that the compiler runs on, as `--target` has it.
+pub const HOST_TARGET: &str = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+    "x86_64-windows"
+} else if cfg!(target_arch = "x86_64") {
+    "x86_64-linux"
+} else if cfg!(target_os = "linux") {
+    "arm64-linux"
+} else {
+    "arm64"
+};
+
 impl TargetConfig {
+    /// The target with the name [`HOST_TARGET`].
     pub fn default_host() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            Self::x86_64(SimdWidth::W128)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            Self::arm64()
+        match HOST_TARGET {
+            "x86_64-windows" => Self::x86_64_windows(SimdWidth::W128),
+            "x86_64-linux" => Self::x86_64(SimdWidth::W128),
+            "arm64-linux" => Self::arm64_linux(),
+            _ => Self::arm64(),
         }
     }
 

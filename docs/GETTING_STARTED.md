@@ -1,10 +1,27 @@
 # Get started
 
-Build the compiler, then write, test and run a program. You need Git and Rust 1.89 or later.
+Download or build the compiler, then write, test and run a program.
+
+## Download the compiler
+
+Each [release](https://github.com/carsonpo/flint/releases) has one file for macOS on Apple silicon and one for Linux on x86-64:
+
+```bash
+version=v0.1.0
+system=macos-arm64  # or linux-x86_64
+curl -fLO "https://github.com/carsonpo/flint/releases/download/$version/flint-$version-$system.tar.gz"
+tar xzf "flint-$version-$system.tar.gz"
+export PATH="$PWD/flint-$version-$system:$PATH"
+flint --version
+```
+
+The directory contains `flint`, `flint-check-proof` and the standard library. Keep them together: `flint` finds the library next to itself. `SHA256SUMS` in the release has the checksum of each file. In a script that runs again and again, use one version and compare its checksum.
+
+The Linux version needs glibc 2.31 or later. There is no compiler for Windows, but the compiler [makes programs for Windows](CLI.md#windows).
 
 ## Build the compiler
 
-The compiler has no external crates. After the clone, the build does not use the network.
+You need Git and Rust 1.89 or later. The compiler has no external crates. After the clone, the build does not use the network.
 
 ```bash
 git clone https://github.com/carsonpo/flint.git

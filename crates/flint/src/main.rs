@@ -25,6 +25,7 @@ use flint_arm64::{
 use flint_check::{check, check_for_target};
 use flint_core::pe::Subsystem;
 use flint_core::{
+    HOST_TARGET,
     build_bsd_archive, build_sysv_archive, explain_code, should_use_color, Diag, Sha256, SimdWidth,
     SourceMap, TargetConfig,
 };
@@ -42,10 +43,22 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
 
+/// `0.1.0`, and the commit if the build gives one in `FLINT_COMMIT`.
+fn version() -> String {
+    match option_env!("FLINT_COMMIT") {
+        Some(c) if !c.is_empty() => format!("{} ({c})", env!("CARGO_PKG_VERSION")),
+        _ => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
         print_usage();
+        return;
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        println!("flint {}", version());
         return;
     }
 

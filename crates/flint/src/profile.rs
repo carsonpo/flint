@@ -294,7 +294,8 @@ fn parse_profile_args(args: &[String]) -> Result<ProfileArgs, String> {
                 return Err("missing value for `--target`".to_string());
             };
             target = match t.as_str() {
-                "arm64" | "native" => "arm64",
+                "arm64" => "arm64",
+                "native" => target,
                 "x86_64" | "x86_64-linux" | "linux" => "x86_64-linux",
                 other => return Err(format!("unsupported profile target `{other}`")),
             };

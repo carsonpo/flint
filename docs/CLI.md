@@ -12,7 +12,7 @@ Most commands take one `.fl` file. The compiler finds the other files from `use`
 | [`flint explain`](#explain) | Show what the compiler knows. |
 | [`flint lsp`](EDITORS.md) | Start the language server. |
 
-The exit code is 0 if the command is successful, and 1 if it is not. Pass `--help` or `-h` to any subcommand (`flint test --help`, `flint build --help`, etc.) for usage and flags.
+The exit code is 0 if the command is successful, and 1 if it is not. Pass `--help` or `-h` to any subcommand (`flint test --help`, `flint build --help`, etc.) for usage and flags. `flint --version` prints the version.
 
 Diagnostics across multi-file projects (`use`, `pkg:*`) report the exact imported file path, line, column, and source snippet where the error occurred.
 

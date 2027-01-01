@@ -25,7 +25,7 @@ fn print_build_usage() {
          Compile a verified Flint program directly to a native executable, library, or WebAssembly module.\n\
          \n\
          Options:\n\
-         \t--target <arch>             Target: arm64 (macOS, default), arm64-linux, x86_64-linux, x86_64-windows, or wasm32\n\
+         \t--target <arch>             Target: arm64 (macOS), arm64-linux, x86_64-linux, x86_64-windows, or wasm32 (default: this computer)\n\
          \t--simd <level>              x86-64 SIMD level: sse2 (default), avx2, avx512, or auto\n\
          \t--cfg <name>                Enable a conditional `@cfg(<name>)` flag (repeatable)\n\
          \t--strict-termination        Reject (F401) verified functions calling unproven functions\n\
@@ -272,7 +272,7 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
     let mut file: Option<&str> = None;
     let mut out_path: Option<String> = None;
     let mut header_path: Option<String> = None;
-    let mut target = "arm64";
+    let mut target = HOST_TARGET;
     let mut target_explicit = false;
     let mut emit = "exe";
     let mut no_glue = false;
@@ -354,7 +354,8 @@ pub(crate) fn cmd_build(args: &[String]) -> i32 {
                 if let Some(t) = args.get(i) {
                     target_explicit = true;
                     target = match t.as_str() {
-                        "arm64" | "native" => "arm64",
+                        "arm64" => "arm64",
+                        "native" => HOST_TARGET,
                         "x86_64" | "x86_64-linux" | "linux" => "x86_64-linux",
                         "arm64-linux" | "aarch64-linux" => "arm64-linux",
                         "x86_64-windows" | "windows" => "x86_64-windows",

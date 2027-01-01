@@ -21,7 +21,7 @@ fn print_test_usage() {
          \t-f, --filter <substr>       Run only tests whose name contains <substr> (repeatable)\n\
          \t--list                      List matching test names without executing them\n\
          \t-j, --jobs <N>              Run up to <N> tests in parallel (default: 1)\n\
-         \t--target <arch>             Target: arm64 (macOS, default), arm64-linux, x86_64-linux, x86_64-windows, or wasm32\n\
+         \t--target <arch>             Target: arm64 (macOS), arm64-linux, x86_64-linux, x86_64-windows, or wasm32 (default: this computer)\n\
          \t--simd <level>              x86-64 SIMD level: sse2 (default), avx2, avx512, or auto\n\
          \t--cfg <name>                Enable a conditional `@cfg(<name>)` flag (repeatable)\n\
          \t--error-format=human|json   Diagnostic output format (default: human)\n\
@@ -52,7 +52,8 @@ pub(crate) struct TestRunOutcome {
 
 fn parse_target_value(t: &str) -> Result<&'static str, String> {
     match t {
-        "arm64" | "native" => Ok("arm64"),
+        "arm64" => Ok("arm64"),
+        "native" => Ok(HOST_TARGET),
         "wasm" | "wasm32" => Ok("wasm32"),
         "x86_64-linux" | "x86_64" | "linux" => Ok("x86_64-linux"),
         "arm64-linux" | "aarch64-linux" => Ok("arm64-linux"),
@@ -72,7 +73,7 @@ fn parse_jobs_value(val: &str) -> Result<usize, String> {
 
 fn parse_test_args<'a>(args: &'a [String]) -> Result<TestCliOpts<'a>, String> {
     let mut file: Option<&'a str> = None;
-    let mut target: &'static str = "arm64";
+    let mut target: &'static str = HOST_TARGET;
     let mut simd_opt: &'a str = "sse2";
     let mut extra_cfgs: Vec<String> = Vec::new();
     let mut diag_fmt = ErrorFormat::Human;
