@@ -854,7 +854,8 @@ impl<'a> FnWpCtx<'a> {
                 let mut sreqs = Vec::new();
                 for a in args { self.lctx.collect_spec_call_reqs(a, &mut sreqs)?; }
                 let targs: Vec<Term> = args.iter().map(|a| self.lctx.lift_term(a)).collect::<Result<_, _>>()?;
-                let rctx = ReplayCtx { domain_axioms: self.domain_axioms.clone(), arr_bounds: self.arr_bounds.clone(), arr_lens: self.lctx.arr_lens.clone(), verified: self.verified_thms, specs: self.lctx.specs };
+                let gaps = Default::default();
+                let rctx = ReplayCtx { domain_axioms: self.domain_axioms.clone(), arr_bounds: self.arr_bounds.clone(), arr_lens: self.lctx.arr_lens.clone(), verified: self.verified_thms, specs: self.lctx.specs, gaps: &gaps };
                 let (req_g, ens_f) = rctx.instantiate_lemma(name, &targs)?;
                 let mut parts = sreqs;
                 parts.push(req_g);

@@ -8,6 +8,9 @@
 //!    `if a && g(x)`), `inout` cursor helpers, and verified `struct` + `impl` `self`/`inout self`
 //!    cursor-advancing parsers — compiled, run live, proved, AND verified by `flint-check-proof`.
 
+#[path = "common/trace.rs"]
+mod trace;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,7 +73,7 @@ fn emit_and_check_file_opts(fl_path: &Path, allow_unbound_fn: bool) -> (String, 
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let trace_json = std::fs::read_to_string(&trace_path).expect("read trace json");
+    let trace_json = trace::expand(&std::fs::read_to_string(&trace_path).expect("read trace json"));
     let mut cmd = Command::new(check_proof_bin());
     cmd.args([trace_path.to_str().unwrap(), "--source", fl_path.to_str().unwrap()]);
     if allow_unbound_fn {
@@ -302,7 +305,8 @@ theorem int_split_example(x: u64, y: u64)
     assert!(!ok, "forged case_or formula should fail: {msg}");
 
     // Tamper 10: corrupt JSON format version
-    let t_bad_fmt = valid_json.replacen("flint-proof-trace-v1", "flint-proof-trace-v99", 1);
+    let t_bad_fmt = valid_json.replacen("flint-proof-trace-v2", "flint-proof-trace-v99", 1);
+    assert_ne!(t_bad_fmt, valid_json);
     let (ok, msg) = run_checker_on_json(&t_bad_fmt);
     assert!(!ok, "unknown format version should fail: {msg}");
 

@@ -169,6 +169,7 @@ Refer to [Find slow code](TOOLING.md).
 | `flint explain --proof --fn name file.fl` | The same for one function or theorem. Refer to [Work on one proof](VERIFICATION.md#work-on-one-proof). |
 | `flint explain --proof --emit-proof-trace out.json file.fl` | A file with each step of the proofs. |
 | `flint check-proof out.json --source file.fl` | Does the steps again with a [second program](VERIFIED.md#can-you-trust-the-prover). |
+| `flint check-proof out.json --source file.fl --allow-sorry` | The same for proofs that are not finished. It lists each `sorry`. |
 
 ## Common flags
 

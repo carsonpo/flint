@@ -593,6 +593,27 @@ pub(super) enum Step {
     ByCases(Formula, Option<Formula>, Vec<Step>, Option<Vec<Step>>),
     Induction(String, Vec<Step>, Vec<Step>),
     Omega,
+    /// `sorry`: a gap. `verify_against_source` rejects it without `--allow-sorry`.
+    Sorry,
+}
+
+/// `true` when a `sorry` is in `steps`, at any depth.
+pub(super) fn has_sorry(steps: &[Step]) -> bool {
+    steps.iter().any(|s| match s {
+        Step::Sorry => true,
+        Step::ByCases(_, _, t, e) => has_sorry(t) || e.as_deref().is_some_and(has_sorry),
+        Step::Induction(_, b, s) => has_sorry(b) || has_sorry(s),
+        _ => false,
+    })
+}
+
+/// A part of a proof that `sorry` leaves out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Gap {
+    pub(crate) kind: &'static str,
+    pub(crate) item: String,
+    /// The obligation that has no proof.
+    pub(crate) obligation: String,
 }
 
 #[derive(Clone, Debug)]
@@ -710,6 +731,8 @@ pub(crate) struct SourceBindReport {
     pub(crate) unproven_termination_deps: BTreeMap<String, Vec<String>>,
     /// Each `spec fn` with no body.
     pub(crate) undefined_specs: Vec<String>,
+    /// Each part of a proof that `sorry` leaves out (empty without `--allow-sorry`).
+    pub(crate) gaps: Vec<Gap>,
 }
 
 pub(super) struct ParsedSource {

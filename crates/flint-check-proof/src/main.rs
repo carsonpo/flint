@@ -28,17 +28,18 @@ use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut trace_path, mut source_path, mut allow_unbound_fn, mut strict_termination): (
+    let (mut trace_path, mut source_path, mut allow_unbound_fn, mut strict_termination, mut allow_sorry): (
         Option<String>,
         Option<String>,
         bool,
         bool,
-    ) = (None, None, false, false);
+        bool,
+    ) = (None, None, false, false, false);
     let mut ai = 0;
     while ai < args.len() {
         let a = &args[ai];
         if a == "--help" || a == "-h" {
-            eprintln!("usage: flint-check-proof <trace.json> [--source <file.fl>] [--allow-unbound-fn] [--strict-termination]");
+            eprintln!("usage: flint-check-proof <trace.json> [--source <file.fl>] [--allow-unbound-fn] [--strict-termination] [--allow-sorry]");
             std::process::exit(0);
         } else if a == "--source" {
             ai += 1;
@@ -50,25 +51,31 @@ fn main() {
             allow_unbound_fn = true;
         } else if a == "--strict-termination" {
             strict_termination = true;
+        } else if a == "--allow-sorry" {
+            allow_sorry = true;
         } else if trace_path.is_none() {
             trace_path = Some(a.clone());
         } else {
-            eprintln!("unexpected argument `{a}`\nusage: flint-check-proof <trace.json> [--source <file.fl>] [--allow-unbound-fn] [--strict-termination]");
+            eprintln!("unexpected argument `{a}`\nusage: flint-check-proof <trace.json> [--source <file.fl>] [--allow-unbound-fn] [--strict-termination] [--allow-sorry]");
             std::process::exit(2);
         }
         ai += 1;
     }
     let Some(trace_file) = trace_path else {
-        eprintln!("usage: flint-check-proof <trace.json> [--source <file.fl>] [--allow-unbound-fn] [--strict-termination]");
+        eprintln!("usage: flint-check-proof <trace.json> [--source <file.fl>] [--allow-unbound-fn] [--strict-termination] [--allow-sorry]");
         std::process::exit(2);
     };
     if strict_termination && source_path.is_none() {
         eprintln!("FAIL: --strict-termination requires --source <file.fl>");
         std::process::exit(2);
     }
+    if allow_sorry && source_path.is_none() {
+        eprintln!("FAIL: --allow-sorry requires --source <file.fl>");
+        std::process::exit(2);
+    }
     let t0 = Instant::now();
     let raw = std::fs::read_to_string(&trace_file).unwrap_or_else(|e| { eprintln!("flint-check-proof: `{trace_file}`: {e}"); std::process::exit(1); });
-    let (verified, total_br, trace_sha256) = match check::check_bundle(&raw) {
+    let (verified, total_br, trace_sha256) = match check::check_bundle(&raw, allow_sorry) {
         Ok(r) => r,
         Err(e) => { eprintln!("FAIL: {e}"); std::process::exit(1); }
     };
@@ -87,6 +94,7 @@ fn main() {
             &verified,
             allow_unbound_fn,
             strict_termination,
+            allow_sorry,
         ) {
             Ok(rep) => {
                 if !rep.unbound_fns.is_empty() && trace_sha256.is_none() {

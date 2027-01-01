@@ -408,6 +408,7 @@ struct FnEntry {
     body_start: usize,
     body_end: usize,
     has_complete_proof: bool,
+    has_sorry: bool,
     has_decreases: bool,
 }
 
@@ -433,6 +434,8 @@ impl EdgeSink {
 pub(super) struct CgAnalysis {
     pub(super) unproven_deps: BTreeMap<String, Vec<String>>,
     pub(super) recursive_sccs: BTreeMap<String, BTreeSet<String>>,
+    /// Each function whose `proof` block has the word `sorry`.
+    pub(super) sorry_fns: BTreeSet<String>,
 }
 
 enum ParsedCgFn {
@@ -650,12 +653,13 @@ fn parse_fn_header_and_body(
     let body_end = skip_balanced(toks, body_start, &CgTok::LBrace, &CgTok::RBrace)?;
     *pos = body_end;
     let mut has_complete_proof = false;
+    let mut has_sorry = false;
     if matches!(toks.get(*pos).map(|t| &t.tok), Some(CgTok::Ident(k)) if k == "proof") {
         *pos += 1;
         if toks.get(*pos).map(|t| &t.tok) == Some(&CgTok::LBrace) {
             let p_start = *pos;
             let p_end = skip_balanced(toks, p_start, &CgTok::LBrace, &CgTok::RBrace)?;
-            let has_sorry = toks[p_start + 1..p_end.saturating_sub(1)]
+            has_sorry = toks[p_start + 1..p_end.saturating_sub(1)]
                 .iter()
                 .any(|t| matches!(&t.tok, CgTok::Ident(id) if id == "sorry"));
             if !has_effects && p_end > p_start + 2 && !has_sorry {
@@ -677,6 +681,7 @@ fn parse_fn_header_and_body(
         body_start,
         body_end,
         has_complete_proof,
+        has_sorry,
         has_decreases,
     }))
 }
@@ -1933,5 +1938,6 @@ pub(super) fn check_callgraph_and_termination(
             unproven_deps.insert(root.clone(), deps);
         }
     }
-    Ok(CgAnalysis { unproven_deps, recursive_sccs })
+    let sorry_fns = entries.iter().filter(|e| e.has_sorry).map(|e| e.name.clone()).collect();
+    Ok(CgAnalysis { unproven_deps, recursive_sccs, sorry_fns })
 }

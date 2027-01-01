@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ast::{
-    SpecKind, SpecMode,
+    SpecKind, SpecMode, Step, has_sorry,
     ExpectedVc, LeafFieldKind, ParamKind, U64_MAX, enum_domain_axioms, flatten_struct_fields,
     struct_path_var,
 };
@@ -39,7 +39,7 @@ use parse_decl::parse_source_file;
 use replay::{ReplayCtx, generate_pure_fn_vcs};
 use spec_unfold::augment_hyps_with_recursive_spec_axioms;
 
-pub(crate) use ast::{ParsedTheorem, SourceBindReport};
+pub(crate) use ast::{Gap, ParsedTheorem, SourceBindReport};
 
 fn match_vcs_1to1(expected: &[ExpectedVc], trace_vcs: &[&VerifiedVc]) -> Result<(), String> {
     let mut matched = vec![false; trace_vcs.len()];
@@ -202,6 +202,7 @@ pub(crate) fn verify_against_source_file(
     verified_vcs: &[VerifiedVc],
     allow_unbound_fn: bool,
     strict_termination: bool,
+    allow_sorry: bool,
 ) -> Result<SourceBindReport, String> {
     let canon = std::fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
     let std_root = discover_std_dir(&canon);
@@ -209,7 +210,7 @@ pub(crate) fn verify_against_source_file(
     let mut visited = BTreeSet::new();
     let mut combined = String::new();
     load_imports_dfs(&canon, entry_src, std_root.as_deref(), &packages, &mut visited, &mut combined)?;
-    verify_against_source(&combined, verified_vcs, allow_unbound_fn, strict_termination)
+    verify_against_source(&combined, verified_vcs, allow_unbound_fn, strict_termination, allow_sorry)
 }
 
 pub(crate) fn verify_against_source(
@@ -217,6 +218,7 @@ pub(crate) fn verify_against_source(
     verified_vcs: &[VerifiedVc],
     allow_unbound_fn: bool,
     strict_termination: bool,
+    allow_sorry: bool,
 ) -> Result<SourceBindReport, String> {
     dups::check_no_duplicate_definitions(src)?;
     let parsed = parse_source_file(src)?;
@@ -230,6 +232,14 @@ pub(crate) fn verify_against_source(
         &cg_verified_roots,
         strict_termination,
     )?;
+    if !allow_sorry
+        && (!cg.sorry_fns.is_empty()
+            || parsed.theorems.iter().any(|t| has_sorry(&t.steps))
+            || parsed.pure_fns.values().any(|f| has_sorry(&f.steps)))
+    {
+        return Err("source contains forbidden `sorry` (pass --allow-sorry to check the other proofs and list each gap)".into());
+    }
+    let gaps: std::cell::RefCell<Vec<Gap>> = std::cell::RefCell::new(Vec::new());
     let mut unproven_termination_deps = cg.unproven_deps;
     let mut recursive_sccs = cg.recursive_sccs;
     for (inst_name, base_name) in &parsed.generic_instance_origins {
@@ -349,7 +359,7 @@ pub(crate) fn verify_against_source(
                 goal: ss_goal.clone(),
             });
         }
-        let ctx = ReplayCtx { domain_axioms: dom.clone(), arr_bounds: ab.clone(), arr_lens: al, verified: &prev_thms, specs: &parsed.specs };
+        let ctx = ReplayCtx { domain_axioms: dom.clone(), arr_bounds: ab.clone(), arr_lens: al, verified: &prev_thms, specs: &parsed.specs, gaps: &gaps };
         let mut base_hyps = dom;
         base_hyps.extend(thm.requires.iter().cloned());
         if let Some(ewf) = &thm.ensures_spec_wf {
@@ -393,6 +403,23 @@ pub(crate) fn verify_against_source(
     }
     for req_fn in &parsed.verified_fn_names {
         if !trace_fns.contains_key(req_fn) {
+            // A `sorry` at the top of a function proof leaves out all its obligations, so the
+            // trace has nothing for it. The gap below says so.
+            let base = parsed.generic_instance_origins.get(req_fn).unwrap_or(req_fn);
+            let whole_gap = match parsed.pure_fns.get(req_fn) {
+                Some(pf) => pf.steps.iter().any(|s| matches!(s, Step::Sorry)),
+                None => cg.sorry_fns.contains(base),
+            };
+            if whole_gap {
+                let fc = parsed.fn_contracts.get(req_fn).or_else(|| {
+                    req_fn.split_once("::").and_then(|(ty, mn)| parsed.methods.get(&(ty.to_string(), mn.to_string())))
+                });
+                if let Some(fc) = fc {
+                    replay::check_contract_requires_sat(req_fn, fc, &parsed, &mut warnings)?;
+                }
+                gaps.borrow_mut().push(Gap { kind: "fn", item: req_fn.clone(), obligation: "all obligations".into() });
+                continue;
+            }
             return Err(format!("source-binding FAIL: verified fn `{req_fn}` from source file is missing from trace"));
         }
     }
@@ -402,7 +429,7 @@ pub(crate) fn verify_against_source(
     for (fname, fvcs) in &trace_fns {
         if let Some(pf) = parsed.pure_fns.get(fname) {
             let fn_scc = recursive_sccs.get(fname).unwrap_or(&empty_scc);
-            match generate_pure_fn_vcs(pf, &parsed, &prev_thms, fn_scc, &mut warnings) {
+            match generate_pure_fn_vcs(pf, &parsed, &prev_thms, fn_scc, &mut warnings, &gaps) {
                 Ok((info, exp_vcs)) => {
                     match_vcs_1to1(&exp_vcs, fvcs)?;
                     bound_fns.push(info);
@@ -437,6 +464,19 @@ pub(crate) fn verify_against_source(
         }
     }
 
+    // The word scan in `callgraph` does not use the proof parser. A `sorry` that the replay did
+    // not report (a function outside the source-bound subset, a generic with no instance) is
+    // still a gap.
+    let mut gaps = gaps.into_inner();
+    for f in &cg.sorry_fns {
+        let reported = gaps.iter().any(|g| {
+            g.kind == "fn" && parsed.generic_instance_origins.get(&g.item).unwrap_or(&g.item) == f
+        });
+        if !reported {
+            gaps.push(Gap { kind: "fn", item: f.clone(), obligation: "a part of its proof".into() });
+        }
+    }
+
     let undefined_specs = parsed
         .specs
         .iter()
@@ -450,5 +490,6 @@ pub(crate) fn verify_against_source(
         unbound_fns,
         warnings,
         unproven_termination_deps,
+        gaps,
     })
 }

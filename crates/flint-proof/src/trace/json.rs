@@ -1,5 +1,7 @@
 use super::json_axiom::write_axiom;
-use super::{GoalProof, LiaProof, RefuteNode, TheoryAxiom, TraceBundle};
+use super::share::share;
+use super::{GoalProof, LiaProof, RefuteNode, TheoryAxiom, TraceBundle, VcTrace};
+use crate::cache::run_parallel;
 use crate::logic::{Formula, Term};
 
 // ============================================================================
@@ -476,36 +478,51 @@ impl TraceBundle {
         out.push_str(",\"source_sha256\":");
         json_str(&self.source_sha256, &mut out);
         out.push_str(",\"vcs\":[");
-        for (i, vc) in self.vcs.iter().enumerate() {
+        let vcs = run_parallel(
+            self.vcs.len(),
+            crate::proof_worker_count(),
+            |i| self.vcs[i].hyps.len(),
+            |i| share(&self.vcs[i].to_json()),
+        );
+        for (i, vc) in vcs.iter().enumerate() {
             if i > 0 { out.push(','); }
-            out.push_str("{\"kind\":");
-            json_str(&vc.item_kind, &mut out);
-            out.push_str(",\"item\":");
-            json_str(&vc.item_name, &mut out);
-            out.push_str(",\"obligation\":");
-            json_str(&vc.obligation, &mut out);
-            out.push_str(",\"arr_bounds\":{");
-            for (bi, (arr, (lo, hi))) in vc.arr_bounds.iter().enumerate() {
-                if bi > 0 { out.push(','); }
-                json_str(arr, &mut out);
-                out.push_str(":[");
-                json_str(&lo.to_string(), &mut out);
-                out.push(',');
-                json_str(&hi.to_string(), &mut out);
-                out.push(']');
-            }
-            out.push_str("},\"hyps\":[");
-            for (hi, h) in vc.hyps.iter().enumerate() {
-                if hi > 0 { out.push(','); }
-                write_formula(h, &mut out);
-            }
-            out.push_str("],\"goal\":");
-            write_formula(&vc.goal, &mut out);
-            out.push_str(",\"proof\":");
-            write_goal_proof(&vc.proof, &mut out);
-            out.push('}');
+            out.push_str(vc);
         }
         out.push_str("]}\n");
         out
+    }
+}
+
+impl VcTrace {
+    fn to_json(&self) -> String {
+        let (vc, mut buf) = (self, String::with_capacity(4096));
+        let out = &mut buf;
+        out.push_str("{\"kind\":");
+        json_str(&vc.item_kind, out);
+        out.push_str(",\"item\":");
+        json_str(&vc.item_name, out);
+        out.push_str(",\"obligation\":");
+        json_str(&vc.obligation, out);
+        out.push_str(",\"arr_bounds\":{");
+        for (bi, (arr, (lo, hi))) in vc.arr_bounds.iter().enumerate() {
+            if bi > 0 { out.push(','); }
+            json_str(arr, out);
+            out.push_str(":[");
+            json_str(&lo.to_string(), out);
+            out.push(',');
+            json_str(&hi.to_string(), out);
+            out.push(']');
+        }
+        out.push_str("},\"hyps\":[");
+        for (hi, h) in vc.hyps.iter().enumerate() {
+            if hi > 0 { out.push(','); }
+            write_formula(h, out);
+        }
+        out.push_str("],\"goal\":");
+        write_formula(&vc.goal, out);
+        out.push_str(",\"proof\":");
+        write_goal_proof(&vc.proof, out);
+        out.push('}');
+        buf
     }
 }

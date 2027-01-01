@@ -10,6 +10,7 @@
 mod json;
 mod json_axiom;
 mod lia;
+mod share;
 
 pub(crate) use crate::bigint::BigInt;
 pub(crate) use lia::{lia_unsat_traced, lia_unsat_traced_dense, lia_unsat_traced_refs};
@@ -18,7 +19,7 @@ use crate::bv::BvRupCert;
 use crate::logic::{Formula, Term};
 use std::collections::BTreeMap;
 
-pub const TRACE_FORMAT_VERSION: &str = "flint-proof-trace-v1";
+pub const TRACE_FORMAT_VERSION: &str = "flint-proof-trace-v2";
 
 // ============================================================================
 // 2. Self-Contained Proof Trace IR

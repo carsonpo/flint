@@ -426,7 +426,7 @@ fn check_vc(vi: usize, vc: &Json<'_>) -> Result<VerifiedVc, String> {
         vc.get("obligation")?.s()?.to_string(),
     );
     let mut ab = BTreeMap::new();
-    let Json::Obj(fs) = vc.get("arr_bounds")? else { return Err("arr_bounds must be object".into()); };
+    let Json::Obj(fs) = vc.get("arr_bounds")?.real() else { return Err("arr_bounds must be object".into()); };
     for (k, v) in fs {
         let p = v.a()?;
         if p.len() != 2 { return Err("arr_bounds pair".into()); }
@@ -445,14 +445,17 @@ fn check_vc_raw(vi: usize, raw_vc: &str) -> Result<VerifiedVc, String> {
     check_vc(vi, &vc)
 }
 
-pub(crate) fn check_bundle(raw: &str) -> Result<(Vec<VerifiedVc>, usize, Option<String>), String> {
+/// With `allow_empty` (`--allow-sorry`), a trace can have no conditions: the source binding then
+/// makes sure that gaps are the only reason.
+pub(crate) fn check_bundle(raw: &str, allow_empty: bool) -> Result<(Vec<VerifiedVc>, usize, Option<String>), String> {
     let shell = parse_bundle_shell(raw)?;
-    if shell.format.as_ref() != "flint-proof-trace-v1" {
+    // v2 can share the parts that occur more than once (`defs`). The rest is the same.
+    if !matches!(shell.format.as_ref(), "flint-proof-trace-v1" | "flint-proof-trace-v2") {
         return Err("unsupported format".into());
     }
     let source_sha256 = shell.source_sha256.map(|c| c.into_owned());
     let vcs = shell.vc_slices;
-    if vcs.is_empty() { return Err("trace contains 0 verification conditions (empty trace rejected)".into()); }
+    if vcs.is_empty() && !allow_empty { return Err("trace contains 0 verification conditions (empty trace rejected)".into()); }
     let workers = checker_worker_count().min(vcs.len());
     let results: Vec<Result<VerifiedVc, String>> = if workers <= 1 {
         vcs.iter().enumerate().map(|(vi, s)| check_vc_raw(vi, s)).collect()
@@ -505,10 +508,15 @@ pub(crate) fn print_report(
     let mut out = std::io::stdout().lock();
     use std::io::Write;
     if let Some(rep) = bound_report {
+        if !rep.gaps.is_empty() {
+            let _ = writeln!(out, "NOT A FULL PROOF: {} gap(s) allowed via --allow-sorry. The result below is correct only if each gap is true.", rep.gaps.len());
+            for g in &rep.gaps { let _ = writeln!(out, "  [gap] {} {}: {}", g.kind, g.item, g.obligation); }
+        }
+        let ok = if rep.gaps.is_empty() { "OK" } else { "OK EXCEPT GAPS" };
         if rep.unbound_fns.is_empty() {
-            let _ = writeln!(out, "OK (source-bound): verified {} VC(s) ({total_br} branch(es)) in {ms:.2} ms", verified.len());
+            let _ = writeln!(out, "{} (source-bound): verified {} VC(s) ({total_br} branch(es)) in {ms:.2} ms", ok, verified.len());
         } else {
-            let _ = writeln!(out, "OK (source-bound with {} unbound fn(s) allowed via --allow-unbound-fn): verified {} VC(s) ({total_br} branch(es)) in {ms:.2} ms", rep.unbound_fns.len(), verified.len());
+            let _ = writeln!(out, "{ok} (source-bound with {} unbound fn(s) allowed via --allow-unbound-fn): verified {} VC(s) ({total_br} branch(es)) in {ms:.2} ms", rep.unbound_fns.len(), verified.len());
         }
         for thm in &rep.theorems {
             let kw = if thm.is_lemma { "lemma" } else { "theorem" };

@@ -808,7 +808,7 @@ impl Sp {
             let kw = self.expect_ident()?;
             match kw.as_str() {
                 "omega" | "simp" | "induction_chunk16" => steps.push(Step::Omega),
-                "sorry" => return Err("source contains forbidden `sorry`".into()),
+                "sorry" => steps.push(Step::Sorry),
                 "intro" => {
                     let v = self.expect_ident()?;
                     lctx.local_names.insert(v.clone());

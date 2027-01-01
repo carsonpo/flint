@@ -2,6 +2,9 @@
 //! Strict checker handles generic functions and `std/sort.fl` passes strict checking
 //! with ZERO `--allow-unbound-fn`, binding every generic use to its concrete types.
 
+#[path = "common/trace.rs"]
+mod trace;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,7 +67,7 @@ fn prove_and_strict_check(fl_path: &Path) -> (String, String) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let trace_json = std::fs::read_to_string(&trace_path).expect("read trace json");
+    let trace_json = trace::expand(&std::fs::read_to_string(&trace_path).expect("read trace json"));
     let chk = Command::new(check_proof_bin())
         .current_dir(workspace_root())
         .args([

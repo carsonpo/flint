@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::analysis::{collect_local_tys, collect_modified};
 use super::ast::{
-    AstExpr, AstPat, AstStmt, BoundFnInfo, ENTRY_DECREASES_VAR, ExpectedVc, FnContract,
+    AstExpr, AstPat, AstStmt, BoundFnInfo, ENTRY_DECREASES_VAR, ExpectedVc, FnContract, Gap,
     LeafFieldKind, ParamKind, ParsedPureFn, ParsedSource, ParsedTheorem, REVEAL, SpecInfo, SpecParamKind, Step, U64_MAX,
     enum_domain_axioms, expr_contains_old, flatten_struct_fields, old_enum_domain_axioms,
     old_struct_path_var, struct_path_var, subst_old_enum_to_var,
@@ -29,6 +29,7 @@ pub(super) struct ReplayCtx<'a> {
     pub(super) arr_lens: BTreeMap<String, usize>,
     pub(super) verified: &'a BTreeMap<String, &'a ParsedTheorem>,
     pub(super) specs: &'a BTreeMap<String, SpecInfo>,
+    pub(super) gaps: &'a std::cell::RefCell<Vec<Gap>>,
 }
 
 impl<'a> ReplayCtx<'a> {
@@ -246,6 +247,10 @@ impl<'a> ReplayCtx<'a> {
                     if !self.replay(step_s, params, base_reqs, sh, goal.subst(var, &nxt), kind, item, &format!("{prefix}::induction_step({var}->{var}+1)"), out)? {
                         return Err(format!("induction step unclosed in `{item}`"));
                     }
+                    closed = true;
+                }
+                Step::Sorry => {
+                    self.gaps.borrow_mut().push(Gap { kind, item: item.into(), obligation: prefix.into() });
                     closed = true;
                 }
                 Step::Omega => {
@@ -573,6 +578,7 @@ pub(super) fn generate_pure_fn_vcs(
     verified_thms: &BTreeMap<String, &ParsedTheorem>,
     rec_scc: &BTreeSet<String>,
     warnings: &mut Vec<String>,
+    gaps: &std::cell::RefCell<Vec<Gap>>,
 ) -> Result<(BoundFnInfo, Vec<ExpectedVc>), String> {
     let base_params: Vec<(String, ParamKind)> = pf.params.iter().map(|(n, pk, _)| (n.clone(), pk.clone())).collect();
     let mut lctx = LiftCtx::from_params(&base_params, pf.ret_ty.clone(), false, &parsed.structs, &parsed.enums, &parsed.consts, &parsed.specs, &parsed.fn_contracts, &parsed.methods);
@@ -897,7 +903,7 @@ pub(super) fn generate_pure_fn_vcs(
             goal: es_wp,
         });
     }
-    let rctx = ReplayCtx { domain_axioms: wp.domain_axioms, arr_bounds: wp.arr_bounds, arr_lens: wp.lctx.arr_lens, verified: verified_thms, specs: &parsed.specs };
+    let rctx = ReplayCtx { domain_axioms: wp.domain_axioms, arr_bounds: wp.arr_bounds, arr_lens: wp.lctx.arr_lens, verified: verified_thms, specs: &parsed.specs, gaps };
     let ok = rctx.replay(&pf.steps, &base_params, &fn_reqs, pre_hyps, main_wp, "fn", &pf.display_name, "entry_and_postcondition", &mut out)?;
     if !ok { return Err(format!("fn `{}` proof script did not close", pf.display_name)); }
     let info = BoundFnInfo { name: pf.display_name.clone(), param_sig: pf.param_sig.clone(), ret_sig: pf.ret_sig.clone(), requires: fn_reqs, ensures: fn_enss };

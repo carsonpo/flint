@@ -246,7 +246,8 @@ impl<'a> VcgContext<'a> {
                             opts,
                             item_kind,
                             item_name,
-                            &ob_label,
+                            // The checker makes this name itself, so it has no term in it.
+                            &format!("{label_prefix}::witness_bounds"),
                             out_traces,
                         ) {
                             Ok(cert) => {

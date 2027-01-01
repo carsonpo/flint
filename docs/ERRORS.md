@@ -168,4 +168,4 @@ You also get this error in these conditions:
 
 ## F402: sorry
 
-`sorry` marks a proof that is not finished. Complete the proof. While you work, you can use `flint explain --proof --allow-sorry file.fl`.
+`sorry` marks a proof that is not finished. Complete the proof. While you work, you can use `flint explain --proof --allow-sorry file.fl`. To do the other proofs again with the second program, refer to [Examine a proof with a second program](VERIFICATION.md#examine-a-proof-with-a-second-program).

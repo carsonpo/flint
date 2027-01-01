@@ -337,6 +337,16 @@ Flint does not use its cache when it writes this file.
 
 If the second program cannot make a question, it stops with `source-binding FAIL`. This does not mean that the code is wrong.
 
+The second program does not accept `sorry`. To examine the other proofs before you remove each `sorry`, add `--allow-sorry` to the two commands. The result then starts with a list of the gaps:
+
+```text
+NOT A FULL PROOF: 1 gap(s) allowed via --allow-sorry. The result below is correct only if each gap is true.
+  [gap] theorem sum_is_even: goal::case_false
+OK EXCEPT GAPS (source-bound): verified 12 VC(s) (31 branch(es)) in 1.20 ms
+```
+
+In the file, each part that occurs more than one time is in a list with the name `defs`. `{"$":3}` refers to entry 3 of that list, and the first entry is 0.
+
 ## Proofs in the standard library
 
 To see proofs in complete code, read these files:
