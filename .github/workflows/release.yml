@@ -18,7 +18,7 @@ jobs:
       matrix:
         include:
           - system: macos-arm64
-            os: macos-14
+            os: macos-latest
           # Debian 11 has glibc 2.31: the program runs there and on all later systems.
           - system: linux-x86_64
             os: ubuntu-latest
@@ -29,7 +29,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       FLINT_COMMIT: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         if: ${{ !matrix.container }}
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
@@ -48,7 +48,7 @@ jobs:
           cp target/release/flint target/release/flint-check-proof LICENSE "$name/"
           cp -R std "$name/std"
           tar czf "$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: flint-${{ matrix.system }}
           path: flint-v*.tar.gz
@@ -60,7 +60,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { system: macos-arm64, os: macos-14 }
+          - { system: macos-arm64, os: macos-15 }
           - { system: macos-arm64, os: macos-latest }
           - { system: linux-x86_64, os: ubuntu-22.04 }
           - { system: linux-x86_64, os: ubuntu-latest }
@@ -68,10 +68,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: source
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: flint-${{ matrix.system }}
       - name: Use the release
@@ -88,7 +88,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: files
           merge-multiple: true
