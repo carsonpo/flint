@@ -944,3 +944,73 @@ fn main() with { Alloc } {
         "UNSOUND: aliasing attack `collide(inout s, s.buf.as_slice())` MUST fail with F220!\n{comb}"
     );
 }
+
+/// `b = Buf::new()` must change the caller's buffer. Before, only the callee got the new buffer:
+/// the caller then used the memory that the callee had released.
+#[test]
+fn assignment_to_an_inout_buf_reaches_the_caller() {
+    let src = r#"
+fn restart(inout b: Buf<u64>) with { Alloc } {
+  b.free()
+  b = Buf::new()
+}
+
+fn restart_filled(inout b: Buf<u64>, n: usize) with { Alloc } {
+  b.free()
+  b = filled(n, 9)
+  b.push(10)
+}
+
+fn restart_deep(inout b: Buf<u64>) with { Alloc } {
+  restart(inout b)
+}
+
+fn filled(n: usize, v: u64) -> Buf<u64> with { Alloc } {
+  let mut b: Buf<u64> = Buf::new()
+  for i in 0..n {
+    b.push(v)
+  }
+  b
+}
+
+test "the caller sees the new buffer" {
+  provide { Alloc } {
+    let mut a = filled(20, 7)
+    restart(inout a)
+    check a.len == 0
+    let mut c = filled(20, 5)
+    for i in 0..20 {
+      a.push(7)
+    }
+    check a.len == 20
+    for i in 0..c.len {
+      check c[i] == 5
+    }
+    restart_deep(inout a)
+    check a.len == 0
+    restart_filled(inout a, 3)
+    check a.len == 4
+    check a[0] == 9
+    check a[3] == 10
+    a.free()
+    c.free()
+  }
+}
+"#;
+    let d = tmp_dir("inout_assign");
+    let path = d.join("inout_assign.fl");
+    std::fs::write(&path, src).unwrap();
+    let out = Command::new(flint_bin())
+        .current_dir(workspace_root())
+        .args(["test", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 test(s) passed"), "{text}");
+    let _ = std::fs::remove_dir_all(&d);
+}

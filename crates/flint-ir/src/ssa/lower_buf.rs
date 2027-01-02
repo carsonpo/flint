@@ -49,6 +49,8 @@ pub(super) struct FnBuilder<'a> {
     /// The slots of the struct variables that were moved. A name is not enough: an inner variable
     /// can have the name of an outer one.
     pub(super) moved_vars: BTreeSet<SlotId>,
+    /// The slots of `inout` buffer parameters. Each one holds the address of the caller's header.
+    pub(super) inout_bufs: BTreeSet<SlotId>,
     pub(super) sret_slot: Option<SretSlotInfo>, // (slot, struct_name, is_slice, enum_name, is_buf)
     pub(super) sret_is_c_layout: bool,
     pub(super) next_val: u32,

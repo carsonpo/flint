@@ -2487,6 +2487,7 @@ pub(super) fn lower_test_fn(
         loop_stack: Vec::new(),
         scope_stack: vec![ScopeFrame::default()],
         moved_vars: BTreeSet::new(),
+        inout_bufs: BTreeSet::new(),
         sret_slot: None,
         sret_is_c_layout: false,
         next_val: 0,
@@ -2568,6 +2569,7 @@ pub(super) fn lower_fn_named(
         loop_stack: Vec::new(),
         scope_stack: vec![ScopeFrame::default()],
         moved_vars: BTreeSet::new(),
+        inout_bufs: BTreeSet::new(),
         sret_slot: None,
         sret_is_c_layout: f.is_extern_c && c_abi.is_some() && matches!(sig.ret, Ty::Struct(_)),
         next_val: 0,
@@ -2622,8 +2624,8 @@ pub(super) fn lower_fn_named(
         InlineHint::Default
     };
     let is_abi_boundary = f.is_extern_c || f.export_name().is_some();
-    for (_pmode, pname, pty) in &sig.params {
-        if !f.is_extern_c && param_is_inout_by_ptr(checked, *_pmode, pty, is_abi_boundary) {
+    for (pmode, pname, pty) in &sig.params {
+        if !f.is_extern_c && param_is_inout_by_ptr(checked, *pmode, pty, is_abi_boundary) {
             let pv = b.new_val();
             b.params.push((pname.clone(), SsaTy::Ptr));
             b.blocks[0].params.push((pv, SsaTy::Ptr));
@@ -2745,6 +2747,9 @@ pub(super) fn lower_fn_named(
                 }
                 b.val_hints.insert(pv.0, pname.clone());
                 b.emit(SsaInst::SlotStore { slot: ps, val: pv });
+                if *pmode == ParamMode::Inout {
+                    b.inout_bufs.insert(ps);
+                }
                 b.vars.insert(pname.clone(), VarLoc::Buf(ps, (**elem).clone()));
             }
             Ty::Box(inner) => {
@@ -2778,7 +2783,7 @@ pub(super) fn lower_fn_named(
                     b.emit(SsaInst::SlotStore { slot: ps, val: pv });
                 }
                 b.vars.insert(pname.clone(), VarLoc::StructPtr(sname.clone(), ps));
-                if *_pmode == ParamMode::Move && drop_self_var.as_deref() != Some(pname.as_str()) {
+                if *pmode == ParamMode::Move && drop_self_var.as_deref() != Some(pname.as_str()) {
                     b.register_drop_if_needed(pname, sname);
                 }
             }

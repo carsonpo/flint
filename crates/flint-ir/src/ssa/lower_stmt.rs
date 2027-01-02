@@ -1753,6 +1753,14 @@ impl<'a> FnBuilder<'a> {
                             return Ok(());
                         }
                         Some(VarLoc::Buf(slot, elem_ty)) => {
+                            if self.inout_bufs.contains(&slot) {
+                                // The caller must get the new buffer, not only this function.
+                                let src = self.lower_buf_hdr_value(value, &elem_ty)?;
+                                let dst = self.new_val();
+                                self.emit(SsaInst::SlotLoad { dst, slot, ty: SsaTy::I64 });
+                                self.emit_copy_words(dst, src, 3);
+                                return Ok(());
+                            }
                             let v = self.lower_buf_hdr_value(value, &elem_ty)?;
                             self.emit(SsaInst::SlotStore { slot, val: v });
                             return Ok(());
@@ -2899,6 +2907,7 @@ impl<'a> FnBuilder<'a> {
                 loop_stack: Vec::new(),
                 scope_stack: vec![ScopeFrame::default()],
                 moved_vars: BTreeSet::new(),
+                inout_bufs: BTreeSet::new(),
                 sret_slot: None,
                 sret_is_c_layout: false,
                 next_val: 0,
