@@ -166,11 +166,7 @@ impl Parser {
             self.advance();
             Ok((s, tok.span))
         } else {
-            Err(Diag::error(
-                "F101",
-                tok.span,
-                format!("expected {what}, found {}", tok.kind.display()),
-            ))
+            Err(not_a_name(what, &tok))
         }
     }
 
@@ -185,11 +181,7 @@ impl Parser {
                 self.advance();
                 Ok(("spawn".to_string(), tok.span))
             }
-            _ => Err(Diag::error(
-                "F101",
-                tok.span,
-                format!("expected {what}, found {}", tok.kind.display()),
-            )),
+            _ => Err(not_a_name(what, &tok)),
         }
     }
 
@@ -2489,4 +2481,16 @@ impl Parser {
         let end = self.expect_closing(&TokenKind::RParen, "`)`", open, "`(`")?.span;
         Ok((args, end))
     }
+}
+
+/// The error for a token that is not a name. If the token is a word, it is a keyword.
+fn not_a_name(what: &str, tok: &Token) -> Diag {
+    let found = tok.kind.display().to_string();
+    let word = found.trim_matches('`');
+    let d = Diag::error("F101", tok.span, format!("expected {what}, found {found}"));
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') || !found.starts_with('`') {
+        return d;
+    }
+    d.with_note(format!("{found} is a keyword, so it cannot be a name"))
+        .with_help(format!("use a different name, for example `{word}_`"))
 }
