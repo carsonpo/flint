@@ -7,7 +7,7 @@ Download or build the compiler, then write, test and run a program.
 Each [release](https://github.com/carsonpo/flint/releases) has one file for macOS on Apple silicon and one for Linux on x86-64. The two files can appear some minutes apart:
 
 ```bash
-version=v0.1.0
+version=v0.1.1
 system=macos-arm64  # or linux-x86_64
 curl -fLO "https://github.com/carsonpo/flint/releases/download/$version/flint-$version-$system.tar.gz"
 tar xzf "flint-$version-$system.tar.gz"
