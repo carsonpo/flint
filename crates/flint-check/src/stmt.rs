@@ -1561,6 +1561,17 @@ impl<'a> Checker<'a> {
                                     self.check_path_index_bounds(base, index, 1, *ispan, env);
                                 }
                             } else if !idx_ty.is_error() {
+                                if !info.is_mut && matches!(info.ty, Ty::Array(_, _)) {
+                                    self.diags.push(
+                                        Diag::error(
+                                            "F220",
+                                            *ispan,
+                                            format!("cannot mutate element of immutable array `{base}`"),
+                                        )
+                                        .with_secondary_label(info.decl_span, format!("`{base}` declared immutable here"))
+                                        .with_help(format!("declare `{base}` as `let mut` or `inout`")),
+                                    );
+                                }
                                 self.check_array_index_bounds(base, index, *ispan, env);
                             }
                             if self.is_view_ty(&val_ty) {
