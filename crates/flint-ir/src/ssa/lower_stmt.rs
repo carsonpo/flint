@@ -190,15 +190,7 @@ impl<'a> FnBuilder<'a> {
                 let sret_ptr = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: sret_ptr, slot: sret_slot, ty: SsaTy::Ptr });
                 if let Some(sname) = sname_opt {
-                    if self.sret_is_c_layout && !struct_matches_c_layout(&self.checked.structs, &sname) {
-                        let nwords = struct_word_count_checked(self.checked, &sname);
-                        let tmp = self.new_val();
-                        self.emit(SsaInst::Alloca { dst: tmp, bytes: (nwords.max(1) * 8) as u32 });
-                        self.lower_struct_into(tail, &sname, tmp)?;
-                        self.emit_pack_flint_struct_into_c(tmp, &sname, sret_ptr)?;
-                    } else {
-                        self.lower_struct_into(tail, &sname, sret_ptr)?;
-                    }
+                    self.lower_struct_into(tail, &sname, sret_ptr)?;
                     if let ExprKind::Var(vn) = &tail.kind {
                         self.mark_moved(vn);
                     }
@@ -310,7 +302,7 @@ impl<'a> FnBuilder<'a> {
                 let dst_slot = self.new_slot(SsaTy::Ptr);
                 self.emit(SsaInst::SlotStore { slot: dst_slot, val: dst_ptr });
                 for (fi, (fname, fty, _)) in sinfo.fields.iter().enumerate() {
-                    let word_off = struct_field_word_off_checked(self.checked, sname, fi) as u64;
+                    let word_off = struct_field_off(self.checked, sname, fi);
                     let (_, fexpr) = fields.iter().find(|(n, _)| n == fname).unwrap();
                     if ty_is_linear_checked(self.checked, fty) {
                         if let ExprKind::Var(vn) = &fexpr.kind {
@@ -327,8 +319,7 @@ impl<'a> FnBuilder<'a> {
                 Some(VarLoc::StructPtr(_, src_slot)) => {
                     let src_ptr = self.new_val();
                     self.emit(SsaInst::SlotLoad { dst: src_ptr, slot: src_slot, ty: SsaTy::Ptr });
-                    let nwords = struct_word_count_checked(self.checked, sname);
-                    self.emit_copy_words(dst_ptr, src_ptr, nwords);
+                    self.emit_copy_struct(dst_ptr, src_ptr, sname);
                     // The copy is the owner now: a field, an element, a variable or a result.
                     self.mark_moved(vname);
                     Ok(())
@@ -337,8 +328,7 @@ impl<'a> FnBuilder<'a> {
             },
             ExprKind::Deref(inner) => {
                 let bp = self.lower_expr_scalar(inner)?.ok_or("box deref struct void")?;
-                let nwords = struct_word_count_checked(self.checked, sname);
-                self.emit_copy_words(dst_ptr, bp, nwords);
+                self.emit_copy_struct(dst_ptr, bp, sname);
                 Ok(())
             }
             ExprKind::Try(inner) => {
@@ -408,8 +398,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit(SsaInst::SlotStore { slot: bp_slot, val: bp });
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::Ptr });
-                let nwords = struct_word_count_checked(self.checked, sname);
-                self.emit_copy_words(dp, bp, nwords);
+                self.emit_copy_struct(dp, bp, sname);
                 if method == "unbox" {
                     let bp2 = self.new_val();
                     self.emit(SsaInst::SlotLoad { dst: bp2, slot: bp_slot, ty: SsaTy::I64 });
@@ -482,21 +471,18 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Block(blk) => self.lower_block_struct_into(blk, sname, dst_ptr),
             ExprKind::Index { base, index } => {
                 let (src_ptr, _) = self.lower_index_elem_ptr(base, index)?;
-                let nwords = struct_word_count_checked(self.checked, sname);
-                self.emit_copy_words(dst_ptr, src_ptr, nwords);
+                self.emit_copy_struct(dst_ptr, src_ptr, sname);
                 Ok(())
             }
             ExprKind::MethodCall { receiver, method, .. } if method == "pop" => {
                 let dst_slot = self.new_slot(SsaTy::Ptr);
                 self.emit(SsaInst::SlotStore { slot: dst_slot, val: dst_ptr });
                 let (base_ptr, base_word, elem_ty) = self.lower_buf_loc(receiver)?;
-                let esz = self.buf_elem_bytes(&elem_ty);
                 let hdr = self.lower_buf_hdr_ptr(base_ptr, base_word);
-                let src_ptr = self.lower_buf_pop_agg(hdr, esz)?;
+                let src_ptr = self.lower_buf_pop_agg(hdr, &elem_ty)?;
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::Ptr });
-                let nwords = struct_word_count_checked(self.checked, sname);
-                self.emit_copy_words(dp, src_ptr, nwords);
+                self.emit_copy_struct(dp, src_ptr, sname);
                 Ok(())
             }
             ExprKind::Field { base, field } => {
@@ -517,7 +503,7 @@ impl<'a> FnBuilder<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _))| n == field)
                     .ok_or_else(|| format!("unknown field `{outer_name}.{field}`"))?;
-                let word_off = struct_field_word_off_checked(self.checked, &outer_name, fi) as u64;
+                let word_off = struct_field_off(self.checked, &outer_name, fi);
                 let outer_ptr = self.lower_struct_base_ptr(base, &outer_name)?;
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::Ptr });
@@ -632,10 +618,6 @@ impl<'a> FnBuilder<'a> {
         ((words * 8).max(16)) as u32
     }
 
-    pub(super) fn array_sret_words(&self, elem_ty: &Ty, len: usize) -> usize {
-        array_word_count_checked(self.checked, elem_ty, len)
-    }
-
     pub(super) fn lower_array_into(
         &mut self,
         expr: &Expr,
@@ -643,12 +625,11 @@ impl<'a> FnBuilder<'a> {
         len: usize,
         dst_ptr: ValId,
     ) -> Result<(), String> {
-        let nwords = self.array_sret_words(elem_ty, len);
         match &expr.kind {
             ExprKind::ArrayLit(elems) => {
                 if elems.len() >= 4 {
                     if let Some(ro_p) = self.try_lower_const_array_ptr(expr, elem_ty, len) {
-                        self.emit_copy_words(dst_ptr, ro_p, nwords);
+                        self.emit_copy_array(dst_ptr, ro_p, elem_ty, len);
                         return Ok(());
                     }
                 }
@@ -696,11 +677,7 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::ArrayRepeat { val, len: rlen } => {
                 if self.is_const_zero_expr(val, elem_ty) {
-                    let z = self.const_i64(0);
-                    for wi in 0..nwords {
-                        let idx = self.const_i64(wi as u64);
-                        self.emit(SsaInst::MemStoreU64 { ptr: dst_ptr, idx, val: z });
-                    }
+                    self.emit_zero_bytes(dst_ptr, self.buf_elem_bytes(elem_ty) * len as u64);
                     return Ok(());
                 }
                 let dst_slot = self.new_slot(SsaTy::Ptr);
@@ -733,13 +710,13 @@ impl<'a> FnBuilder<'a> {
                 Some(VarLoc::ArrayPtr(src_slot, _)) => {
                     let src_ptr = self.new_val();
                     self.emit(SsaInst::SlotLoad { dst: src_ptr, slot: src_slot, ty: SsaTy::Ptr });
-                    self.emit_copy_words(dst_ptr, src_ptr, nwords);
+                    self.emit_copy_array(dst_ptr, src_ptr, elem_ty, len);
                     Ok(())
                 }
                 None => {
                     if let Some((_, cexpr)) = self.checked.consts.get(vname).cloned() {
                         if let Some(ro_p) = self.try_lower_const_array_ptr(&cexpr, elem_ty, len) {
-                            self.emit_copy_words(dst_ptr, ro_p, nwords);
+                            self.emit_copy_array(dst_ptr, ro_p, elem_ty, len);
                             return Ok(());
                         }
                         return self.lower_array_into(&cexpr, elem_ty, len, dst_ptr);
@@ -755,7 +732,7 @@ impl<'a> FnBuilder<'a> {
                     let src_ptr = self.lower_buf_hdr_ptr(sptr, word_off);
                     let dp = self.new_val();
                     self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::Ptr });
-                    self.emit_copy_words(dp, src_ptr, nwords);
+                    self.emit_copy_array(dp, src_ptr, elem_ty, len);
                     Ok(())
                 } else {
                     Err("field expression is not a fixed-size array".to_string())
@@ -767,7 +744,7 @@ impl<'a> FnBuilder<'a> {
                 let (src_ptr, _) = self.lower_index_elem_ptr(base, index)?;
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::Ptr });
-                self.emit_copy_words(dp, src_ptr, nwords);
+                self.emit_copy_array(dp, src_ptr, elem_ty, len);
                 Ok(())
             }
             ExprKind::Call { callee, args, .. } => {
@@ -1300,7 +1277,7 @@ impl<'a> FnBuilder<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _))| n == field)
                     .ok_or_else(|| format!("unknown field `{sname}.{field}`"))?;
-                let word_off = struct_field_word_off_checked(self.checked, &sname, fi) as u64;
+                let word_off = struct_field_off(self.checked, &sname, fi);
                 let sptr = self.lower_struct_base_ptr(base, &sname)?;
                 let fty_c = fty.clone();
                 self.store_expr_into_mem(value, &fty_c, sptr, word_off)
@@ -1363,7 +1340,7 @@ impl<'a> FnBuilder<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _))| n == field)
                     .ok_or_else(|| format!("unknown field `{sname}.{field}`"))?;
-                let word_off = struct_field_word_off_checked(self.checked, &sname, fi) as u64;
+                let word_off = struct_field_off(self.checked, &sname, fi);
                 let sptr = self.lower_struct_base_ptr(base, &sname)?;
                 let cell = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: cell, slot: cell_slot, ty: SsaTy::Ptr });
@@ -1375,22 +1352,14 @@ impl<'a> FnBuilder<'a> {
                         let w1 = self.new_val();
                         self.emit(SsaInst::MemLoadU64 { dst: w0, ptr: cell, idx: c0 });
                         self.emit(SsaInst::MemLoadU64 { dst: w1, ptr: cell, idx: c1 });
-                        let i0 = self.const_i64(word_off);
-                        let i1 = self.const_i64(word_off + 1);
+                        let i0 = self.const_i64(word_off.word());
+                        let i1 = self.const_i64(word_off.word() + 1);
                         self.emit(SsaInst::MemStoreU64 { ptr: sptr, idx: i0, val: w0 });
                         self.emit(SsaInst::MemStoreU64 { ptr: sptr, idx: i1, val: w1 });
                     }
                     _ => {
                         let v = self.emit_load_cell_scalar(cell, sty);
-                        let idx = self.const_i64(word_off);
-                        match sty {
-                            SsaTy::F32 => {
-                                let i32_idx = self.const_i64(word_off * 2);
-                                self.emit(SsaInst::MemStoreF32 { ptr: sptr, idx: i32_idx, val: v });
-                            }
-                            SsaTy::F64 => self.emit(SsaInst::MemStoreF64 { ptr: sptr, idx, val: v }),
-                            _ => self.emit(SsaInst::MemStoreU64 { ptr: sptr, idx, val: v }),
-                        }
+                        self.emit_store_field(sptr, word_off, fty, v);
                     }
                 }
                 Ok(())
@@ -1788,7 +1757,7 @@ impl<'a> FnBuilder<'a> {
                             .enumerate()
                             .find(|(_, (n, _, _))| n == field)
                             .ok_or_else(|| format!("unknown field `{sname}.{field}`"))?;
-                        let word_off = struct_field_word_off_checked(self.checked, &sname, fi) as u64;
+                        let word_off = struct_field_off(self.checked, &sname, fi);
                         if matches!(
                             fty,
                             Ty::Buf(_)
@@ -1962,12 +1931,10 @@ impl<'a> FnBuilder<'a> {
                                 .enumerate()
                                 .find(|(_, (n, _, _))| n == field)
                                 .ok_or_else(|| format!("unknown field `{sname}.{field}`"))?;
-                            let word_off = struct_field_word_off_checked(self.checked, &sname, fi) as u64;
-                            let v_u64 = self.pack_field_to_u64(fty, v);
+                            let word_off = struct_field_off(self.checked, &sname, fi);
                             let ptr = self.new_val();
                             self.emit(SsaInst::SlotLoad { dst: ptr, slot: ptr_slot, ty: SsaTy::Ptr });
-                            let idx = self.const_i64(word_off);
-                            self.emit(SsaInst::MemStoreU64 { ptr, idx, val: v_u64 });
+                            self.emit_store_field(ptr, word_off, fty, v);
                         }
                         _ => return Err(format!("`{base}` is not a struct")),
                     },
@@ -2418,15 +2385,7 @@ impl<'a> FnBuilder<'a> {
                         let sret_ptr = self.new_val();
                         self.emit(SsaInst::SlotLoad { dst: sret_ptr, slot: sret_slot, ty: SsaTy::Ptr });
                         if let Some(sname) = sname_opt {
-                            if self.sret_is_c_layout && !struct_matches_c_layout(&self.checked.structs, &sname) {
-                                let nwords = struct_word_count_checked(self.checked, &sname);
-                                let tmp = self.new_val();
-                                self.emit(SsaInst::Alloca { dst: tmp, bytes: (nwords.max(1) * 8) as u32 });
-                                self.lower_struct_into(e, &sname, tmp)?;
-                                self.emit_pack_flint_struct_into_c(tmp, &sname, sret_ptr)?;
-                            } else {
-                                self.lower_struct_into(e, &sname, sret_ptr)?;
-                            }
+                            self.lower_struct_into(e, &sname, sret_ptr)?;
                             if let ExprKind::Var(vn) = &e.kind {
                                 self.mark_moved(vn);
                             }
@@ -2909,7 +2868,6 @@ impl<'a> FnBuilder<'a> {
                 moved_vars: BTreeSet::new(),
                 inout_bufs: BTreeSet::new(),
                 sret_slot: None,
-                sret_is_c_layout: false,
                 next_val: 0,
                 next_check_id: self.next_check_id,
                 vars: BTreeMap::new(),

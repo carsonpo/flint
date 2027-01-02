@@ -2,11 +2,11 @@
 
 pub mod ssa;
 pub use ssa::{
-    detect_natural_loops, lower_to_ssa, lower_to_ssa_for_module_prefix, lower_to_ssa_for_target,
+    buf_elem_bytes_checked, detect_natural_loops, field_layout, struct_layout, lower_to_ssa, lower_to_ssa_for_module_prefix, lower_to_ssa_for_target,
     lower_to_ssa_with_faults, lower_to_ssa_with_selected_tests_for_target,
     lower_to_ssa_with_tests, lower_to_ssa_with_tests_for_target, verify_ssa_program,
     AtomicOrdering, AtomicWidth, BlockId, CAbiArg, CAbiFnSig, CStructAbi, CpuFeatureKind,
-    EightbyteClass, FnOptReport, HttpServerSpec, InlineHint, LoopCodegenDiag, LoopLineCost,
+    EightbyteClass, FnOptReport, HttpServerSpec, InlineHint, Layout, LoopCodegenDiag, LoopLineCost,
     NaturalLoop, SlotId, SsaBinOp, SsaBlock, SsaFBinOp, SsaFCastKind, SsaFCmpOp, SsaFUnaryOp,
     SsaFaults, SsaFn, SsaImport, SsaInst, SsaLink, SsaLinkKind, SsaProgram, SsaTy, Terminator,
     ValId, VecKind,

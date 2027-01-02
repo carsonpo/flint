@@ -52,7 +52,6 @@ pub(super) struct FnBuilder<'a> {
     /// The slots of `inout` buffer parameters. Each one holds the address of the caller's header.
     pub(super) inout_bufs: BTreeSet<SlotId>,
     pub(super) sret_slot: Option<SretSlotInfo>, // (slot, struct_name, is_slice, enum_name, is_buf)
-    pub(super) sret_is_c_layout: bool,
     pub(super) next_val: u32,
     pub(super) next_check_id: u32,
     pub(super) vars: BTreeMap<String, VarLoc>,
@@ -170,7 +169,7 @@ impl<'a> FnBuilder<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _))| n == field)
                     .ok_or_else(|| format!("unknown field `{outer_name}.{field}`"))?;
-                let word_off = struct_field_word_off_checked(self.checked, &outer_name, fi) as u64;
+                let word_off = struct_field_off(self.checked, &outer_name, fi);
                 let outer_ptr = self.lower_struct_base_ptr(outer, &outer_name)?;
                 Ok(self.lower_buf_hdr_ptr(outer_ptr, word_off))
             }
@@ -226,7 +225,7 @@ impl<'a> FnBuilder<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _))| n == field)
                     .ok_or_else(|| format!("unknown field `{outer_name}.{field}`"))?;
-                let word_off = struct_field_word_off_checked(self.checked, &outer_name, fi) as u64;
+                let word_off = struct_field_off(self.checked, &outer_name, fi);
                 let outer_ptr = self.lower_struct_base_ptr(outer, &outer_name)?;
                 Ok(self.lower_buf_hdr_ptr(outer_ptr, word_off))
             }
@@ -267,14 +266,14 @@ impl<'a> FnBuilder<'a> {
             Ty::Slice(inner) => (**inner).clone(),
             _ => return None,
         };
-        let word_off = struct_field_word_off_checked(self.checked, &st_name, fi) as u64;
+        let word_off = struct_field_off(self.checked, &st_name, fi);
         let sptr = self.lower_struct_base_ptr(base, &st_name).ok()?;
-        Some((sptr, word_off, elem_ty))
+        Some((sptr, word_off.word(), elem_ty))
     }
 
     /// Resolve a struct-field fixed-size array (`s.arr`, `s.nested.arr`, `buf[i].arr`, `f().arr`)
     /// to `(struct_ptr, word_off, elem_ty, arr_len)`.
-    pub(super) fn lower_array_field_loc(&mut self, expr: &Expr) -> Option<(ValId, u64, Ty, usize)> {
+    pub(super) fn lower_array_field_loc(&mut self, expr: &Expr) -> Option<(ValId, MemOff, Ty, usize)> {
         let ExprKind::Field { base, field } = &expr.kind else {
             return None;
         };
@@ -286,7 +285,7 @@ impl<'a> FnBuilder<'a> {
         let Ty::Array(inner, len) = fty else {
             return None;
         };
-        let word_off = struct_field_word_off_checked(self.checked, &st_name, fi) as u64;
+        let word_off = struct_field_off(self.checked, &st_name, fi);
         let sptr = self.lower_struct_base_ptr(base, &st_name).ok()?;
         Some((sptr, word_off, (**inner).clone(), *len))
     }
@@ -417,20 +416,17 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Pop an aggregate (`Struct` or `Enum`) element of `esz` bytes from `hdr` into a fresh stack `Alloca(esz)`.
-    pub(super) fn lower_buf_pop_agg(&mut self, hdr: ValId, esz: u64) -> Result<ValId, String> {
+    pub(super) fn lower_buf_pop_agg(&mut self, hdr: ValId, elem_ty: &Ty) -> Result<ValId, String> {
+        let esz = self.buf_elem_bytes(elem_ty);
         let hdr_slot = self.new_slot(SsaTy::I64);
         self.emit(SsaInst::SlotStore { slot: hdr_slot, val: hdr });
         let dst = self.new_val();
-        self.emit(SsaInst::Alloca { dst, bytes: (esz as u32).max(16) });
+        self.emit(SsaInst::Alloca { dst, bytes: (esz as u32).next_multiple_of(8).max(16) });
         let dst_slot = self.new_slot(SsaTy::Ptr);
         self.emit(SsaInst::SlotStore { slot: dst_slot, val: dst });
         let c0 = self.const_i64(0);
         let c1 = self.const_i64(1);
-        let nwords = (esz / 8).max(1);
-        for w in 0..nwords {
-            let wi = self.const_i64(w);
-            self.emit(SsaInst::MemStoreU64 { ptr: dst, idx: wi, val: c0 });
-        }
+        self.emit_zero_bytes(dst, esz);
         let l0 = self.new_val();
         self.emit(SsaInst::MemLoadU64 { dst: l0, ptr: hdr, idx: c1 });
         let has = self.new_val();
@@ -461,12 +457,7 @@ impl<'a> FnBuilder<'a> {
         self.emit(SsaInst::BinOp { dst: bo, op: SsaBinOp::Mul, lhs: nl, rhs: cs });
         let src_p = self.new_val();
         self.emit(SsaInst::BinOp { dst: src_p, op: SsaBinOp::Add, lhs: dp, rhs: bo });
-        for w in 0..nwords {
-            let wi = self.const_i64(w);
-            let wv = self.new_val();
-            self.emit(SsaInst::MemLoadU64 { dst: wv, ptr: src_p, idx: wi });
-            self.emit(SsaInst::MemStoreU64 { ptr: d2, idx: wi, val: wv });
-        }
+        self.emit_copy_value(d2, src_p, elem_ty);
         self.terminate(Terminator::Jump { target: done_bb, args: Vec::new() });
         self.cur_bb = done_bb;
         let out = self.new_val();
@@ -684,7 +675,7 @@ impl<'a> FnBuilder<'a> {
     pub(super) fn emit_typed_load(&mut self, elem_ty: &Ty, ptr: ValId, idx: ValId) -> ValId {
         let dst = self.new_val();
         match elem_ty {
-            Ty::U8 => {
+            Ty::U8 | Ty::Bool => {
                 self.emit(SsaInst::MemLoadU8 { dst, ptr, idx });
                 dst
             }
@@ -725,7 +716,7 @@ impl<'a> FnBuilder<'a> {
 
     pub(super) fn emit_typed_store(&mut self, elem_ty: &Ty, ptr: ValId, idx: ValId, val: ValId) {
         match elem_ty {
-            Ty::U8 | Ty::I8 => self.emit(SsaInst::MemStoreU8 { ptr, idx, val }),
+            Ty::U8 | Ty::I8 | Ty::Bool => self.emit(SsaInst::MemStoreU8 { ptr, idx, val }),
             Ty::U16 | Ty::I16 => self.emit(SsaInst::MemStoreU16 { ptr, idx, val }),
             Ty::U32 | Ty::I32 | Ty::RefinedUsize { .. } => self.emit(SsaInst::MemStoreU32 { ptr, idx, val }),
             Ty::F32 => self.emit(SsaInst::MemStoreF32 { ptr, idx, val }),
@@ -785,9 +776,9 @@ impl<'a> FnBuilder<'a> {
                 let Ty::Buf(elem_ty) = fty else {
                     return Err(format!("field `{st_name}.{field}` is not a `Buf<T>`"));
                 };
-                let word_off = struct_field_word_off_checked(self.checked, &st_name, fi) as u64;
+                let word_off = struct_field_off(self.checked, &st_name, fi);
                 let sptr = self.lower_struct_base_ptr(base, &st_name)?;
-                Ok((sptr, word_off, (**elem_ty).clone()))
+                Ok((sptr, word_off.word(), (**elem_ty).clone()))
             }
             ExprKind::Index { base, index } => {
                 let (ep, ety) = self.lower_index_elem_ptr(base, index)?;
@@ -810,11 +801,12 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    pub(super) fn lower_buf_hdr_ptr(&mut self, base_ptr: ValId, base_word: u64) -> ValId {
-        if base_word == 0 {
+    pub(super) fn lower_buf_hdr_ptr(&mut self, base_ptr: ValId, off: impl Into<MemOff>) -> ValId {
+        let off = off.into().bytes;
+        if off == 0 {
             base_ptr
         } else {
-            let off_bytes = self.const_i64(base_word * 8);
+            let off_bytes = self.const_i64(off);
             let p = self.new_val();
             self.emit(SsaInst::BinOp {
                 dst: p,
@@ -1001,7 +993,7 @@ impl<'a> FnBuilder<'a> {
                 if matches!(elem_ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Buf(_) | Ty::I128 | Ty::U128) {
                     let esz = self.buf_elem_bytes(elem_ty);
                     let tmp = self.new_val();
-                    self.emit(SsaInst::Alloca { dst: tmp, bytes: (esz as u32).max(8) });
+                    self.emit(SsaInst::Alloca { dst: tmp, bytes: (esz as u32).next_multiple_of(8).max(8) });
                     let tmp_slot = self.new_slot(SsaTy::Ptr);
                     self.emit(SsaInst::SlotStore { slot: tmp_slot, val: tmp });
                     self.store_expr_into_mem(&args[0].expr, elem_ty, tmp, 0)?;
@@ -1024,8 +1016,7 @@ impl<'a> FnBuilder<'a> {
                     self.emit(SsaInst::MemLoadU64 { dst: l2, ptr: h2, idx: c1 });
                     self.emit(SsaInst::SlotLoad { dst: src_p, slot: tmp_slot, ty: SsaTy::Ptr });
                     let dst_p = self.emit_elem_ptr(dp, l2, elem_ty);
-                    let nwords = (esz / 8) as usize;
-                    self.emit_copy_words(dst_p, src_p, nwords);
+                    self.emit_copy_value(dst_p, src_p, elem_ty);
                     let l3 = self.new_val();
                     self.emit(SsaInst::BinOp { dst: l3, op: SsaBinOp::Add, lhs: l2, rhs: c1 });
                     self.emit(SsaInst::MemStoreU64 { ptr: h2, idx: c1, val: l3 });
@@ -1145,7 +1136,7 @@ impl<'a> FnBuilder<'a> {
                 let esz = self.buf_elem_bytes(elem_ty);
                 if matches!(elem_ty, Ty::Struct(_) | Ty::Enum(_) | Ty::I128 | Ty::U128) {
                     let tmp = self.new_val();
-                    self.emit(SsaInst::Alloca { dst: tmp, bytes: (esz as u32).max(16) });
+                    self.emit(SsaInst::Alloca { dst: tmp, bytes: (esz as u32).next_multiple_of(8).max(16) });
                     let tmp_slot = self.new_slot(SsaTy::Ptr);
                     self.emit(SsaInst::SlotStore { slot: tmp_slot, val: tmp });
                     self.store_expr_into_mem(&args[0].expr, elem_ty, tmp, 0)?;
@@ -1181,13 +1172,7 @@ impl<'a> FnBuilder<'a> {
                     self.emit(SsaInst::SlotLoad { dst: iv2, slot: iv_slot, ty: SsaTy::I64 });
                     self.emit(SsaInst::SlotLoad { dst: src_p, slot: tmp_slot, ty: SsaTy::Ptr });
                     let dst_p = self.emit_elem_ptr(dp, iv2, elem_ty);
-                    let nwords = esz / 8;
-                    for w in 0..nwords {
-                        let wi = self.const_i64(w);
-                        let wv = self.new_val();
-                        self.emit(SsaInst::MemLoadU64 { dst: wv, ptr: src_p, idx: wi });
-                        self.emit(SsaInst::MemStoreU64 { ptr: dst_p, idx: wi, val: wv });
-                    }
+                    self.emit_copy_value(dst_p, src_p, elem_ty);
                     let nxt = self.new_val();
                     self.emit(SsaInst::BinOp { dst: nxt, op: SsaBinOp::Add, lhs: iv2, rhs: c1 });
                     self.emit(SsaInst::SlotStore { slot: iv_slot, val: nxt });
@@ -1286,7 +1271,7 @@ impl<'a> FnBuilder<'a> {
                     let nlen_slot = self.new_slot(SsaTy::I64);
                     self.emit(SsaInst::SlotStore { slot: nlen_slot, val: nlen });
                     let tmp = self.new_val();
-                    self.emit(SsaInst::Alloca { dst: tmp, bytes: (esz as u32).max(16) });
+                    self.emit(SsaInst::Alloca { dst: tmp, bytes: (esz as u32).next_multiple_of(8).max(16) });
                     let tmp_slot = self.new_slot(SsaTy::Ptr);
                     self.emit(SsaInst::SlotStore { slot: tmp_slot, val: tmp });
                     self.store_expr_into_mem(&args[1].expr, elem_ty, tmp, 0)?;
@@ -1325,13 +1310,7 @@ impl<'a> FnBuilder<'a> {
                     self.emit(SsaInst::SlotLoad { dst: iv2, slot: iv_slot, ty: SsaTy::I64 });
                     self.emit(SsaInst::SlotLoad { dst: src_p, slot: tmp_slot, ty: SsaTy::Ptr });
                     let dst_p = self.emit_elem_ptr(dp, iv2, elem_ty);
-                    let nwords = esz / 8;
-                    for w in 0..nwords {
-                        let wi = self.const_i64(w);
-                        let wv = self.new_val();
-                        self.emit(SsaInst::MemLoadU64 { dst: wv, ptr: src_p, idx: wi });
-                        self.emit(SsaInst::MemStoreU64 { ptr: dst_p, idx: wi, val: wv });
-                    }
+                    self.emit_copy_value(dst_p, src_p, elem_ty);
                     let nxt = self.new_val();
                     self.emit(SsaInst::BinOp { dst: nxt, op: SsaBinOp::Add, lhs: iv2, rhs: c1 });
                     self.emit(SsaInst::SlotStore { slot: iv_slot, val: nxt });
@@ -1834,10 +1813,7 @@ impl<'a> FnBuilder<'a> {
                 Some(())
             }
             Ty::Bool => {
-                // `emit_typed_load` loads `bool` with `MemLoadU64` (8-byte element stride).
-                let b = self.eval_const_bool_lit(expr)?;
-                let v: u64 = if b { 1 } else { 0 };
-                out.extend_from_slice(&v.to_le_bytes());
+                out.push(self.eval_const_bool_lit(expr)? as u8);
                 Some(())
             }
             Ty::F32 => {

@@ -7,7 +7,6 @@ use super::*;
 pub(super) struct CLeafField {
     pub(super) ty: Ty,
     pub(super) c_byte_off: u32,
-    pub(super) flint_word_off: usize,
 }
 
 pub(super) fn c_prim_size_align(ty: &Ty) -> Option<(u32, u32)> {
@@ -32,8 +31,7 @@ fn align_up_u32(v: u32, align: u32) -> u32 {
     (v + a - 1) & !(a - 1)
 }
 
-/// Flatten a Flint struct recursively into C-layout leaf fields with exact C byte offsets
-/// and Flint internal 8-byte word offsets, returning `(leaves, total_c_size, c_align)`.
+/// Flatten a Flint struct recursively into leaf fields with their byte offsets, returning `(leaves, total_c_size, c_align)`.
 pub(super) fn flatten_c_struct_fields(
     structs: &BTreeMap<String, flint_check::StructInfo>,
     sname: &str,
@@ -44,15 +42,13 @@ pub(super) fn flatten_c_struct_fields(
     let mut leaves = Vec::new();
     let mut c_off = 0u32;
     let mut c_align = 1u32;
-    for (fi, (fname, fty, _)) in sinfo.fields.iter().enumerate() {
-        let base_word = struct_field_word_off(structs, sname, fi);
+    for (fname, fty, _) in &sinfo.fields {
         match fty {
             Ty::Struct(inner) => {
                 let (inner_leaves, inner_sz, inner_al) = flatten_c_struct_fields(structs, inner)?;
                 c_off = align_up_u32(c_off, inner_al);
                 for mut lf in inner_leaves {
                     lf.c_byte_off += c_off;
-                    lf.flint_word_off += base_word;
                     leaves.push(lf);
                 }
                 c_off += inner_sz;
@@ -68,7 +64,6 @@ pub(super) fn flatten_c_struct_fields(
                 leaves.push(CLeafField {
                     ty: other.clone(),
                     c_byte_off: c_off,
-                    flint_word_off: base_word,
                 });
                 c_off += sz;
                 c_align = c_align.max(al);
@@ -176,168 +171,27 @@ pub(super) fn ty_to_c_abi_arg(
     }
 }
 
-pub(super) fn struct_matches_c_layout(
-    structs: &BTreeMap<String, flint_check::StructInfo>,
-    sname: &str,
-) -> bool {
-    let Ok((leaves, c_size, _)) = flatten_c_struct_fields(structs, sname) else {
-        return false;
-    };
-    let nwords = struct_word_count(structs, sname);
-    if c_size != (nwords as u32) * 8 {
-        return false;
-    }
-    leaves.iter().all(|lf| {
-        let sz = c_prim_size_align(&lf.ty).map(|(s, _)| s).unwrap_or(0);
-        sz == 8 && lf.c_byte_off == (lf.flint_word_off as u32) * 8
-    })
-}
-
 pub(super) enum CCallTarget {
     Direct(String),
     Indirect(ValId),
 }
 
 impl<'a> FnBuilder<'a> {
-    /// Allocate a fresh C-layout stack buffer (`align_up(c_size, 8).max(16)` bytes) and pack
-    /// all leaf fields from a Flint-layout struct pointer (`flint_ptr`) into exact C offsets.
-    pub(super) fn emit_pack_flint_struct_to_c(
-        &mut self,
-        flint_ptr: ValId,
-        sname: &str,
-    ) -> Result<ValId, String> {
-        let (_, c_size, _) = flatten_c_struct_fields(&self.checked.structs, sname)?;
-        let alloc_bytes = align_up_u32(c_size, 8).max(16);
-        let c_buf = self.new_val();
-        self.emit(SsaInst::Alloca { dst: c_buf, bytes: alloc_bytes });
-        self.emit_pack_flint_struct_into_c(flint_ptr, sname, c_buf)?;
-        Ok(c_buf)
-    }
-
-    /// Pack all leaf fields from `flint_ptr` into an existing C-layout buffer `c_buf`.
-    pub(super) fn emit_pack_flint_struct_into_c(
-        &mut self,
-        flint_ptr: ValId,
-        sname: &str,
-        c_buf: ValId,
-    ) -> Result<(), String> {
+    /// Gives a copy of a struct for a C call, in `align_up(c_size, 8).max(16)` bytes. A Flint struct
+    /// has the C layout, but a call can read full registers from memory: the copy has the space for
+    /// that, and the bytes that are not in a field are zero.
+    fn emit_struct_copy_for_c(&mut self, src: ValId, sname: &str) -> Result<ValId, String> {
         let (leaves, c_size, _) = flatten_c_struct_fields(&self.checked.structs, sname)?;
-        let alloc_bytes = align_up_u32(c_size, 8).max(16);
-
-        // Fast path: 100% identical 8-byte-per-field layout (e.g. CGPoint, CGSize, CGRect)
-        if struct_matches_c_layout(&self.checked.structs, sname) {
-            let nwords = struct_word_count(&self.checked.structs, sname);
-            for wi in 0..nwords {
-                let idx = self.const_i64(wi as u64);
-                let w = self.new_val();
-                self.emit(SsaInst::MemLoadU64 { dst: w, ptr: flint_ptr, idx });
-                self.emit(SsaInst::MemStoreU64 { ptr: c_buf, idx, val: w });
-            }
-            return Ok(());
+        let bytes = align_up_u32(c_size, 8).max(16);
+        let dst = self.new_val();
+        self.emit(SsaInst::Alloca { dst, bytes });
+        let used: u32 =
+            leaves.iter().filter_map(|l| c_prim_size_align(&l.ty)).map(|(size, _)| size).sum();
+        if used < bytes {
+            self.emit_zero_bytes(dst, bytes as u64);
         }
-
-        // Zero-initialize all 8-byte words so padding bytes are deterministic zero.
-        let z = self.const_i64(0);
-        for wi in 0..(alloc_bytes / 8) {
-            let idx = self.const_i64(wi as u64);
-            self.emit(SsaInst::MemStoreU64 { ptr: c_buf, idx, val: z });
-        }
-
-        for lf in &leaves {
-            let widx = self.const_i64(lf.flint_word_off as u64);
-            let raw = self.new_val();
-            self.emit(SsaInst::MemLoadU64 { dst: raw, ptr: flint_ptr, idx: widx });
-            match lf.ty {
-                Ty::Bool | Ty::I8 | Ty::U8 => {
-                    let off = self.const_i64(lf.c_byte_off as u64);
-                    self.emit(SsaInst::MemStoreU8 { ptr: c_buf, idx: off, val: raw });
-                }
-                Ty::I16 | Ty::U16 => {
-                    let idx = self.const_i64((lf.c_byte_off / 2) as u64);
-                    self.emit(SsaInst::MemStoreU16 { ptr: c_buf, idx, val: raw });
-                }
-                Ty::I32 | Ty::U32 | Ty::F32 => {
-                    // For F32, Flint stores IEEE-754 bits in the low 32 bits of the u64 word!
-                    let idx = self.const_i64((lf.c_byte_off / 4) as u64);
-                    self.emit(SsaInst::MemStoreU32 { ptr: c_buf, idx, val: raw });
-                }
-                _ => {
-                    let idx = self.const_i64((lf.c_byte_off / 8) as u64);
-                    self.emit(SsaInst::MemStoreU64 { ptr: c_buf, idx, val: raw });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Unpack a C-layout struct buffer (`c_buf`) into a Flint-layout struct buffer (`flint_ptr`).
-    pub(super) fn emit_unpack_c_struct_to_flint(
-        &mut self,
-        c_buf: ValId,
-        sname: &str,
-        flint_ptr: ValId,
-    ) -> Result<(), String> {
-        let (leaves, _, _) = flatten_c_struct_fields(&self.checked.structs, sname)?;
-        if struct_matches_c_layout(&self.checked.structs, sname) {
-            let nwords = struct_word_count(&self.checked.structs, sname);
-            for wi in 0..nwords {
-                let idx = self.const_i64(wi as u64);
-                let w = self.new_val();
-                self.emit(SsaInst::MemLoadU64 { dst: w, ptr: c_buf, idx });
-                self.emit(SsaInst::MemStoreU64 { ptr: flint_ptr, idx, val: w });
-            }
-            return Ok(());
-        }
-
-        for lf in &leaves {
-            let val_u64 = match lf.ty {
-                Ty::Bool | Ty::U8 => {
-                    let off = self.const_i64(lf.c_byte_off as u64);
-                    let v = self.new_val();
-                    self.emit(SsaInst::MemLoadU8 { dst: v, ptr: c_buf, idx: off });
-                    v
-                }
-                Ty::I8 => {
-                    let off = self.const_i64(lf.c_byte_off as u64);
-                    let v = self.new_val();
-                    self.emit(SsaInst::MemLoadU8 { dst: v, ptr: c_buf, idx: off });
-                    self.emit_int_norm(v, &Ty::I8)
-                }
-                Ty::U16 => {
-                    let idx = self.const_i64((lf.c_byte_off / 2) as u64);
-                    let v = self.new_val();
-                    self.emit(SsaInst::MemLoadU16 { dst: v, ptr: c_buf, idx });
-                    v
-                }
-                Ty::I16 => {
-                    let idx = self.const_i64((lf.c_byte_off / 2) as u64);
-                    let v = self.new_val();
-                    self.emit(SsaInst::MemLoadU16 { dst: v, ptr: c_buf, idx });
-                    self.emit_int_norm(v, &Ty::I16)
-                }
-                Ty::U32 | Ty::F32 => {
-                    let idx = self.const_i64((lf.c_byte_off / 4) as u64);
-                    let v = self.new_val();
-                    self.emit(SsaInst::MemLoadU32 { dst: v, ptr: c_buf, idx });
-                    v
-                }
-                Ty::I32 => {
-                    let idx = self.const_i64((lf.c_byte_off / 4) as u64);
-                    let v = self.new_val();
-                    self.emit(SsaInst::MemLoadU32 { dst: v, ptr: c_buf, idx });
-                    self.emit_int_norm(v, &Ty::I32)
-                }
-                _ => {
-                    let idx = self.const_i64((lf.c_byte_off / 8) as u64);
-                    let v = self.new_val();
-                    self.emit(SsaInst::MemLoadU64 { dst: v, ptr: c_buf, idx });
-                    v
-                }
-            };
-            let widx = self.const_i64(lf.flint_word_off as u64);
-            self.emit(SsaInst::MemStoreU64 { ptr: flint_ptr, idx: widx, val: val_u64 });
-        }
-        Ok(())
+        self.emit_copy_struct(dst, src, sname);
+        Ok(dst)
     }
 
     /// Lower a direct (`CallC`) or indirect (`CallIndirectC`) C-ABI call with full struct-by-value
@@ -362,7 +216,7 @@ impl<'a> FnBuilder<'a> {
             let pty = param_tys.get(ai).cloned().unwrap_or(Ty::U64);
             match &pty {
                 Ty::Struct(sname) => {
-                    // Lower struct argument into a Flint struct ptr, then pack to a fresh C-layout buffer.
+                    // The callee gets a copy.
                     let flint_ptr = match &a.expr.kind {
                         ExprKind::Var(vn) => match self.vars.get(vn).cloned() {
                             Some(VarLoc::StructPtr(_, slot)) => {
@@ -371,7 +225,7 @@ impl<'a> FnBuilder<'a> {
                                 p
                             }
                             _ => {
-                                let nwords = struct_word_count(&self.checked.structs, sname);
+                                let nwords = struct_word_count_checked(self.checked, sname);
                                 let tmp = self.new_val();
                                 self.emit(SsaInst::Alloca {
                                     dst: tmp,
@@ -382,7 +236,7 @@ impl<'a> FnBuilder<'a> {
                             }
                         },
                         _ => {
-                            let nwords = struct_word_count(&self.checked.structs, sname);
+                            let nwords = struct_word_count_checked(self.checked, sname);
                             let tmp = self.new_val();
                             self.emit(SsaInst::Alloca {
                                 dst: tmp,
@@ -392,7 +246,7 @@ impl<'a> FnBuilder<'a> {
                             tmp
                         }
                     };
-                    let c_buf = self.emit_pack_flint_struct_to_c(flint_ptr, sname)?;
+                    let c_buf = self.emit_struct_copy_for_c(flint_ptr, sname)?;
                     let abi = compute_c_struct_abi(&self.checked.structs, sname)?;
                     arg_vals.push(c_buf);
                     arg_abis.push(CAbiArg::Struct(abi));
@@ -417,8 +271,8 @@ impl<'a> FnBuilder<'a> {
         let ret_abi = ty_to_c_abi_arg(&self.checked.structs, ret_ty)?;
         let (dst, ret_ptr, unpack_info) = match (ret_ty, &ret_abi) {
             (Ty::Struct(sname), CAbiArg::Struct(sabi)) => {
-                let direct_match = struct_matches_c_layout(&self.checked.structs, sname);
-                if direct_match {
+                // The result can come in registers, which are written to memory as full words.
+                if sabi.c_size.is_multiple_of(8) {
                     if let Some(fp) = sret_flint_ptr {
                         (None, Some(fp), None)
                     } else {
@@ -467,7 +321,7 @@ impl<'a> FnBuilder<'a> {
         }
 
         if let Some((c_ret, sname, fp)) = unpack_info {
-            self.emit_unpack_c_struct_to_flint(c_ret, &sname, fp)?;
+            self.emit_copy_struct(fp, c_ret, &sname);
         }
 
         if let Some(d) = dst {

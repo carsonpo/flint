@@ -5,39 +5,6 @@ use flint_check::{CheckedProgram, StructInfo, Ty};
 use flint_syntax::{Item, ParamMode, Program};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn field_word_count(structs: &BTreeMap<String, StructInfo>, ty: &Ty) -> usize {
-    match ty {
-        Ty::Buf(_) => 3,
-        Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::Enum(_) => 2,
-        Ty::Struct(inner) => struct_word_count(structs, inner),
-        Ty::Array(inner, len) => {
-            let eb = match inner.as_ref() {
-                Ty::U8 | Ty::I8 => 1,
-                Ty::U16 | Ty::I16 => 2,
-                Ty::U32 | Ty::I32 | Ty::F32 | Ty::RefinedUsize { .. } => 4,
-                Ty::Struct(sn) => struct_word_count(structs, sn) * 8,
-                Ty::Buf(_) => 24,
-                Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::I128 | Ty::U128 => 16,
-                _ => 8,
-            };
-            ((*len) * eb).div_ceil(8).max(1)
-        }
-        _ => 1,
-    }
-}
-
-fn struct_word_count(structs: &BTreeMap<String, StructInfo>, sname: &str) -> usize {
-    let Some(sinfo) = structs.get(sname) else {
-        return 1;
-    };
-    sinfo
-        .fields
-        .iter()
-        .map(|(_, ty, _)| field_word_count(structs, ty))
-        .sum::<usize>()
-        .max(1)
-}
-
 fn struct_contains_buf(structs: &BTreeMap<String, StructInfo>, sname: &str) -> bool {
     let Some(sinfo) = structs.get(sname) else {
         return false;
@@ -74,7 +41,7 @@ fn collect_referenced_structs(
     }
 }
 
-fn slice_c_elem_ty(elem: &Ty) -> &'static str {
+fn slice_c_elem_ty(elem: &Ty) -> &str {
     match elem {
         Ty::I8 => "int8_t",
         Ty::U8 => "uint8_t",
@@ -87,6 +54,7 @@ fn slice_c_elem_ty(elem: &Ty) -> &'static str {
         Ty::F32 => "float",
         Ty::F64 | Ty::FloatLit => "double",
         Ty::Bool => "uint8_t",
+        Ty::Struct(sname) => sname,
         _ => "uint64_t",
     }
 }
@@ -129,6 +97,34 @@ fn scalar_c_ty(ty: &Ty) -> &'static str {
         Ty::F64 | Ty::FloatLit => "double",
         Ty::RawArray => "void*",
         _ => "uint64_t",
+    }
+}
+
+/// Declares a struct field. A Flint struct has the C layout, so that each field has its own type.
+fn c_member(checked: &CheckedProgram, name: &str, ty: &Ty) -> String {
+    match ty {
+        Ty::Struct(inner) => format!("{inner} {name};"),
+        Ty::SliceU8 | Ty::Str => format!("const uint8_t* {name}_ptr; size_t {name}_len;"),
+        Ty::Slice(inner) => {
+            format!("const {}* {name}_ptr; size_t {name}_len;", slice_c_elem_ty(inner))
+        }
+        Ty::Enum(_) => match flint_ir::field_layout(checked, ty).size / 8 {
+            2 => format!("uint64_t {name}_tag; uint64_t {name}_payload;"),
+            words => format!("uint64_t {name}_tag; uint64_t {name}_payload[{}];", words - 1),
+        },
+        Ty::I128 | Ty::U128 => format!("uint64_t {name}[2];"),
+        Ty::Array(elem, len) => match elem.as_ref() {
+            Ty::Struct(_) | Ty::Array(_, _) => c_member(checked, &format!("{name}[{len}]"), elem),
+            e if flint_ir::buf_elem_bytes_checked(checked, e) <= 8 => {
+                format!("{} {name}[{len}];", slice_c_elem_ty(e))
+            }
+            e => {
+                let words = flint_ir::buf_elem_bytes_checked(checked, e) / 8;
+                format!("uint64_t {name}[{len}][{words}];")
+            }
+        },
+        Ty::RefinedUsize { .. } | Ty::Usize => format!("uint64_t {name};"),
+        other => format!("{} {name};", scalar_c_ty(other)),
     }
 }
 
@@ -195,69 +191,24 @@ pub fn generate_c_header(prog: &Program, checked: &CheckedProgram, unit_name: &s
         let Some(sinfo) = checked.structs.get(sname) else {
             continue;
         };
-        let words = struct_word_count(&checked.structs, sname);
+        let layout = flint_ir::struct_layout(checked, sname);
         if sinfo.is_linear || struct_contains_buf(&checked.structs, sname) {
             out.push_str(&format!(
                 "/* Opaque linear handle ({} bytes); destroy via the matching Flint free function. */\n",
-                words * 8
+                layout.size
             ));
             out.push_str(&format!(
-                "typedef struct {sname} {{\n  uint64_t _opaque[{words}];\n}} {sname};\n\n"
+                "typedef struct {sname} {{\n  uint{}_t _opaque[{}];\n}} {sname};\n\n",
+                layout.align * 8,
+                layout.size / layout.align
             ));
         } else {
             out.push_str(&format!("typedef struct {sname} {{\n"));
             for (fname, fty, _) in &sinfo.fields {
-                match fty {
-                    Ty::Struct(inner) => {
-                        out.push_str(&format!("  {inner} {fname};\n"));
-                    }
-                    Ty::SliceU8 | Ty::Str => {
-                        out.push_str(&format!("  const uint8_t* {fname}_ptr;\n  size_t {fname}_len;\n"));
-                    }
-                    Ty::Slice(inner) => {
-                        let ct = slice_c_elem_ty(inner);
-                        out.push_str(&format!("  const {ct}* {fname}_ptr;\n  size_t {fname}_len;\n"));
-                    }
-                    Ty::Enum(_) => {
-                        out.push_str(&format!("  uint64_t {fname}_tag;\n  uint64_t {fname}_payload;\n"));
-                    }
-                    Ty::I64 | Ty::Isize => {
-                        out.push_str(&format!("  int64_t {fname};\n"));
-                    }
-                    Ty::I8 => {
-                        out.push_str(&format!("  int64_t {fname}; /* i8 sign-extended in 64-bit slot */\n"));
-                    }
-                    Ty::I16 => {
-                        out.push_str(&format!("  int64_t {fname}; /* i16 sign-extended in 64-bit slot */\n"));
-                    }
-                    Ty::I32 => {
-                        out.push_str(&format!("  int64_t {fname}; /* i32 sign-extended in 64-bit slot */\n"));
-                    }
-                    Ty::U16 => {
-                        out.push_str(&format!("  uint64_t {fname}; /* u16 stored in 64-bit slot */\n"));
-                    }
-                    Ty::F64 | Ty::FloatLit => {
-                        out.push_str(&format!("  double {fname};\n"));
-                    }
-                    Ty::F32 => {
-                        out.push_str(&format!("  float {fname};\n  uint32_t _pad_{fname};\n"));
-                    }
-                    Ty::U64 | Ty::Usize => {
-                        out.push_str(&format!("  uint64_t {fname};\n"));
-                    }
-                    Ty::U32 | Ty::RefinedUsize { .. } => {
-                        out.push_str(&format!("  uint64_t {fname}; /* u32 stored in 64-bit slot */\n"));
-                    }
-                    Ty::U8 => {
-                        out.push_str(&format!("  uint64_t {fname}; /* u8 stored in 64-bit slot */\n"));
-                    }
-                    Ty::Bool => {
-                        out.push_str(&format!("  uint64_t {fname}; /* bool stored in 64-bit slot */\n"));
-                    }
-                    _ => {
-                        out.push_str(&format!("  uint64_t {fname};\n"));
-                    }
-                }
+                out.push_str(&format!("  {}\n", c_member(checked, fname, fty)));
+            }
+            if sinfo.fields.is_empty() {
+                out.push_str("  uint8_t _empty;\n");
             }
             out.push_str(&format!("}} {sname};\n\n"));
         }

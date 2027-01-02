@@ -12,39 +12,6 @@ use flint_check::{CheckedProgram, StructInfo, Ty};
 use flint_syntax::{Item, ParamMode, Program};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn field_word_count(structs: &BTreeMap<String, StructInfo>, ty: &Ty) -> usize {
-    match ty {
-        Ty::Buf(_) => 3,
-        Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::Enum(_) => 2,
-        Ty::Struct(inner) => struct_word_count(structs, inner),
-        Ty::Array(inner, len) => {
-            let eb = match inner.as_ref() {
-                Ty::U8 | Ty::I8 => 1,
-                Ty::U16 | Ty::I16 => 2,
-                Ty::U32 | Ty::I32 | Ty::F32 | Ty::RefinedUsize { .. } => 4,
-                Ty::Struct(sn) => struct_word_count(structs, sn) * 8,
-                Ty::Buf(_) => 24,
-                Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::I128 | Ty::U128 => 16,
-                _ => 8,
-            };
-            ((*len) * eb).div_ceil(8).max(1)
-        }
-        _ => 1,
-    }
-}
-
-fn struct_word_count(structs: &BTreeMap<String, StructInfo>, sname: &str) -> usize {
-    let Some(sinfo) = structs.get(sname) else {
-        return 1;
-    };
-    sinfo
-        .fields
-        .iter()
-        .map(|(_, ty, _)| field_word_count(structs, ty))
-        .sum::<usize>()
-        .max(1)
-}
-
 fn struct_contains_buf(structs: &BTreeMap<String, StructInfo>, sname: &str) -> bool {
     let Some(sinfo) = structs.get(sname) else {
         return false;
@@ -99,6 +66,27 @@ fn escape_py_ident(name: &str) -> String {
         format!("{name}_")
     } else {
         name.to_string()
+    }
+}
+
+/// The Python type of a struct field that is an array.
+const PY_ARRAY: &str = "Sequence[Any]";
+
+/// The `ctypes` type of a struct field. A Flint struct has the C layout.
+fn field_ctypes(checked: &CheckedProgram, ty: &Ty) -> String {
+    match ty {
+        Ty::Struct(inner) => inner.clone(),
+        Ty::RefinedUsize { .. } => "ctypes.c_uint64".to_string(),
+        Ty::I128 | Ty::U128 => "ctypes.c_uint64 * 2".to_string(),
+        Ty::Array(elem, len) => match elem.as_ref() {
+            Ty::RefinedUsize { .. } => format!("ctypes.c_uint32 * {len}"),
+            Ty::Struct(_) | Ty::Array(_, _) => format!("({}) * {len}", field_ctypes(checked, elem)),
+            e => match flint_ir::buf_elem_bytes_checked(checked, e) {
+                0..=8 => format!("{} * {len}", scalar_ctypes(e)),
+                bytes => format!("(ctypes.c_uint64 * {}) * {len}", bytes / 8),
+            },
+        },
+        other => scalar_ctypes(other).to_string(),
     }
 }
 
@@ -264,7 +252,7 @@ pub fn generate_python_module(
             "import ctypes\n",
             "import sys\n",
             "from pathlib import Path\n",
-            "from typing import Any, Tuple, Union\n\n",
+            "from typing import Any, Sequence, Tuple, Union\n\n",
         ),
         py_stem = py_stem,
     ));
@@ -424,19 +412,21 @@ def _release_slice(guard: Any) -> None:
         let Some(sinfo) = checked.structs.get(sname) else {
             continue;
         };
-        let words = struct_word_count(&checked.structs, sname);
+        let layout = flint_ir::struct_layout(checked, sname);
         public_all.push(sname.clone());
 
         if is_opaque_handle(&checked.structs, sname) {
             out.push_str(&format!(
-                "class _{sname}Raw(ctypes.Structure):\n    _fields_ = [(\"_opaque\", ctypes.c_uint64 * {words})]\n\n"
+                "class _{sname}Raw(ctypes.Structure):\n    _fields_ = [(\"_opaque\", ctypes.c_uint{} * {})]\n\n",
+                layout.align * 8,
+                layout.size / layout.align
             ));
             let dtor_stmt = if let Some(dtor) = handle_destructors.get(sname) {
                 format!("_fn_{dtor}(ctypes.byref(self._raw))")
             } else {
                 "pass".to_string()
             };
-            let bytes = words * 8;
+            let bytes = layout.size;
             out.push_str(&format!(
                 concat!(
                     "class {sname}:\n",
@@ -474,7 +464,7 @@ def _release_slice(guard: Any) -> None:
                 dtor_stmt = dtor_stmt,
             ));
         } else {
-            // POD struct: exact 64-bit-slot C ABI layout
+            // POD struct: `ctypes` gives it the same C layout that Flint uses.
             out.push_str(&format!(
                 concat!(
                     "class {sname}(ctypes.Structure):\n",
@@ -486,46 +476,41 @@ def _release_slice(guard: Any) -> None:
             let mut init_params: Vec<(String, String, String)> = Vec::new(); // (field_name, py_type, default_expr)
             for (fname, fty, _) in &sinfo.fields {
                 let pyf = escape_py_ident(fname);
+                let mut field = |name: String, ctype: String, py: &str, default: &str| {
+                    out.push_str(&format!("        (\"{name}\", {ctype}),\n"));
+                    init_params.push((name, py.to_string(), default.to_string()));
+                };
+                let u64_ty = || "ctypes.c_uint64".to_string();
                 match fty {
-                    Ty::Struct(inner) => {
-                        out.push_str(&format!("        (\"{pyf}\", {inner}),\n"));
-                        init_params.push((pyf, inner.clone(), format!("{inner}()")));
-                    }
+                    Ty::Struct(inner) => field(pyf, inner.clone(), inner, &format!("{inner}()")),
                     Ty::SliceU8 | Ty::Str | Ty::Slice(_) => {
-                        out.push_str(&format!("        (\"{pyf}_ptr\", ctypes.c_void_p),\n"));
-                        out.push_str(&format!("        (\"{pyf}_len\", ctypes.c_size_t),\n"));
-                        init_params.push((format!("{pyf}_ptr"), "int".to_string(), "0".to_string()));
-                        init_params.push((format!("{pyf}_len"), "int".to_string(), "0".to_string()));
+                        field(format!("{pyf}_ptr"), "ctypes.c_void_p".to_string(), "int", "0");
+                        field(format!("{pyf}_len"), "ctypes.c_size_t".to_string(), "int", "0");
                     }
                     Ty::Enum(_) => {
-                        out.push_str(&format!("        (\"{pyf}_tag\", ctypes.c_uint64),\n"));
-                        out.push_str(&format!("        (\"{pyf}_payload\", ctypes.c_uint64),\n"));
-                        init_params.push((format!("{pyf}_tag"), "int".to_string(), "0".to_string()));
-                        init_params.push((format!("{pyf}_payload"), "int".to_string(), "0".to_string()));
+                        field(format!("{pyf}_tag"), u64_ty(), "int", "0");
+                        match flint_ir::field_layout(checked, fty).size / 8 {
+                            2 => field(format!("{pyf}_payload"), u64_ty(), "int", "0"),
+                            words => field(
+                                format!("{pyf}_payload"),
+                                format!("ctypes.c_uint64 * {}", words - 1),
+                                PY_ARRAY,
+                                "()",
+                            ),
+                        }
                     }
-                    Ty::I64 | Ty::Isize | Ty::I8 | Ty::I16 | Ty::I32 => {
-                        out.push_str(&format!("        (\"{pyf}\", ctypes.c_int64),\n"));
-                        init_params.push((pyf, "int".to_string(), "0".to_string()));
+                    Ty::I128 | Ty::U128 | Ty::Array(_, _) => {
+                        field(pyf, field_ctypes(checked, fty), PY_ARRAY, "()")
                     }
-                    Ty::F64 | Ty::FloatLit => {
-                        out.push_str(&format!("        (\"{pyf}\", ctypes.c_double),\n"));
-                        init_params.push((pyf, "float".to_string(), "0.0".to_string()));
+                    Ty::F32 | Ty::F64 | Ty::FloatLit => {
+                        field(pyf, field_ctypes(checked, fty), "float", "0.0")
                     }
-                    Ty::F32 => {
-                        out.push_str(&format!("        (\"{pyf}\", ctypes.c_float),\n"));
-                        out.push_str(&format!("        (\"_pad_{pyf}\", ctypes.c_uint32),\n"));
-                        init_params.push((pyf, "float".to_string(), "0.0".to_string()));
-                    }
-                    Ty::Bool => {
-                        out.push_str(&format!("        (\"{pyf}\", ctypes.c_bool),\n"));
-                        out.push_str(&format!("        (\"_pad_{pyf}\", ctypes.c_uint8 * 7),\n"));
-                        init_params.push((pyf, "bool".to_string(), "False".to_string()));
-                    }
-                    _ => {
-                        out.push_str(&format!("        (\"{pyf}\", ctypes.c_uint64),\n"));
-                        init_params.push((pyf, "int".to_string(), "0".to_string()));
-                    }
+                    Ty::Bool => field(pyf, field_ctypes(checked, fty), "bool", "False"),
+                    _ => field(pyf, field_ctypes(checked, fty), "int", "0"),
                 }
+            }
+            if sinfo.fields.is_empty() {
+                out.push_str("        (\"_empty\", ctypes.c_uint8),\n");
             }
             out.push_str("    ]\n\n");
 
@@ -541,8 +526,9 @@ def _release_slice(guard: Any) -> None:
                     "    def __init__(self, {}) -> None:\n        super().__init__()\n",
                     sig_args.join(", ")
                 ));
-                for (n, _, _) in &init_params {
-                    out.push_str(&format!("        self.{n} = {n}\n"));
+                for (n, ty, _) in &init_params {
+                    let value = if ty == PY_ARRAY { format!("tuple({n})") } else { n.clone() };
+                    out.push_str(&format!("        self.{n} = {value}\n"));
                 }
                 out.push('\n');
             }
@@ -550,7 +536,13 @@ def _release_slice(guard: Any) -> None:
             // __repr__
             let repr_parts: Vec<String> = init_params
                 .iter()
-                .map(|(n, _, _)| format!("{n}={{self.{n}!r}}"))
+                .map(|(n, ty, _)| {
+                    if ty == PY_ARRAY {
+                        format!("{n}={{list(self.{n})!r}}")
+                    } else {
+                        format!("{n}={{self.{n}!r}}")
+                    }
+                })
                 .collect();
             out.push_str(&format!(
                 "    def __repr__(self) -> str:\n        return f\"{sname}({})\"\n\n",
@@ -560,7 +552,13 @@ def _release_slice(guard: Any) -> None:
             // __eq__
             let eq_parts: Vec<String> = init_params
                 .iter()
-                .map(|(n, _, _)| format!("self.{n} == other.{n}"))
+                .map(|(n, ty, _)| {
+                    if ty == PY_ARRAY {
+                        format!("list(self.{n}) == list(other.{n})")
+                    } else {
+                        format!("self.{n} == other.{n}")
+                    }
+                })
                 .collect();
             let eq_expr = if eq_parts.is_empty() {
                 "True".to_string()

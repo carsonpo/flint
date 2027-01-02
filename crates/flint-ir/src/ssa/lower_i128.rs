@@ -859,10 +859,10 @@ impl<'a> FnBuilder<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _))| n == field)
                     .ok_or_else(|| format!("unknown field `{sname}.{field}`"))?;
-                let word_off = struct_field_word_off_checked(self.checked, &sname, fi) as u64;
+                let word_off = struct_field_off(self.checked, &sname, fi);
                 let sptr = self.lower_struct_base_ptr(base, &sname)?;
-                let w0 = self.const_i64(word_off);
-                let w1 = self.const_i64(word_off + 1);
+                let w0 = self.const_i64(word_off.word());
+                let w1 = self.const_i64(word_off.word() + 1);
                 let lo = self.new_val();
                 let hi = self.new_val();
                 self.emit(SsaInst::MemLoadU64 { dst: lo, ptr: sptr, idx: w0 });
@@ -918,9 +918,9 @@ impl<'a> FnBuilder<'a> {
                 }
                 // `buf.pop()` on `Buf<i128>` / `Buf<u128>`
                 if method == "pop" {
-                    if let Ok((base_ptr, base_word, _)) = self.lower_buf_loc(receiver) {
+                    if let Ok((base_ptr, base_word, elem_ty)) = self.lower_buf_loc(receiver) {
                         let hdr = self.lower_buf_hdr_ptr(base_ptr, base_word);
-                        let out_p = self.lower_buf_pop_agg(hdr, 16)?;
+                        let out_p = self.lower_buf_pop_agg(hdr, &elem_ty)?;
                         let c0 = self.const_i64(0);
                         let c1 = self.const_i64(1);
                         let lo = self.new_val();

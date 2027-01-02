@@ -517,17 +517,13 @@ impl<'a> FnBuilder<'a> {
                             .enumerate()
                             .find(|(_, (n, _, _))| n == field)
                             .ok_or_else(|| format!("unknown field `{sname}.{field}`"))?;
-                        let word_off = struct_field_word_off_checked(self.checked, sname, fi) as u64;
+                        let word_off = struct_field_off(self.checked, sname, fi);
                         let ptr = self.lower_struct_base_ptr(base, sname)?;
                         if matches!(fty, Ty::Buf(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::Array(_, _)) {
                             let hdr = self.lower_buf_hdr_ptr(ptr, word_off);
                             return Ok(Some(hdr));
                         }
-                        let idx = self.const_i64(word_off);
-                        let raw = self.new_val();
-                        self.emit(SsaInst::MemLoadU64 { dst: raw, ptr, idx });
-                        let dst = self.unpack_field_from_u64(fty, raw);
-                        Ok(Some(dst))
+                        Ok(Some(self.emit_load_field(ptr, word_off, fty)))
                     }
                     (Ty::SliceU8 | Ty::Slice(_) | Ty::Str, "len") => {
                         let (_, len_v) = self.lower_slice_expr(base)?;
@@ -2489,7 +2485,6 @@ pub(super) fn lower_test_fn(
         moved_vars: BTreeSet::new(),
         inout_bufs: BTreeSet::new(),
         sret_slot: None,
-        sret_is_c_layout: false,
         next_val: 0,
         next_check_id: check_base_id,
         vars: BTreeMap::new(),
@@ -2571,7 +2566,6 @@ pub(super) fn lower_fn_named(
         moved_vars: BTreeSet::new(),
         inout_bufs: BTreeSet::new(),
         sret_slot: None,
-        sret_is_c_layout: f.is_extern_c && c_abi.is_some() && matches!(sig.ret, Ty::Struct(_)),
         next_val: 0,
         next_check_id: 1,
         vars: BTreeMap::new(),
@@ -2773,15 +2767,7 @@ pub(super) fn lower_fn_named(
                     *sn = Some(pname.clone());
                 }
                 b.val_hints.insert(pv.0, pname.clone());
-                if f.is_extern_c && c_abi.is_some() && !struct_matches_c_layout(&checked.structs, sname) {
-                    let nwords = struct_word_count_checked(checked, sname);
-                    let flint_buf = b.new_val();
-                    b.emit(SsaInst::Alloca { dst: flint_buf, bytes: (nwords.max(1) * 8) as u32 });
-                    b.emit_unpack_c_struct_to_flint(pv, sname, flint_buf)?;
-                    b.emit(SsaInst::SlotStore { slot: ps, val: flint_buf });
-                } else {
-                    b.emit(SsaInst::SlotStore { slot: ps, val: pv });
-                }
+                b.emit(SsaInst::SlotStore { slot: ps, val: pv });
                 b.vars.insert(pname.clone(), VarLoc::StructPtr(sname.clone(), ps));
                 if *pmode == ParamMode::Move && drop_self_var.as_deref() != Some(pname.as_str()) {
                     b.register_drop_if_needed(pname, sname);
@@ -3168,11 +3154,11 @@ impl<'a> FnBuilder<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _))| n == field)
                     .ok_or_else(|| format!("unknown field `{sname}.{field}` in requires"))?;
-                let word_off = struct_field_word_off_checked(self.checked, &sname, fi) as u64;
+                let word_off = struct_field_off(self.checked, &sname, fi);
                 match fty {
                     Ty::Buf(elem_ty) => {
-                        let w0 = self.const_i64(word_off);
-                        let w1 = self.const_i64(word_off + 1);
+                        let w0 = self.const_i64(word_off.word());
+                        let w1 = self.const_i64(word_off.word() + 1);
                         let ptr = self.new_val();
                         let len = self.new_val();
                         self.emit(SsaInst::MemLoadU64 { dst: ptr, ptr: sptr, idx: w0 });
@@ -3180,8 +3166,8 @@ impl<'a> FnBuilder<'a> {
                         Ok((ptr, len, (**elem_ty).clone()))
                     }
                     Ty::SliceU8 | Ty::Str => {
-                        let w0 = self.const_i64(word_off);
-                        let w1 = self.const_i64(word_off + 1);
+                        let w0 = self.const_i64(word_off.word());
+                        let w1 = self.const_i64(word_off.word() + 1);
                         let ptr = self.new_val();
                         let len = self.new_val();
                         self.emit(SsaInst::MemLoadU64 { dst: ptr, ptr: sptr, idx: w0 });
@@ -3189,8 +3175,8 @@ impl<'a> FnBuilder<'a> {
                         Ok((ptr, len, Ty::U8))
                     }
                     Ty::Slice(elem_ty) => {
-                        let w0 = self.const_i64(word_off);
-                        let w1 = self.const_i64(word_off + 1);
+                        let w0 = self.const_i64(word_off.word());
+                        let w1 = self.const_i64(word_off.word() + 1);
                         let ptr = self.new_val();
                         let len = self.new_val();
                         self.emit(SsaInst::MemLoadU64 { dst: ptr, ptr: sptr, idx: w0 });
@@ -3236,7 +3222,7 @@ impl<'a> FnBuilder<'a> {
                 let Ty::Struct(inner_st) = fty else {
                     return Err(format!("field `{sname}.{field}` is not a struct in runtime requires"));
                 };
-                let word_off = struct_field_word_off_checked(self.checked, &sname, fi) as u64;
+                let word_off = struct_field_off(self.checked, &sname, fi);
                 let inner_p = self.lower_buf_hdr_ptr(p, word_off);
                 Ok((inner_p, inner_st.clone()))
             }
@@ -3427,11 +3413,8 @@ impl<'a> FnBuilder<'a> {
                 ) {
                     return Err(format!("non-integer struct field `{sname}.{field}` in runtime requires"));
                 }
-                let word_off = struct_field_word_off_checked(self.checked, &sname, fi) as u64;
-                let idx = self.const_i64(word_off);
-                let raw = self.new_val();
-                self.emit(SsaInst::MemLoadU64 { dst: raw, ptr, idx });
-                Ok(self.unpack_field_from_u64(fty, raw))
+                let word_off = struct_field_off(self.checked, &sname, fi);
+                Ok(self.emit_load_field(ptr, word_off, fty))
             }
             ExprKind::Index { base, index } => {
                 let idx = self.lower_requires_scalar(index)?;

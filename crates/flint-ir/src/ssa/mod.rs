@@ -2,6 +2,7 @@
 //! Shared across all backends (`wasm32`, `arm64`, `x86-64`).
 
 mod c_abi;
+mod layout;
 mod lower_buf;
 mod lower_expr;
 mod lower_fmt;
@@ -12,6 +13,7 @@ mod opt;
 mod types;
 mod verify;
 
+pub use layout::{buf_elem_bytes_checked, field_layout, struct_layout, Layout};
 pub use opt::detect_natural_loops;
 pub use types::linux_so_names;
 pub use types::{
@@ -24,6 +26,7 @@ pub use types::{
 pub use verify::verify_ssa_program;
 
 use c_abi::*;
+use layout::*;
 
 use flint_check::{binary_int_ty, common_int_ty, CheckedProgram, Ty};
 use flint_core::{SimdWidth, TargetArch, TargetConfig};

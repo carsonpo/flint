@@ -36,20 +36,8 @@ impl<'a> FnBuilder<'a> {
                 let Ty::Struct(inner_name) = fty else {
                     return Err(format!("`{outer_name}.{field}` is not a struct"));
                 };
-                let word_off = struct_field_word_off_checked(self.checked, &outer_name, fi) as u64;
-                let ptr = if word_off == 0 {
-                    outer_ptr
-                } else {
-                    let off = self.const_i64(word_off * 8);
-                    let p = self.new_val();
-                    self.emit(SsaInst::BinOp {
-                        dst: p,
-                        op: SsaBinOp::Add,
-                        lhs: outer_ptr,
-                        rhs: off,
-                    });
-                    p
-                };
+                let word_off = struct_field_off(self.checked, &outer_name, fi);
+                let ptr = self.lower_buf_hdr_ptr(outer_ptr, word_off);
                 Ok((inner_name.clone(), ptr))
             }
             _ => Err("`fmt` destination must be a `StrBuf` variable or field".to_string()),

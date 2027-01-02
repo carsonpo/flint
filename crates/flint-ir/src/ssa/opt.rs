@@ -1976,10 +1976,22 @@ pub(super) fn inline_call_site_fast(
 
 /// Scalar Replacement of Aggregates (SROA) for non-escaping stack `Alloca` structs
 /// (such as inlined `sret` returns like `JsonU64 { val, next_pos, ok }`).
-/// Replaces constant-indexed `MemLoadU64`/`MemStoreU64` into non-escaping allocas with
+/// Replaces constant-indexed integer loads and stores into non-escaping allocas with
 /// scalar `SlotId`s so ARM64 keeps them in registers and WASM32 keeps them in locals.
+/// Each place in memory must always be used with the same size.
 pub(super) fn opt_sroa(prog: &mut SsaProgram) -> usize {
     prog.funcs.iter_mut().map(opt_sroa_fn).sum()
+}
+
+/// For a load or a store of an integer: the address, the index and the size in bytes.
+fn int_mem_access(inst: &SsaInst) -> Option<(ValId, ValId, u32)> {
+    match *inst {
+        SsaInst::MemLoadU8 { ptr, idx, .. } | SsaInst::MemStoreU8 { ptr, idx, .. } => Some((ptr, idx, 1)),
+        SsaInst::MemLoadU16 { ptr, idx, .. } | SsaInst::MemStoreU16 { ptr, idx, .. } => Some((ptr, idx, 2)),
+        SsaInst::MemLoadU32 { ptr, idx, .. } | SsaInst::MemStoreU32 { ptr, idx, .. } => Some((ptr, idx, 4)),
+        SsaInst::MemLoadU64 { ptr, idx, .. } | SsaInst::MemStoreU64 { ptr, idx, .. } => Some((ptr, idx, 8)),
+        _ => None,
+    }
 }
 
 pub(super) fn opt_sroa_fn(f: &mut SsaFn) -> usize {
@@ -2029,10 +2041,9 @@ pub(super) fn opt_sroa_fn(f: &mut SsaFn) -> usize {
         let mut remove_alloca_val = vec![false; n_vals];
         let mut remove_alias_slot = vec![false; n_slots];
         let mut val_to_field_slots: Vec<Option<usize>> = vec![None; n_vals];
-        let mut all_field_slots: Vec<Vec<SlotId>> = Vec::new();
+        let mut all_field_slots: Vec<Vec<(u32, SlotId)>> = Vec::new();
 
         for (alloca_val, bytes) in allocas {
-            let n_fields = (bytes / 8) as usize;
             let mut alias_vals: Vec<ValId> = vec![alloca_val];
             let mut is_alias_val = vec![false; n_vals];
             is_alias_val[alloca_val.0 as usize] = true;
@@ -2066,6 +2077,7 @@ pub(super) fn opt_sroa_fn(f: &mut SsaFn) -> usize {
 
             // O(local uses) escape check: inspect ONLY instructions using `alias_vals`!
             let mut safe = true;
+            let mut places: Vec<(u32, u32)> = Vec::new();
             'check: for &av in &alias_vals {
                 if val_in_term[av.0 as usize] {
                     safe = false;
@@ -2075,18 +2087,38 @@ pub(super) fn opt_sroa_fn(f: &mut SsaFn) -> usize {
                     match &f.blocks[bi].insts[ii] {
                         SsaInst::SlotStore { slot, val }
                             if is_alias_slot[slot.0 as usize] && is_alias_val[val.0 as usize] => {}
-                        SsaInst::MemLoadU64 { ptr, idx, .. }
-                            if is_alias_val[ptr.0 as usize]
-                                && !is_alias_val[idx.0 as usize]
-                                && consts[idx.0 as usize].is_some_and(|k| (k as usize) < n_fields) => {}
-                        SsaInst::MemStoreU64 { ptr, idx, val }
-                            if is_alias_val[ptr.0 as usize]
-                                && !is_alias_val[idx.0 as usize]
-                                && !is_alias_val[val.0 as usize]
-                                && consts[idx.0 as usize].is_some_and(|k| (k as usize) < n_fields) => {}
-                        _ => {
-                            safe = false;
-                            break 'check;
+                        inst => {
+                            let access = int_mem_access(inst).and_then(|(ptr, idx, size)| {
+                                let stored = match inst {
+                                    SsaInst::MemStoreU8 { val, .. }
+                                    | SsaInst::MemStoreU16 { val, .. }
+                                    | SsaInst::MemStoreU32 { val, .. }
+                                    | SsaInst::MemStoreU64 { val, .. } => Some(*val),
+                                    _ => None,
+                                };
+                                if !is_alias_val[ptr.0 as usize]
+                                    || is_alias_val[idx.0 as usize]
+                                    || stored.is_some_and(|v| is_alias_val[v.0 as usize])
+                                {
+                                    return None;
+                                }
+                                let off = consts[idx.0 as usize]?.checked_mul(size as u64)?;
+                                (off + size as u64 <= bytes as u64).then_some((off as u32, size))
+                            });
+                            let Some((off, size)) = access else {
+                                safe = false;
+                                break 'check;
+                            };
+                            let clash = |&(o, s): &(u32, u32)| {
+                                (o, s) != (off, size) && o < off + size && off < o + s
+                            };
+                            if places.iter().any(clash) {
+                                safe = false;
+                                break 'check;
+                            }
+                            if !places.contains(&(off, size)) {
+                                places.push((off, size));
+                            }
                         }
                     }
                 }
@@ -2096,11 +2128,11 @@ pub(super) fn opt_sroa_fn(f: &mut SsaFn) -> usize {
             }
 
             let group_id = all_field_slots.len();
-            let mut field_slots = Vec::with_capacity(n_fields);
-            for _ in 0..n_fields {
+            let mut field_slots = Vec::with_capacity(places.len());
+            for (off, _) in places {
                 let sid = SlotId(f.slots.len() as u32);
                 f.slots.push(SsaTy::I64);
-                field_slots.push(sid);
+                field_slots.push((off, sid));
             }
             all_field_slots.push(field_slots);
             remove_alloca_val[alloca_val.0 as usize] = true;
@@ -2116,6 +2148,18 @@ pub(super) fn opt_sroa_fn(f: &mut SsaFn) -> usize {
         if all_field_slots.is_empty() {
             return 0;
         }
+        // The size in bytes of values that come from a small load, and 0 for all others.
+        let mut narrow = vec![0u32; n_vals];
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                match inst {
+                    SsaInst::MemLoadU8 { dst, .. } => narrow[dst.0 as usize] = 1,
+                    SsaInst::MemLoadU16 { dst, .. } => narrow[dst.0 as usize] = 2,
+                    SsaInst::MemLoadU32 { dst, .. } => narrow[dst.0 as usize] = 4,
+                    _ => {}
+                }
+            }
+        }
         for blk in &mut f.blocks {
             let mut new_insts = Vec::with_capacity(blk.insts.len());
             for inst in blk.insts.drain(..) {
@@ -2125,28 +2169,50 @@ pub(super) fn opt_sroa_fn(f: &mut SsaFn) -> usize {
                         if (slot.0 as usize) < n_slots && remove_alias_slot[slot.0 as usize] => {}
                     SsaInst::SlotLoad { slot, .. }
                         if (slot.0 as usize) < n_slots && remove_alias_slot[slot.0 as usize] => {}
-                    SsaInst::MemLoadU64 { dst, ptr, idx }
-                        if val_to_field_slots[ptr.0 as usize].is_some() =>
-                    {
-                        let gid = val_to_field_slots[ptr.0 as usize].unwrap();
-                        let k = consts[idx.0 as usize].unwrap() as usize;
-                        new_insts.push(SsaInst::SlotLoad {
-                            dst,
-                            slot: all_field_slots[gid][k],
-                            ty: SsaTy::I64,
+                    other => {
+                        let place = int_mem_access(&other).and_then(|(ptr, idx, size)| {
+                            let gid = val_to_field_slots[ptr.0 as usize]?;
+                            let off = consts[idx.0 as usize].unwrap() as u32 * size;
+                            let (_, slot) = all_field_slots[gid].iter().find(|(o, _)| *o == off)?;
+                            Some((*slot, size))
                         });
+                        let Some((slot, size)) = place else {
+                            new_insts.push(other);
+                            continue;
+                        };
+                        match other {
+                            SsaInst::MemLoadU8 { dst, .. }
+                            | SsaInst::MemLoadU16 { dst, .. }
+                            | SsaInst::MemLoadU32 { dst, .. }
+                            | SsaInst::MemLoadU64 { dst, .. } => {
+                                new_insts.push(SsaInst::SlotLoad { dst, slot, ty: SsaTy::I64 });
+                            }
+                            SsaInst::MemStoreU8 { val, .. }
+                            | SsaInst::MemStoreU16 { val, .. }
+                            | SsaInst::MemStoreU32 { val, .. }
+                            | SsaInst::MemStoreU64 { val, .. } => {
+                                // Memory keeps only the low bytes of the value. So must the slot.
+                                let mut kept = val;
+                                if size < 8 && !(1..=size).contains(&narrow[val.0 as usize]) {
+                                    let mask = ValId(f.next_val);
+                                    kept = ValId(f.next_val + 1);
+                                    f.next_val += 2;
+                                    new_insts.push(SsaInst::ConstI64 {
+                                        dst: mask,
+                                        val: (1u64 << (size * 8)) - 1,
+                                    });
+                                    new_insts.push(SsaInst::BinOp {
+                                        dst: kept,
+                                        op: SsaBinOp::BitAnd,
+                                        lhs: val,
+                                        rhs: mask,
+                                    });
+                                }
+                                new_insts.push(SsaInst::SlotStore { slot, val: kept });
+                            }
+                            _ => unreachable!(),
+                        }
                     }
-                    SsaInst::MemStoreU64 { ptr, idx, val }
-                        if val_to_field_slots[ptr.0 as usize].is_some() =>
-                    {
-                        let gid = val_to_field_slots[ptr.0 as usize].unwrap();
-                        let k = consts[idx.0 as usize].unwrap() as usize;
-                        new_insts.push(SsaInst::SlotStore {
-                            slot: all_field_slots[gid][k],
-                            val,
-                        });
-                    }
-                    other => new_insts.push(other),
                 }
             }
             blk.insts = new_insts;

@@ -1,0 +1,49 @@
+struct P { a: u8, b: i8, c: u16, d: i32, e: bool, f: f32, g: i16, h: u64 }
+struct Q { x: u8, p: P, y: u16, arr: [5]u16, z: bool }
+struct S3 { r: u8, g: u8, b: u8 }
+enum E { A(S3), B(u8, i16), C(Q), D }
+fn mk(i: u32) -> P {
+  P { a: (i & 255) as u8, b: -3, c: 65535, d: -70000, e: i & 1 == 1, f: 1.5, g: -2, h: 1 << 40 }
+}
+fn bump(inout p: P) { p.a = 9; p.b = -128; p.e = !p.e; p.g = p.g - 5; p.f = p.f * 2.0 }
+fn sum(p: P) -> i64 { (p.a as i64) + (p.b as i64) + (p.c as i64) + (p.d as i64) + (p.g as i64) + (p.h as i64) }
+test "fields" {
+  let mut p = mk(201)
+  check p.a == 201 && p.b == -3 && p.c == 65535 && p.d == -70000 && p.e && p.f == 1.5 && p.g == -2 && p.h == (1 << 40)
+  bump(inout p)
+  check p.a == 9 && p.b == -128 && !p.e && p.g == -7 && p.f == 3.0 && p.c == 65535 && p.h == (1 << 40)
+  check sum(p) == 9 - 128 + 65535 - 70000 - 7 + 1099511627776
+}
+test "nested" {
+  let mut q = Q { x: 1, p: mk(2), y: 7, arr: [1, 2, 3, 4, 5], z: true }
+  q.arr[4] = 65000
+  q.p.b = 5
+  bump(inout q.p)
+  check q.x == 1 && q.y == 7 && q.z && q.arr[4] == 65000 && q.arr[0] == 1 && q.p.b == -128 && q.p.d == -70000
+}
+test "buf" {
+  provide { Alloc } {
+    let mut b: Buf<S3> = Buf::new()
+    for i in 0..1000 { b.push(S3 { r: (i & 255) as u8, g: 2, b: (i / 7 & 255) as u8 }) }
+    check b.len == 1000
+    if b.len == 1000 {
+      b[500] = S3 { r: 77, g: 78, b: 79 }
+      b[501].g = 200
+      check b[499].r == 243 && b[499].g == 2 && b[500].r == 77 && b[500].b == 79 && b[501].r == 245 && b[501].g == 200 && b[501].b == 71
+    }
+    let l = b.pop()
+    check l.r == 231 && l.g == 2 && l.b == 142
+    let mut f: Buf<bool> = Buf::new()
+    for i in 0..100 { f.push(i % 3 == 0) }
+    check f.len == 100
+    if f.len == 100 { check f[99] && !f[98] && f[0] }
+    let mut e: Buf<E> = Buf::new()
+    e.push(E::A(S3 { r: 1, g: 2, b: 3 })); e.push(E::B(200, -9)); e.push(E::C(Q { x: 1, p: mk(3), y: 7, arr: [1, 2, 3, 4, 5], z: true })); e.push(E::D)
+    let mut t: i64 = 0
+    for i in 0..e.len {
+      match e[i] { E::A(s) => { t = t + (s.b as i64) }, E::B(u, v) => { t = t + (u as i64) + (v as i64) }, E::C(q) => { t = t + sum(q.p) + (q.arr[4] as i64) }, E::D => { t = t + 1000 } }
+    }
+    check t == 3 + 191 + (3 - 3 + 65535 - 70000 - 2 + 1099511627776) + 5 + 1000
+    b.free(); f.free(); e.free()
+  }
+}

@@ -17,180 +17,6 @@ pub(super) fn ty_is_linear_checked(checked: &CheckedProgram, ty: &Ty) -> bool {
     }
 }
 
-/// POD struct word count for C-ABI layout helpers (no multi-word enums).
-pub(super) fn struct_word_count(
-    structs: &BTreeMap<String, flint_check::StructInfo>,
-    sname: &str,
-) -> usize {
-    let Some(sinfo) = structs.get(sname) else {
-        return 1;
-    };
-    let mut total = 0usize;
-    for (_, fty, _) in &sinfo.fields {
-        total += match fty {
-            Ty::Buf(_) => 3,
-            Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::I128 | Ty::U128 => 2,
-            Ty::Struct(inner) => struct_word_count(structs, inner),
-            Ty::Array(elem, len) => {
-                let eb = match elem.as_ref() {
-                    Ty::U8 | Ty::I8 => 1,
-                    Ty::U16 | Ty::I16 => 2,
-                    Ty::U32 | Ty::I32 | Ty::F32 | Ty::RefinedUsize { .. } => 4,
-                    Ty::Struct(sn) => struct_word_count(structs, sn) * 8,
-                    Ty::Buf(_) => 24,
-                    Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::I128 | Ty::U128 => 16,
-                    _ => 8,
-                };
-                ((*len) * eb).div_ceil(8).max(1)
-            }
-            _ => 1,
-        };
-    }
-    total.max(1)
-}
-
-/// POD struct field word offset for C-ABI layout helpers.
-pub(super) fn struct_field_word_off(
-    structs: &BTreeMap<String, flint_check::StructInfo>,
-    sname: &str,
-    field_idx: usize,
-) -> usize {
-    let Some(sinfo) = structs.get(sname) else {
-        return 0;
-    };
-    let mut off = 0usize;
-    for (_, fty, _) in sinfo.fields.iter().take(field_idx) {
-        off += match fty {
-            Ty::Buf(_) => 3,
-            Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::I128 | Ty::U128 => 2,
-            Ty::Struct(inner) => struct_word_count(structs, inner),
-            Ty::Array(elem, len) => {
-                let eb = match elem.as_ref() {
-                    Ty::U8 | Ty::I8 => 1,
-                    Ty::U16 | Ty::I16 => 2,
-                    Ty::U32 | Ty::I32 | Ty::F32 | Ty::RefinedUsize { .. } => 4,
-                    Ty::Struct(sn) => struct_word_count(structs, sn) * 8,
-                    Ty::Buf(_) => 24,
-                    Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::I128 | Ty::U128 => 16,
-                    _ => 8,
-                };
-                ((*len) * eb).div_ceil(8).max(1)
-            }
-            _ => 1,
-        };
-    }
-    off
-}
-
-pub(super) fn array_word_count_checked(checked: &CheckedProgram, elem: &Ty, len: usize) -> usize {
-    let mut vis = BTreeSet::new();
-    array_word_count_rec(checked, elem, len, &mut vis)
-}
-
-fn buf_elem_bytes_rec(checked: &CheckedProgram, ty: &Ty, vis: &mut BTreeSet<String>) -> usize {
-    match ty {
-        Ty::U8 | Ty::I8 => 1,
-        Ty::U16 | Ty::I16 => 2,
-        Ty::U32 | Ty::I32 | Ty::F32 | Ty::RefinedUsize { .. } => 4,
-        Ty::Struct(sn) => struct_word_count_rec(checked, sn, vis) * 8,
-        Ty::Enum(en) => enum_word_count_rec(checked, en, vis) * 8,
-        Ty::Buf(_) => 24,
-        Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::I128 | Ty::U128 => 16,
-        Ty::Array(inner, n) => array_word_count_rec(checked, inner, *n, vis) * 8,
-        _ => 8,
-    }
-}
-
-fn array_word_count_rec(
-    checked: &CheckedProgram,
-    elem: &Ty,
-    len: usize,
-    vis: &mut BTreeSet<String>,
-) -> usize {
-    let eb = buf_elem_bytes_rec(checked, elem, vis);
-    (len * eb).div_ceil(8).max(1)
-}
-
-pub(super) fn field_ty_word_count_checked(checked: &CheckedProgram, fty: &Ty) -> usize {
-    let mut vis = BTreeSet::new();
-    field_ty_word_count_rec(checked, fty, &mut vis)
-}
-
-fn field_ty_word_count_rec(checked: &CheckedProgram, fty: &Ty, vis: &mut BTreeSet<String>) -> usize {
-    match fty {
-        Ty::Buf(_) => 3,
-        Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::I128 | Ty::U128 => 2,
-        Ty::Box(_) => 1,
-        Ty::Struct(inner) => struct_word_count_rec(checked, inner, vis),
-        Ty::Enum(inner) => enum_word_count_rec(checked, inner, vis),
-        Ty::Array(elem, len) => array_word_count_rec(checked, elem, *len, vis),
-        _ => 1,
-    }
-}
-
-fn struct_word_count_rec(checked: &CheckedProgram, sname: &str, vis: &mut BTreeSet<String>) -> usize {
-    if !vis.insert(format!("S:{sname}")) {
-        return 1;
-    }
-    let Some(sinfo) = checked.structs.get(sname) else {
-        return 1;
-    };
-    let mut total = 0usize;
-    for (_, fty, _) in &sinfo.fields {
-        total += field_ty_word_count_rec(checked, fty, vis);
-    }
-    vis.remove(&format!("S:{sname}"));
-    total.max(1)
-}
-
-pub(super) fn enum_word_count(checked: &CheckedProgram, ename: &str) -> usize {
-    let mut vis = BTreeSet::new();
-    enum_word_count_rec(checked, ename, &mut vis)
-}
-
-fn enum_word_count_rec(checked: &CheckedProgram, ename: &str, vis: &mut BTreeSet<String>) -> usize {
-    if !vis.insert(format!("E:{ename}")) {
-        return 2;
-    }
-    let Some(einfo) = checked.enums.get(ename) else {
-        return 2;
-    };
-    let mut max_pay = 1usize; // minimum 2 words total (tag + 1 word) for ABI compatibility
-    for (_, ptys, _) in &einfo.variants {
-        let mut sum = 0usize;
-        for pt in ptys {
-            sum += field_ty_word_count_rec(checked, pt, vis);
-        }
-        if sum > max_pay {
-            max_pay = sum;
-        }
-    }
-    vis.remove(&format!("E:{ename}"));
-    1 + max_pay
-}
-
-pub(super) fn struct_field_word_off_checked(
-    checked: &CheckedProgram,
-    sname: &str,
-    field_idx: usize,
-) -> usize {
-    let sinfo = &checked.structs[sname];
-    let mut off = 0usize;
-    for (_, fty, _) in sinfo.fields.iter().take(field_idx) {
-        off += field_ty_word_count_checked(checked, fty);
-    }
-    off
-}
-
-pub(super) fn struct_word_count_checked(checked: &CheckedProgram, sname: &str) -> usize {
-    let sinfo = &checked.structs[sname];
-    struct_field_word_off_checked(checked, sname, sinfo.fields.len()).max(1)
-}
-
-pub(super) fn ty_mem_bytes(checked: &CheckedProgram, ty: &Ty) -> u64 {
-    (field_ty_word_count_checked(checked, ty).max(1) as u64) * 8
-}
-
 pub(super) fn mangle_ty_for_helper(ty: &Ty) -> String {
     match ty {
         Ty::Bool => "bool".to_string(),
@@ -269,27 +95,28 @@ impl<'a> FnBuilder<'a> {
         expr: &Expr,
         ty: &Ty,
         dst_ptr: ValId,
-        word_off: u64,
+        off: impl Into<MemOff>,
     ) -> Result<(), String> {
+        let off = off.into();
         let dst_slot = self.new_slot(SsaTy::I64);
         self.emit(SsaInst::SlotStore { slot: dst_slot, val: dst_ptr });
         match ty {
             Ty::Struct(sname) => {
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::I64 });
-                let inner_ptr = self.lower_buf_hdr_ptr(dp, word_off);
+                let inner_ptr = self.lower_buf_hdr_ptr(dp, off);
                 self.lower_struct_into(expr, sname, inner_ptr)?;
             }
             Ty::Enum(ename) => {
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::I64 });
-                let inner_ptr = self.lower_buf_hdr_ptr(dp, word_off);
+                let inner_ptr = self.lower_buf_hdr_ptr(dp, off);
                 self.lower_enum_into(expr, ename, inner_ptr)?;
             }
             Ty::Array(elem_ty, len) => {
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::I64 });
-                let inner_ptr = self.lower_buf_hdr_ptr(dp, word_off);
+                let inner_ptr = self.lower_buf_hdr_ptr(dp, off);
                 self.lower_array_into(expr, elem_ty, *len, inner_ptr)?;
             }
             Ty::Buf(elem_ty) => {
@@ -297,7 +124,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::I64 });
                 if let ExprKind::Call { callee, type_args, args } = &expr.kind {
                     if buf_ctor_elem_ty_with_args(callee, type_args, self.checked).is_some() {
-                        self.lower_buf_ctor_into(callee, args, elem_ty, dp, word_off)?;
+                        self.lower_buf_ctor_into(callee, args, elem_ty, dp, off.word())?;
                         return Ok(());
                     }
                 }
@@ -306,7 +133,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit(SsaInst::SlotLoad { dst: dp2, slot: dst_slot, ty: SsaTy::I64 });
                 for k in 0..3u64 {
                     let sk = self.const_i64(k);
-                    let dk = self.const_i64(word_off + k);
+                    let dk = self.const_i64(off.word() + k);
                     let wv = self.new_val();
                     self.emit(SsaInst::MemLoadU64 { dst: wv, ptr: src_hdr, idx: sk });
                     self.emit(SsaInst::MemStoreU64 { ptr: dp2, idx: dk, val: wv });
@@ -316,8 +143,8 @@ impl<'a> FnBuilder<'a> {
                 let (lo, hi) = self.lower_i128_expr(expr, matches!(ty, Ty::I128))?;
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::I64 });
-                let w0 = self.const_i64(word_off);
-                let w1 = self.const_i64(word_off + 1);
+                let w0 = self.const_i64(off.word());
+                let w1 = self.const_i64(off.word() + 1);
                 self.emit(SsaInst::MemStoreU64 { ptr: dp, idx: w0, val: lo });
                 self.emit(SsaInst::MemStoreU64 { ptr: dp, idx: w1, val: hi });
             }
@@ -325,8 +152,8 @@ impl<'a> FnBuilder<'a> {
                 let (sp, sl) = self.lower_slice_expr(expr)?;
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::I64 });
-                let w0 = self.const_i64(word_off);
-                let w1 = self.const_i64(word_off + 1);
+                let w0 = self.const_i64(off.word());
+                let w1 = self.const_i64(off.word() + 1);
                 self.emit(SsaInst::MemStoreU64 { ptr: dp, idx: w0, val: sp });
                 self.emit(SsaInst::MemStoreU64 { ptr: dp, idx: w1, val: sl });
             }
@@ -335,11 +162,9 @@ impl<'a> FnBuilder<'a> {
                 let fv = self
                     .lower_expr_typed(expr, Some(exp_ty))?
                     .unwrap_or_else(|| self.const_zero(exp_ty));
-                let fv_u64 = self.pack_field_to_u64(ty, fv);
                 let dp = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::I64 });
-                let idx = self.const_i64(word_off);
-                self.emit(SsaInst::MemStoreU64 { ptr: dp, idx, val: fv_u64 });
+                self.emit_store_field(dp, off, ty, fv);
             }
         }
         Ok(())
@@ -487,7 +312,7 @@ impl<'a> FnBuilder<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _))| n == field)
                     .ok_or_else(|| format!("unknown field `{st_name}.{field}`"))?;
-                let woff = struct_field_word_off_checked(self.checked, &st_name, fi) as u64;
+                let woff = struct_field_off(self.checked, &st_name, fi);
                 let sp = self.lower_struct_base_ptr(base, &st_name)?;
                 let fp = self.lower_buf_hdr_ptr(sp, woff);
                 let dp = self.new_val();
@@ -578,8 +403,7 @@ impl<'a> FnBuilder<'a> {
                             self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::Ptr });
                             return self.lower_buf_pop_option_into(hdr, &elem_ty, ename, dp);
                         } else {
-                            let esz = self.buf_elem_bytes(&elem_ty);
-                            let tmp = self.lower_buf_pop_agg(hdr, esz)?;
+                            let tmp = self.lower_buf_pop_agg(hdr, &elem_ty)?;
                             let dp = self.new_val();
                             self.emit(SsaInst::SlotLoad { dst: dp, slot: dst_slot, ty: SsaTy::Ptr });
                             self.emit_copy_words(dp, tmp, nwords);
@@ -732,11 +556,10 @@ impl<'a> FnBuilder<'a> {
         // Store Some tag = 0
         self.emit(SsaInst::MemStoreU64 { ptr: d2, idx: c0, val: c0 });
 
-        let elem_words = field_ty_word_count_checked(self.checked, elem_ty);
         if matches!(elem_ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Buf(_) | Ty::I128 | Ty::U128) {
             let src_p = self.emit_elem_ptr(dp, nl, elem_ty);
             let pay_dst = self.lower_buf_hdr_ptr(d2, 1);
-            self.emit_copy_words(pay_dst, src_p, elem_words);
+            self.emit_copy_value(pay_dst, src_p, elem_ty);
         } else {
             let ev = self.emit_typed_load(elem_ty, dp, nl);
             let packed = self.pack_field_to_u64(elem_ty, ev);
@@ -893,8 +716,7 @@ impl<'a> FnBuilder<'a> {
         self.emit(SsaInst::SlotLoad { dst: t1, slot: tmp_slot, ty: SsaTy::Ptr });
         self.emit(SsaInst::SlotLoad { dst: d1, slot: dst_slot, ty: SsaTy::Ptr });
         let pay_src = self.lower_buf_hdr_ptr(t1, 1);
-        let ok_words = field_ty_word_count_checked(self.checked, ok_ty);
-        self.emit_copy_words(d1, pay_src, ok_words);
+        self.emit_copy_value(d1, pay_src, ok_ty);
         Ok(())
     }
 
@@ -975,12 +797,11 @@ impl<'a> FnBuilder<'a> {
         // If Result<T, E>, copy error payload words from inner's word 1.. into sret word 1..
         if let Some((orig, args)) = self.checked.enum_origins.get(inner_ename) {
             if orig == "Result" && args.len() == 2 {
-                let err_words = field_ty_word_count_checked(self.checked, &args[1]);
                 let t_ptr = self.new_val();
                 self.emit(SsaInst::SlotLoad { dst: t_ptr, slot: tmp_slot, ty: SsaTy::Ptr });
                 let src_err = self.lower_buf_hdr_ptr(t_ptr, 1);
                 let dst_err = self.lower_buf_hdr_ptr(sret_ptr, 1);
-                self.emit_copy_words(dst_err, src_err, err_words);
+                self.emit_copy_value(dst_err, src_err, &args[1]);
             }
         }
         // Run ALL active defers and drop hooks in LIFO order before returning!
@@ -1084,13 +905,14 @@ impl<'a> FnBuilder<'a> {
     fn materialize_mem_field_loc(
         &mut self,
         base_ptr: ValId,
-        word_off: u64,
+        off: impl Into<MemOff>,
         ty: &Ty,
     ) -> VarLoc {
+        let off = off.into();
         match ty {
             Ty::I128 | Ty::U128 => {
-                let w0 = self.const_i64(word_off);
-                let w1 = self.const_i64(word_off + 1);
+                let w0 = self.const_i64(off.word());
+                let w1 = self.const_i64(off.word() + 1);
                 let lo = self.new_val();
                 let hi = self.new_val();
                 self.emit(SsaInst::MemLoadU64 { dst: lo, ptr: base_ptr, idx: w0 });
@@ -1102,13 +924,13 @@ impl<'a> FnBuilder<'a> {
                 VarLoc::Int128(ls, hs, matches!(ty, Ty::I128))
             }
             Ty::Struct(sn) => {
-                let fp = self.lower_buf_hdr_ptr(base_ptr, word_off);
+                let fp = self.lower_buf_hdr_ptr(base_ptr, off);
                 let slot = self.new_slot(SsaTy::Ptr);
                 self.emit(SsaInst::SlotStore { slot, val: fp });
                 VarLoc::StructPtr(sn.clone(), slot)
             }
             Ty::Enum(en) => {
-                let fp = self.lower_buf_hdr_ptr(base_ptr, word_off);
+                let fp = self.lower_buf_hdr_ptr(base_ptr, off);
                 let slot = self.new_slot(SsaTy::Ptr);
                 self.emit(SsaInst::SlotStore { slot, val: fp });
                 VarLoc::EnumPtr(en.clone(), slot)
@@ -1117,14 +939,14 @@ impl<'a> FnBuilder<'a> {
                 // Copy 3-word Buf header into a dedicated 24B stack alloca so the binding owns its header!
                 let hdr = self.new_val();
                 self.emit(SsaInst::Alloca { dst: hdr, bytes: 24 });
-                let src = self.lower_buf_hdr_ptr(base_ptr, word_off);
+                let src = self.lower_buf_hdr_ptr(base_ptr, off);
                 self.emit_copy_words(hdr, src, 3);
                 let hs = self.new_slot(SsaTy::I64);
                 self.emit(SsaInst::SlotStore { slot: hs, val: hdr });
                 VarLoc::Buf(hs, (**et).clone())
             }
             Ty::Box(inner) => {
-                let idx = self.const_i64(word_off);
+                let idx = self.const_i64(off.word());
                 let p = self.new_val();
                 self.emit(SsaInst::MemLoadU64 { dst: p, ptr: base_ptr, idx });
                 let ps = self.new_slot(SsaTy::I64);
@@ -1132,8 +954,8 @@ impl<'a> FnBuilder<'a> {
                 VarLoc::Box(ps, (**inner).clone())
             }
             Ty::SliceU8 | Ty::Str => {
-                let w0 = self.const_i64(word_off);
-                let w1 = self.const_i64(word_off + 1);
+                let w0 = self.const_i64(off.word());
+                let w1 = self.const_i64(off.word() + 1);
                 let p = self.new_val();
                 let l = self.new_val();
                 self.emit(SsaInst::MemLoadU64 { dst: p, ptr: base_ptr, idx: w0 });
@@ -1145,8 +967,8 @@ impl<'a> FnBuilder<'a> {
                 VarLoc::Slice(ps, ls, Ty::U8)
             }
             Ty::Slice(et) => {
-                let w0 = self.const_i64(word_off);
-                let w1 = self.const_i64(word_off + 1);
+                let w0 = self.const_i64(off.word());
+                let w1 = self.const_i64(off.word() + 1);
                 let p = self.new_val();
                 let l = self.new_val();
                 self.emit(SsaInst::MemLoadU64 { dst: p, ptr: base_ptr, idx: w0 });
@@ -1158,10 +980,7 @@ impl<'a> FnBuilder<'a> {
                 VarLoc::Slice(ps, ls, (**et).clone())
             }
             other => {
-                let idx = self.const_i64(word_off);
-                let raw = self.new_val();
-                self.emit(SsaInst::MemLoadU64 { dst: raw, ptr: base_ptr, idx });
-                let v = self.unpack_field_from_u64(other, raw);
+                let v = self.emit_load_field(base_ptr, off, other);
                 let st = ty_to_ssa_scalar(other);
                 let s = self.new_slot(st);
                 self.emit(SsaInst::SlotStore { slot: s, val: v });
@@ -1811,7 +1630,7 @@ impl<'a> FnBuilder<'a> {
                 let c1 = self.const_i64(1);
                 self.emit(SsaInst::SlotStore { slot: res_slot, val: c1 });
                 for (fi, (_, fty, _)) in sinfo.fields.iter().enumerate() {
-                    let woff = struct_field_word_off_checked(self.checked, sname, fi) as u64;
+                    let woff = struct_field_off(self.checked, sname, fi);
                     let cur = self.new_val();
                     self.emit(SsaInst::SlotLoad { dst: cur, slot: res_slot, ty: SsaTy::I64 });
                     let chk_bb = self.new_block(false);
@@ -2065,7 +1884,7 @@ impl<'a> FnBuilder<'a> {
                 let c0 = self.const_i64(0);
                 self.emit(SsaInst::SlotStore { slot: res_slot, val: c0 });
                 for (fi, (_, fty, _)) in sinfo.fields.iter().enumerate() {
-                    let woff = struct_field_word_off_checked(self.checked, sname, fi) as u64;
+                    let woff = struct_field_off(self.checked, sname, fi);
                     let cur = self.new_val();
                     self.emit(SsaInst::SlotLoad { dst: cur, slot: res_slot, ty: SsaTy::I64 });
                     let is_eq = self.new_val();
@@ -2203,7 +2022,7 @@ impl<'a> FnBuilder<'a> {
                 let seed = self.const_i64(0x517c_c1b7_2722_0a95);
                 self.emit(SsaInst::SlotStore { slot: acc_slot, val: seed });
                 for (fi, (_, fty, _)) in sinfo.fields.iter().enumerate() {
-                    let woff = struct_field_word_off_checked(self.checked, sname, fi) as u64;
+                    let woff = struct_field_off(self.checked, sname, fi);
                     let ptr = self.new_val();
                     self.emit(SsaInst::SlotLoad { dst: ptr, slot: *sp, ty: SsaTy::Ptr });
                     let floc = self.materialize_mem_field_loc(ptr, woff, fty);
@@ -2355,7 +2174,7 @@ impl<'a> FnBuilder<'a> {
                 self.emit(SsaInst::SlotLoad { dst: k0_init, slot: k0_s, ty: SsaTy::I64 });
                 self.emit(SsaInst::SlotStore { slot: acc_slot, val: k0_init });
                 for (fi, (_, fty, _)) in sinfo.fields.iter().enumerate() {
-                    let woff = struct_field_word_off_checked(self.checked, sname, fi) as u64;
+                    let woff = struct_field_off(self.checked, sname, fi);
                     let ptr = self.new_val();
                     self.emit(SsaInst::SlotLoad { dst: ptr, slot: *sp, ty: SsaTy::Ptr });
                     let floc = self.materialize_mem_field_loc(ptr, woff, fty);
@@ -3434,12 +3253,12 @@ fn synth_drop_helper_for_ty(
             } else if let Some(sinfo) = checked.structs.get(sn) {
                 for (fi, (_, fty, _)) in sinfo.fields.iter().enumerate() {
                     if ty_is_linear_checked(checked, fty) {
-                        let woff = struct_field_word_off_checked(checked, sn, fi) as u64;
+                        let off = struct_field_off(checked, sn, fi).bytes;
                         let p = h.ld_slot(sptr);
-                        let fp = if woff == 0 {
+                        let fp = if off == 0 {
                             p
                         } else {
-                            let co = h.ci(woff * 8);
+                            let co = h.ci(off);
                             h.bin(SsaBinOp::Add, p, co)
                         };
                         h.emit(SsaInst::Call {
@@ -3502,18 +3321,4 @@ fn synth_drop_helper_for_ty(
     }
 
     h.finish()
-}
-
-pub(super) fn buf_elem_bytes_checked(checked: &CheckedProgram, ty: &Ty) -> u64 {
-    match ty {
-        Ty::U8 | Ty::I8 => 1,
-        Ty::U16 | Ty::I16 => 2,
-        Ty::U32 | Ty::I32 | Ty::F32 | Ty::RefinedUsize { .. } => 4,
-        Ty::Struct(sn) => (struct_word_count_checked(checked, sn) as u64) * 8,
-        Ty::Enum(en) => (enum_word_count(checked, en) as u64) * 8,
-        Ty::Buf(_) => 24,
-        Ty::SliceU8 | Ty::Slice(_) | Ty::Str | Ty::I128 | Ty::U128 => 16,
-        Ty::Array(inner, n) => (array_word_count_checked(checked, inner, *n) as u64) * 8,
-        _ => 8,
-    }
 }
