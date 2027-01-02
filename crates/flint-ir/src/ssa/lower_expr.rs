@@ -625,6 +625,12 @@ impl<'a> FnBuilder<'a> {
                         _ => return Err(format!("cannot index `{bname}` in general SSA")),
                     }
                 }
+                if let Some((arr_p, elem_ty)) = self.lower_inner_array_ptr(base)? {
+                    let idx = self.new_val();
+                    self.emit(SsaInst::SlotLoad { dst: idx, slot: idx_slot, ty: SsaTy::I64 });
+                    let dst = self.emit_typed_load(&elem_ty, arr_p, idx);
+                    return Ok(Some(dst));
+                }
                 match self.infer_expr_ty(base) {
                     Ty::SliceU8 | Ty::Str => {
                         let (data_p, _) = self.lower_slice_expr(base)?;

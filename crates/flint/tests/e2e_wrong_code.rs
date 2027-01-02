@@ -125,3 +125,15 @@ fn assert_without_a_proof_is_an_error() {
     let (ok, msg) = check("proved", "fn f(x: u64) -> u64\n  requires x == 2\n  ensures result == 2\n{\n  assert x == 2\n  x\n} proof { omega }\n");
     assert!(ok, "{msg}");
 }
+
+/// `a[i][j] = v` wrote to a copy of `a[i]`, so the program lost the value with no error.
+#[test]
+fn a_store_to_an_inner_array_is_not_lost() {
+    for target in ["arm64", "wasm32"] {
+        let out = flint(&["test", "tests/wrong_code/nested_arrays.fl", "--target", target]);
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    let main = tests_as_main("tests/wrong_code/nested_arrays.fl", "Alloc");
+    run_on_x86(main.to_str().unwrap(), "nested_arrays");
+    let _ = std::fs::remove_file(main);
+}

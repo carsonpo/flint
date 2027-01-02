@@ -1,0 +1,62 @@
+// A store to an element of an inner array went to a copy of that array.
+struct S0 { f0: [4][1]u8, f1: u32 }
+fn ch(inout x: S0) { x.f0[2][0] = 255 }
+test "arraylit" {
+  let a = S0 { f0: [[0], [255], [74], [227]], f1: 0 }
+  let mut r = [a, a, a]
+  check r[0].f0[1][0] == 255
+}
+test "nested index set" {
+  let mut a = S0 { f0: [[0], [255], [74], [227]], f1: 0 }
+  a.f0[2][0] = 9
+  check a.f0[0][0] == 0
+  check a.f0[1][0] == 255
+  check a.f0[2][0] == 9
+  check a.f0[3][0] == 227
+}
+test "inout" {
+  let mut a = S0 { f0: [[0], [255], [74], [227]], f1: 0 }
+  ch(inout a)
+  check a.f0[1][0] == 255
+  check a.f0[2][0] == 255
+}
+test "inout elem" {
+  let a = S0 { f0: [[0], [255], [74], [227]], f1: 0 }
+  let mut r = [a, a, a]
+  ch(inout r[2])
+  check r[2].f0[1][0] == 255
+  check r[2].f0[2][0] == 255
+  check r[0].f0[1][0] == 255
+  check r[0].f0[2][0] == 74
+}
+struct Grid { cells: [2][2][2]u32 }
+
+test "three levels" {
+  let mut g = Grid { cells: [[[1, 2], [3, 4]], [[5, 6], [7, 8]]] }
+  g.cells[1][0][1] = 60
+  g.cells[0][1] = g.cells[1][0]
+  check g.cells[1][0][1] == 60 && g.cells[0][1][0] == 5
+  check g.cells[0][1][1] == 60 && g.cells[1][1][1] == 8
+}
+
+test "a local array of arrays" {
+  let mut m: [2][2]u8 = [[1, 2], [3, 4]]
+  for i in 0..2 {
+    m[i][i] = 9
+  }
+  check m[0][0] == 9 && m[0][1] == 2 && m[1][0] == 3 && m[1][1] == 9
+}
+
+test "arrays in the elements of a buffer" {
+  provide { Alloc } {
+    let mut b: Buf<Grid> = Buf::new()
+    b.push(Grid { cells: [[[1, 2], [3, 4]], [[5, 6], [7, 8]]] })
+    b.push(Grid { cells: [[[1, 2], [3, 4]], [[5, 6], [7, 8]]] })
+    check b.len == 2
+    if b.len == 2 {
+      b[1].cells[1][0][0] = 50
+      check b[1].cells[1][0][0] == 50 && b[0].cells[1][0][0] == 5 && b[1].cells[1][0][1] == 6
+    }
+    b.free()
+  }
+}

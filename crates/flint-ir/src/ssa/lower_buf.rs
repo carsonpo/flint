@@ -290,6 +290,15 @@ impl<'a> FnBuilder<'a> {
         Some((sptr, word_off, (**inner).clone(), *len))
     }
 
+    /// For `a[i]` whose elements are arrays: the address of that inner array, and the type of its
+    /// elements. Without this, `a[i][j] = v` would write to a copy of the inner array.
+    pub(super) fn lower_inner_array_ptr(&mut self, e: &Expr) -> Result<Option<(ValId, Ty)>, String> {
+        let ExprKind::Index { base, index } = &e.kind else { return Ok(None) };
+        let Ty::Array(elem_ty, _) = self.infer_expr_ty(e) else { return Ok(None) };
+        let (ptr, _) = self.lower_index_elem_ptr(base, index)?;
+        Ok(Some((ptr, *elem_ty)))
+    }
+
     /// Resolve `base[index]` into `(elem_ptr, elem_ty)` for `Buf<T>`, `s.buf`, `a.b.buf`, `Slice<T>`, `s.slice`, `s.arr`, or `[N]T`.
     pub(super) fn lower_index_elem_ptr(&mut self, base: &Expr, index: &Expr) -> Result<(ValId, Ty), String> {
         let idx0 = self.lower_expr_scalar(index)?.ok_or("index void")?;
@@ -351,6 +360,12 @@ impl<'a> FnBuilder<'a> {
                     return Ok((ep, *elem_ty));
                 }
             }
+        }
+        if let Some((arr_p, elem_ty)) = self.lower_inner_array_ptr(base)? {
+            let idx = self.new_val();
+            self.emit(SsaInst::SlotLoad { dst: idx, slot: idx_slot, ty: SsaTy::I64 });
+            let ep = self.emit_elem_ptr(arr_p, idx, &elem_ty);
+            return Ok((ep, elem_ty));
         }
         if let Ty::Array(elem_ty, arr_len) = self.infer_expr_ty(base) {
             if let Some(ro_p) = self.try_lower_const_array_ptr(base, &elem_ty, arr_len) {

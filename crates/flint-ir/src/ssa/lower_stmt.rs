@@ -1294,6 +1294,7 @@ impl<'a> FnBuilder<'a> {
                         | Ty::SliceU8
                         | Ty::Slice(_)
                         | Ty::Str
+                        | Ty::Array(_, _)
                 ) {
                     self.store_expr_into_mem(value, &elem_ty, ep, 0)
                 } else {
