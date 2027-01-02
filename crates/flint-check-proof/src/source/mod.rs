@@ -42,6 +42,44 @@ use spec_unfold::augment_hyps_with_recursive_spec_axioms;
 
 pub(crate) use ast::{Gap, ParsedTheorem, SourceBindReport};
 
+/// `f` with `simp_f` applied to the condition of each `if`-value in its terms. `simp_f` itself does
+/// not go into terms, and the prover and this checker write a negated `&&` or `||` there in
+/// different ways (`!(p && q)` and `!p || !q`). The result is equivalent to `f`, thus two formulas
+/// with the same result are equivalent. Only the comparison uses it: the proof is checked against
+/// the goal of the trace.
+fn with_simp_conds(f: &Formula) -> Formula {
+    let t = term_with_simp_conds;
+    let b = |x: &Formula| Box::new(with_simp_conds(x));
+    match f {
+        Formula::True | Formula::False => f.clone(),
+        Formula::Cmp(op, x, y) => Formula::Cmp(*op, t(x), t(y)),
+        Formula::Not(x) => Formula::Not(b(x)),
+        Formula::And(fs) => Formula::And(fs.iter().map(with_simp_conds).collect()),
+        Formula::Or(fs) => Formula::Or(fs.iter().map(with_simp_conds).collect()),
+        Formula::Implies(x, y) => Formula::Implies(b(x), b(y)),
+        Formula::Forall { var, lo, hi, body } => Formula::Forall { var: var.clone(), lo: t(lo), hi: t(hi), body: b(body) },
+        Formula::Exists { var, lo, hi, body } => Formula::Exists { var: var.clone(), lo: t(lo), hi: t(hi), body: b(body) },
+    }
+}
+
+fn term_with_simp_conds(t: &Term) -> Term {
+    let s = |x: &Term| Box::new(term_with_simp_conds(x));
+    match t {
+        Term::Int(_) | Term::Var(_) | Term::Len(_) => t.clone(),
+        Term::Bin(op, x, y) => Term::Bin(*op, s(x), s(y)),
+        Term::Select(a, i) => Term::Select(a.clone(), s(i)),
+        Term::Ite(c, x, y) => Term::Ite(Box::new(simp_f(&with_simp_conds(c))), s(x), s(y)),
+        Term::RangeCount(a, n, lo, hi) => Term::RangeCount(a.clone(), s(n), s(lo), s(hi)),
+        Term::RangeProd(a, lo, hi) => Term::RangeProd(a.clone(), s(lo), s(hi)),
+        Term::Uninterp(n, args) => Term::Uninterp(n.clone(), args.iter().map(term_with_simp_conds).collect()),
+    }
+}
+
+/// The two formulas are equal, or equal when the conditions in their terms are simplified.
+fn same_formula(x: &Formula, y: &Formula) -> bool {
+    x == y || with_simp_conds(x) == with_simp_conds(y)
+}
+
 fn match_vcs_1to1(expected: &[ExpectedVc], trace_vcs: &[&VerifiedVc]) -> Result<(), String> {
     let mut matched = vec![false; trace_vcs.len()];
     for exp in expected {
@@ -53,8 +91,9 @@ fn match_vcs_1to1(expected: &[ExpectedVc], trace_vcs: &[&VerifiedVc]) -> Result<
                 && tv.item == exp.item
                 && (tv.obligation == exp.obligation || (exp.obligation.ends_with("::assert") && tv.obligation.starts_with(&format!("{}(", exp.obligation))))
                 && tv.arr_bounds == exp.arr_bounds
-                && tv.hyps == exp_hyps
-                && tv.goal == exp_goal
+                && tv.hyps.len() == exp_hyps.len()
+                && tv.hyps.iter().zip(&exp_hyps).all(|(x, y)| same_formula(x, y))
+                && same_formula(&tv.goal, &exp_goal)
         });
         let Some((ti, _)) = found else {
             return Err(format!(
@@ -448,4 +487,34 @@ pub(crate) fn verify_against_source(
         unproven_termination_deps,
         gaps,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The source hash refuses a changed file first, so this examines the comparison alone.
+    #[test]
+    fn conditions_of_if_values_compare_by_meaning() {
+        let is = |v: &str, n: u128| Formula::Cmp(CmpOp::Eq, Term::Var(v.into()), Term::Int(BigInt::from_u128(n)));
+        let (p, q) = (|| is("a", 2), || is("c", 1));
+        let not = |f: Formula| Formula::Not(Box::new(f));
+        let goal = |c: Formula| {
+            let n = |v| Box::new(Term::Int(BigInt::from_u128(v)));
+            let arg = Term::Ite(Box::new(c), n(1), n(0));
+            Formula::Cmp(CmpOp::Eq, Term::Uninterp("f".into(), vec![arg]), Term::Var("r".into()))
+        };
+        let traced = goal(not(Formula::And(vec![p(), q()])));
+        assert!(same_formula(&traced, &goal(Formula::Or(vec![Formula::not_f(p()), Formula::not_f(q())]))));
+        for other in [
+            not(Formula::Or(vec![p(), q()])),
+            Formula::And(vec![p(), q()]),
+            Formula::And(vec![Formula::not_f(p()), Formula::not_f(q())]),
+            not(Formula::And(vec![p(), is("c", 2)])),
+            Formula::not_f(p()),
+            Formula::True,
+        ] {
+            assert!(!same_formula(&traced, &goal(other)));
+        }
+    }
 }

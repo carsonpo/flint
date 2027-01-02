@@ -65,3 +65,29 @@ fn main() -> i32 with { Alloc } {
 ";
     accept("bag", src);
 }
+
+/// The prover keeps `!(p && q)` in the value of the function, and the checker writes `!p || !q`.
+#[test]
+fn a_negated_choice_can_be_a_value() {
+    let src = |body: &str, spec: &str| {
+        format!(
+            "spec fn s(a: u64, b: u64, c: u64, k: u64) -> bool\n  decreases k\n\
+             {{ if k > 0 {{ s(a, b, c, k - 1) }} else {{ {spec} }} }}\n\
+             fn g(a: u64, b: u64, c: u64) -> bool\n  ensures result == s(a, b, c, 0)\n\
+             {{\n  {body}\n}} proof {{ omega }}\n"
+        )
+    };
+    for (name, body, yes, no) in [
+        ("not_and", "!(a == 2 && c == 1)", "2", "3"),
+        ("not_or", "!(a == 2 || c == 1)", "2", "3"),
+        ("and_not_and", "a == 1 && b < c && !(a == 1 && c == 1)", "1", "0"),
+        ("nested", "!(a == 2 && (c == 1 || !(b < c && a < c)))", "2", "3"),
+    ] {
+        let first = body.find("a == ").unwrap();
+        let spec = format!("{}a == @{}", &body[..first], &body[first + 6..]);
+        twin(name, &src(body, &spec), yes, no);
+    }
+    // `&&` in place of `||` must not become the same condition.
+    let not = |op: &str| format!("!(a == 2 {op} c == 1)");
+    twin("not_op", &src(&not("&&"), "!(a == 2 @ c == 1)"), "&&", "||");
+}
