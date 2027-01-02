@@ -524,3 +524,145 @@ console.log("WASM_HEAP_OK pure_reset_ok");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A buffer that grows must not leave most of the memory unused. Before, one buffer could use four
+/// times the size of its data: each new block was larger than all the released ones together.
+#[test]
+fn wasm32_growing_buffers_extend_in_place_and_keep_their_data() {
+    let src = r#"pub fn grow_one(n: usize) -> u64 with { Alloc } {
+  let mut a: Buf<u64> = Buf::new()
+  for i in 0..n {
+    a.push(i as u64)
+  }
+  let r = a.len as u64
+  a.free()
+  r
+}
+
+pub fn grow_two(n: usize) -> u64 with { Alloc } {
+  let mut a: Buf<u64> = Buf::new()
+  let mut b: Buf<u64> = Buf::new()
+  for i in 0..n {
+    a.push(i as u64)
+    b.push(i as u64)
+  }
+  let r = (a.len + b.len) as u64
+  a.free()
+  b.free()
+  r
+}
+
+// Random growth of 6 buffers. Each element says to which buffer and position it belongs.
+pub fn mix(seed: u64, steps: usize) -> u64 with { Alloc } {
+  let mut a: Buf<u64> = Buf::new()
+  let mut b: Buf<u64> = Buf::new()
+  let mut c: Buf<u32> = Buf::new()
+  let mut d: Buf<u8> = Buf::new()
+  let mut s = seed
+  let mut bad: u64 = 0
+  for i in 0..steps {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    let n = ((s >> 8) % 700) as usize
+    let k = s % 9
+    if k < 2 {
+      for j in 0..n { a.push((a.len as u64) * 3 + 1) }
+    } else if k < 4 {
+      for j in 0..n { b.push((b.len as u64) * 5 + 2) }
+    } else if k < 6 {
+      for j in 0..n { c.push(((c.len * 7 + 3) % 1000003) as u32) }
+    } else if k < 8 {
+      for j in 0..n { d.push(((d.len * 11 + 4) % 251) as u8) }
+    } else {
+      // all data must be correct before a buffer starts again
+      for j in 0..a.len { if a[j] != (j as u64) * 3 + 1 { bad = bad + 1 } }
+      for j in 0..b.len { if b[j] != (j as u64) * 5 + 2 { bad = bad + 1 } }
+      for j in 0..c.len { if c[j] != ((j * 7 + 3) % 1000003) as u32 { bad = bad + 1 } }
+      for j in 0..d.len { if d[j] != ((j * 11 + 4) % 251) as u8 { bad = bad + 1 } }
+      if n % 4 == 0 { reset_u64(inout a) }
+      if n % 4 == 1 { reset_u64(inout b) }
+      if n % 4 == 2 { reset_u32(inout c) }
+      if n % 4 == 3 { reset_u8(inout d) }
+    }
+  }
+  a.free()
+  b.free()
+  c.free()
+  d.free()
+  bad
+}
+
+fn reset_u64(inout b: Buf<u64>) with { Alloc } {
+  b.free()
+  b = Buf::new()
+}
+
+fn reset_u32(inout b: Buf<u32>) with { Alloc } {
+  b.free()
+  b = Buf::new()
+}
+
+fn reset_u8(inout b: Buf<u8>) with { Alloc } {
+  b.free()
+  b = Buf::new()
+}
+
+// Four buffers grow together.
+pub fn grow_four(n: usize) -> u64 with { Alloc } {
+  let mut a: Buf<u64> = Buf::new()
+  let mut b: Buf<u64> = Buf::new()
+  let mut c: Buf<u64> = Buf::new()
+  let mut d: Buf<u64> = Buf::new()
+  for i in 0..n {
+    a.push(i as u64)
+    b.push(i as u64)
+    c.push(i as u64)
+    d.push(i as u64)
+  }
+  a.free()
+  b.free()
+  c.free()
+  d.free()
+  0
+}
+"#;
+    let script = r#"
+const fs = require('fs');
+const assert = require('assert');
+const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const fresh = () => new WebAssembly.Instance(mod, {}).exports;
+
+for (const [name, bytes, limit] of [['grow_one', 8, 1.6], ['grow_two', 16, 2.3], ['grow_four', 32, 2.3]]) {
+  for (const n of [300000, 524289, 700001, 1048577]) {
+    const e = fresh();
+    e[name](n);
+    const ratio = e.memory.buffer.byteLength / (n * bytes);
+    assert.ok(ratio < limit, `${name}(${n}) uses ${ratio.toFixed(2)} times its data`);
+  }
+}
+
+// Random growth and release of four buffers. `mix` counts the elements with wrong data.
+for (let seed = 1n; seed <= 60n; seed++) {
+  const e = fresh();
+  assert.strictEqual(e.mix((seed * 0x9E3779B97F4A7C15n) & 0x7fffffffffffffffn, 500), 0n);
+  // All is released now, so the same work again needs no more memory.
+  e.mix(77n, 300);
+  const size = e.memory.buffer.byteLength;
+  for (let i = 0; i < 3; i++) assert.strictEqual(e.mix(77n, 300), 0n);
+  assert.strictEqual(e.memory.buffer.byteLength, size, 'memory leak');
+}
+console.log('WASM_HEAP_OK');
+"#;
+    let dir = fresh_temp_dir("grow");
+    let src_path = dir.join("grow.fl");
+    let script_path = dir.join("grow.cjs");
+    std::fs::write(&src_path, src).expect("write source");
+    std::fs::write(&script_path, script).expect("write script");
+    for oz in [false, true] {
+        let wasm = dir.join(format!("grow_{oz}.wasm"));
+        build_wasm(&src_path, &wasm, oz);
+        run_js_on_runtimes(&script_path, &wasm, &format!("grow oz={oz}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

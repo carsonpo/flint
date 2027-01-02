@@ -11,6 +11,8 @@ pub fn verify_ssa_program(prog: &SsaProgram) -> Result<(), String> {
     known.insert("dlopen", (2, SsaTy::I64));
     known.insert("dlsym", (2, SsaTy::I64));
     known.insert("dlclose", (1, SsaTy::I64));
+    // The WebAssembly runtime has it. Only `__flint_buf_grow` calls it.
+    known.insert("__flint_extend", (2, SsaTy::I64));
     for f in &prog.funcs {
         known.insert(&f.name, (f.params.len(), f.ret));
         defined_c_abi.insert(&f.name, f.c_abi.as_ref().map(|c| c.params.len()));
@@ -436,6 +438,72 @@ pub(super) fn synth_buf_grow_fn(is_wasm: bool) -> SsaFn {
         inline_exit: None,
     };
 
+    let mut blocks = vec![bb0, bb1, bb2, bb3, bb4, bb5];
+    if is_wasm {
+        // A large buffer grows by one half: blocks that it released can then become large enough
+        // for a later size. If each size is twice the last one, they never do.
+        let (big, large, half, step) = (nv(), nv(), nv(), nv());
+        blocks[2].insts = vec![
+            SsaInst::SlotLoad { dst: nc2, slot: s_ncap, ty: SsaTy::I64 },
+            SsaInst::ConstI64 { dst: big, val: 4096 },
+            SsaInst::BinOp { dst: large, op: SsaBinOp::Ge, lhs: nc2, rhs: big },
+            SsaInst::BinOp { dst: half, op: SsaBinOp::Shr, lhs: nc2, rhs: large },
+            SsaInst::BinOp { dst: step, op: SsaBinOp::Add, lhs: nc2, rhs: half },
+            SsaInst::SlotStore { slot: s_ncap, val: step },
+        ];
+        // bb3 first asks the allocator to extend the old block in place. bb6: it did, so only
+        // the capacity changes. bb7: the rest of bb3, which allocates and copies.
+        let (old, bytes, extended) = (nv(), nv(), nv());
+        let (cap, esz, hdr) = (nv(), nv(), nv());
+        let rest = std::mem::replace(
+            &mut blocks[3].insts,
+            vec![
+                SsaInst::SlotLoad { dst: hdr, slot: s_hdr, ty: SsaTy::I64 },
+                SsaInst::MemLoadU64 { dst: old, ptr: hdr, idx: c0 },
+                SsaInst::SlotLoad { dst: cap, slot: s_ncap, ty: SsaTy::I64 },
+                SsaInst::SlotLoad { dst: esz, slot: s_esz, ty: SsaTy::I64 },
+                SsaInst::BinOp { dst: bytes, op: SsaBinOp::Mul, lhs: cap, rhs: esz },
+                SsaInst::Call {
+                    dst: Some(extended),
+                    callee: "__flint_extend".to_string(),
+                    args: vec![old, bytes],
+                    ret_ty: SsaTy::I64,
+                },
+            ],
+        );
+        let rest_term = std::mem::replace(
+            &mut blocks[3].term,
+            Terminator::Branch {
+                cond: extended,
+                then_bb: BlockId(6),
+                then_args: Vec::new(),
+                else_bb: BlockId(7),
+                else_args: Vec::new(),
+            },
+        );
+        let (hdr6, cap6) = (nv(), nv());
+        blocks.push(SsaBlock {
+            id: BlockId(6),
+            params: Vec::new(),
+            insts: vec![
+                SsaInst::SlotLoad { dst: hdr6, slot: s_hdr, ty: SsaTy::I64 },
+                SsaInst::SlotLoad { dst: cap6, slot: s_ncap, ty: SsaTy::I64 },
+                SsaInst::MemStoreU64 { ptr: hdr6, idx: c2, val: cap6 },
+            ],
+            term: Terminator::Return(None),
+            is_loop_header: false,
+            inline_exit: None,
+        });
+        blocks.push(SsaBlock {
+            id: BlockId(7),
+            params: Vec::new(),
+            insts: rest,
+            term: rest_term,
+            is_loop_header: false,
+            inline_exit: None,
+        });
+    }
+
     SsaFn {
         name: "__flint_buf_grow".to_string(),
         export_name: None,
@@ -448,7 +516,7 @@ pub(super) fn synth_buf_grow_fn(is_wasm: bool) -> SsaFn {
         slots,
         inline_hint: InlineHint::Never,
         c_abi: None,
-        blocks: vec![bb0, bb1, bb2, bb3, bb4, bb5],
+        blocks,
         next_val,
     }
 }

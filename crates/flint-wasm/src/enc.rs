@@ -144,6 +144,7 @@ pub fn compile_wasm_with_options(
     let mut uses_alloc = false;
     let mut uses_alloc_zero = false;
     let mut uses_free = false;
+    let mut uses_extend = false;
     let mut live_str_indices: BTreeSet<u32> = BTreeSet::new();
     for f in &live_fns {
         for blk in &f.blocks {
@@ -155,6 +156,7 @@ pub fn compile_wasm_with_options(
                         uses_alloc_zero = true;
                     }
                     SsaInst::Free { .. } => uses_free = true,
+                    SsaInst::Call { callee, .. } if callee == "__flint_extend" => uses_extend = true,
                     SsaInst::StrPtr { str_idx, .. } => {
                         live_str_indices.insert(*str_idx);
                     }
@@ -271,6 +273,11 @@ pub fn compile_wasm_with_options(
         let free_params = if free_has_size_param { vec![VAL_I32, VAL_I32] } else { vec![VAL_I32] };
         defined_type_indices.push(intern_type(free_params, vec![]));
     }
+    if uses_extend {
+        fn_indices.insert("__flint_extend".to_string(), fn_indices.len() as u32);
+        fn_param_tys.insert("__flint_extend".to_string(), vec![SsaTy::Ptr, SsaTy::I64]);
+        defined_type_indices.push(intern_type(vec![VAL_I32, VAL_I64], vec![VAL_I64]));
+    }
     if emit_alloc_zero {
         alloc_zero_fn_idx = fn_indices.len() as u32;
         fn_indices.insert("__flint_alloc_zero".to_string(), alloc_zero_fn_idx);
@@ -361,6 +368,9 @@ pub fn compile_wasm_with_options(
     }
     if emit_free {
         bodies.push(emit_free_body(heap_base, free_has_size_param));
+    }
+    if uses_extend {
+        bodies.push(emit_extend_body(heap_base));
     }
     if emit_alloc_zero {
         bodies.push(emit_alloc_zero_body(alloc_fn_idx));
@@ -1050,6 +1060,216 @@ fn emit_free_body(heap_base: i32, has_size_param: bool) -> Vec<u8> {
 
     b.push(0x0B); // end merged-left if
     b.push(0x0B); // end func
+    b
+}
+
+/// `__flint_extend(ptr: i32, size: i64) -> i64`: makes the block at `ptr` hold `size` bytes without
+/// moving it. Gives 1 if it did, and 0 if the caller must allocate a new block and copy.
+///
+/// A block can grow if it is the last one before `__heap_ptr`, or if a large enough free block
+/// starts where it ends. Without this, each doubling of a `Buf` needs a block that is larger than
+/// all the blocks which it freed before, so that memory is never used again.
+fn emit_extend_body(heap_base: i32) -> Vec<u8> {
+    const PTR: u32 = 0;
+    const SIZE: u32 = 1;
+    const BLK: u32 = 2;
+    const REQ: u32 = 3;
+    const CUR: u32 = 4;
+    const END: u32 = 5;
+    const PREV: u32 = 6;
+    const NODE: u32 = 7;
+    const NEXT: u32 = 8;
+    const LINK: u32 = 9;
+
+    let mut b = Vec::new();
+    put_uleb(&mut b, 1);
+    put_uleb(&mut b, 8);
+    b.push(VAL_I32);
+
+    let get = |b: &mut Vec<u8>, l: u32| { b.push(0x20); put_uleb(b, l); };
+    let set = |b: &mut Vec<u8>, l: u32| { b.push(0x21); put_uleb(b, l); };
+    let int = |b: &mut Vec<u8>, v: i32| { b.push(0x41); put_sleb32(b, v); };
+    let load = |b: &mut Vec<u8>, off: u32| { b.extend([0x28, 0x02]); put_uleb(b, off); };
+    let store = |b: &mut Vec<u8>, off: u32| { b.extend([0x36, 0x02]); put_uleb(b, off); };
+    let global_get = |b: &mut Vec<u8>, g: u32| { b.push(0x23); put_uleb(b, g); };
+    let global_set = |b: &mut Vec<u8>, g: u32| { b.push(0x24); put_uleb(b, g); };
+    // if <condition on the stack> { return value }
+    let return_if = |b: &mut Vec<u8>, v: u8| b.extend([0x04, 0x40, 0x42, v, 0x0F, 0x0B]);
+    const ADD: u8 = 0x6A;
+    const SUB: u8 = 0x6B;
+    const AND: u8 = 0x71;
+    const NE: u8 = 0x47;
+    const LT_U: u8 = 0x49;
+    const GT_U: u8 = 0x4B;
+    const LE_U: u8 = 0x4D;
+
+    // A size that is too large is for `__flint_alloc`, which traps.
+    get(&mut b, SIZE);
+    b.push(0x42);
+    put_sleb64(&mut b, MAX_ALLOC_BYTES as i64);
+    b.push(0x56); // i64.gt_u
+    return_if(&mut b, 0);
+
+    // The same tests as in `__flint_free`: a null or static pointer, or not an allocated block.
+    get(&mut b, PTR);
+    int(&mut b, heap_base + HEAP_HDR_SIZE);
+    b.push(LT_U);
+    return_if(&mut b, 0);
+    get(&mut b, PTR);
+    int(&mut b, HEAP_HDR_SIZE);
+    b.push(SUB);
+    set(&mut b, BLK);
+    get(&mut b, BLK);
+    load(&mut b, 4);
+    int(&mut b, ALLOC_MAGIC);
+    b.push(NE);
+    return_if(&mut b, 0);
+
+    // req = (size + 31) & !15; the block can have this space already
+    get(&mut b, SIZE);
+    b.push(0xA7); // i32.wrap_i64
+    int(&mut b, HEAP_HDR_SIZE + 15);
+    b.push(ADD);
+    int(&mut b, !15);
+    b.push(AND);
+    set(&mut b, REQ);
+    get(&mut b, BLK);
+    load(&mut b, 0);
+    set(&mut b, CUR);
+    get(&mut b, REQ);
+    get(&mut b, CUR);
+    b.push(LE_U);
+    return_if(&mut b, 1);
+
+    get(&mut b, BLK);
+    get(&mut b, CUR);
+    b.push(ADD);
+    set(&mut b, END);
+
+    // The last block: move __heap_ptr.
+    get(&mut b, END);
+    global_get(&mut b, 0);
+    b.push(0x46); // i32.eq
+    b.extend([0x04, 0x40]);
+    {
+        get(&mut b, BLK);
+        get(&mut b, REQ);
+        b.push(ADD);
+        set(&mut b, END);
+        get(&mut b, END); // more than 4 GiB
+        get(&mut b, BLK);
+        b.push(LT_U);
+        return_if(&mut b, 0);
+        get(&mut b, END);
+        b.extend([0x3F, 0x00]); // memory.size
+        int(&mut b, 16);
+        b.push(0x74); // i32.shl
+        b.push(GT_U);
+        b.extend([0x04, 0x40]);
+        {
+            // pages = (end + 65535) >> 16 - memory.size, without a carry out of 32 bits
+            get(&mut b, END);
+            int(&mut b, 1);
+            b.push(SUB);
+            int(&mut b, 16);
+            b.push(0x76); // i32.shr_u
+            int(&mut b, 1);
+            b.push(ADD);
+            b.extend([0x3F, 0x00]);
+            b.push(SUB);
+            b.extend([0x40, 0x00]); // memory.grow
+            int(&mut b, -1);
+            b.push(0x46);
+            return_if(&mut b, 0);
+        }
+        b.push(0x0B);
+        get(&mut b, END);
+        global_set(&mut b, 0);
+        get(&mut b, BLK);
+        get(&mut b, REQ);
+        store(&mut b, 0);
+        b.extend([0x42, 1, 0x0F]); // return 1
+    }
+    b.push(0x0B);
+
+    // Find the free block that starts at `end`. The list is sorted by address.
+    global_get(&mut b, 2);
+    set(&mut b, NODE);
+    b.extend([0x02, 0x40, 0x03, 0x40]); // block loop
+    get(&mut b, NODE);
+    b.push(0x45); // i32.eqz
+    b.extend([0x0D, 1]);
+    get(&mut b, NODE);
+    get(&mut b, END);
+    b.push(0x4F); // i32.ge_u
+    b.extend([0x0D, 1]);
+    get(&mut b, NODE);
+    set(&mut b, PREV);
+    get(&mut b, NODE);
+    load(&mut b, 0);
+    set(&mut b, NODE);
+    b.extend([0x0C, 0, 0x0B, 0x0B]);
+    get(&mut b, NODE);
+    get(&mut b, END);
+    b.push(NE);
+    return_if(&mut b, 0);
+
+    // cur = the size of both blocks
+    get(&mut b, CUR);
+    get(&mut b, NODE);
+    load(&mut b, 4);
+    b.push(ADD);
+    set(&mut b, CUR);
+    get(&mut b, CUR);
+    get(&mut b, REQ);
+    b.push(LT_U);
+    return_if(&mut b, 0);
+    get(&mut b, NODE);
+    load(&mut b, 0);
+    set(&mut b, NEXT);
+
+    // link = the block that replaces `node` in the list: the rest of it, or its successor
+    get(&mut b, CUR);
+    get(&mut b, REQ);
+    b.push(SUB);
+    int(&mut b, HEAP_HDR_SIZE + 16);
+    b.push(LT_U);
+    b.extend([0x04, 0x40]);
+    {
+        get(&mut b, CUR);
+        set(&mut b, REQ);
+        get(&mut b, NEXT);
+        set(&mut b, LINK);
+    }
+    b.push(0x05);
+    {
+        get(&mut b, BLK);
+        get(&mut b, REQ);
+        b.push(ADD);
+        set(&mut b, LINK);
+        get(&mut b, LINK);
+        get(&mut b, NEXT);
+        store(&mut b, 0);
+        get(&mut b, LINK);
+        get(&mut b, CUR);
+        get(&mut b, REQ);
+        b.push(SUB);
+        store(&mut b, 4);
+    }
+    b.push(0x0B);
+    get(&mut b, PREV);
+    b.extend([0x04, 0x40]);
+    get(&mut b, PREV);
+    get(&mut b, LINK);
+    store(&mut b, 0);
+    b.push(0x05);
+    get(&mut b, LINK);
+    global_set(&mut b, 2);
+    b.push(0x0B);
+    get(&mut b, BLK);
+    get(&mut b, REQ);
+    store(&mut b, 0);
+    b.extend([0x42, 1, 0x0B]);
     b
 }
 
