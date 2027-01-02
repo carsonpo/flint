@@ -92,7 +92,9 @@ If your program loads WebAssembly itself, use `--no-glue`:
 flint build --target wasm32 --no-glue dot.fl -o dot.wasm
 ```
 
-WebAssembly builds recycle freed heap blocks via a coalescing free list. Even with `--no-glue` and `-Oz`, every module exports `__flint_reset_heap()` so a host can reset linear memory cleanly between independent calls without growing the heap.
+A program in WebAssembly uses released memory again. A buffer that grows extends its own block if the memory after it is free. If not, it moves to a new block.
+
+Each module exports `__flint_reset_heap()`, also with `--no-glue` and `-Oz`. Call it between two independent calls to release all memory of the module.
 
 ## Set the stack size
 

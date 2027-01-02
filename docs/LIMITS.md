@@ -54,6 +54,6 @@ This page is for Flint 0.1. Examine it before you select Flint for a project.
 ## Proofs
 
 - The prover works with integers. It cannot prove facts about `f32` and `f64`.
-- A proof cannot use text (`str`), `?` or `defer`. Refer to [What you cannot use in a proof](VERIFICATION.md#what-you-cannot-use-in-a-proof).
+- A proof cannot use `swap`, `size_of`, text (`str`), `?` or `defer`. Refer to [What you cannot use in a proof](VERIFICATION.md#what-you-cannot-use-in-a-proof).
 - The second program that examines a proof cannot make the question for some correct functions. Then it stops with an error.
 - A large proof takes time. [The largest proofs](VERIFIED.md#the-time-for-a-proof) in this repository take approximately 4 seconds on an M3 Ultra. The compiler keeps the result in a cache.

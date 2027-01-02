@@ -32,7 +32,7 @@ NumPy is optional. The module reads the array memory directly and does not copy 
 
 ## Return a struct
 
-A plain struct becomes a Python class with the same fields.
+A plain struct becomes a Python class with the same fields. A field that is an array takes a list or a tuple.
 
 ```flint title="stats.fl"
 struct Stats { len: usize, sum: f32, peak: f32 }

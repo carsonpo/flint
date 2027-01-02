@@ -81,10 +81,25 @@ error[F222]: linear value `b` (`Buf<u8>`) dropped without being consumed
 | `b.pop()` | Remove the last element and return it. If the buffer is empty, the result is 0. |
 | `b.extend_slice(xs)` | Add a copy of each element in a slice. |
 | `b.resize(n, v)`, `b.fill(v)`, `b.clear()` | Change the length, or change all elements. |
+| `b.swap(i, j)` | Exchange two elements. |
 | `b.as_slice()`, `b.slice(lo, hi)` | A read-only view. |
 | `b.free()` | Release the memory. |
 
 If there is not sufficient memory for a buffer, the program stops.
+
+`swap` copies no element to a new owner, so you can also use it when the elements own memory. The compiler must know that both indexes are in range:
+
+```flint
+fn reverse(inout b: Buf<u32>) {
+  let n = b.len
+  for i in 0..n / 2 {
+    let j = n - 1 - i
+    if i < b.len && j < b.len { b.swap(i, j) }
+  }
+}
+```
+
+You cannot use `swap` in a function that has a proof.
 
 ## Linear structs
 

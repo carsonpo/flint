@@ -296,6 +296,8 @@ The compiler rejects a proof that uses one of these. It does not ignore them.
 |---|---|
 | `f32`, `f64` and `str` | Use integers, and `Slice<u8>` for text. |
 | `?`, `defer` and `while let` | Use `match` and `while`. |
+| `swap` | Use three assignments: `let t = b[i]`, `b[i] = b[j]` and `b[j] = t`. |
+| `size_of` | Write the number, and examine it in a test. |
 | `Buf<T>::zeros` | Use `Buf<T>::new` and `push`. Or let the caller make the buffer, and use it as `inout`. |
 | A `const` that is an array | Put the array in the function: `let t: [3]u8 = [1, 2, 3]`. |
 | An `enum` that contains a `Buf`, a `Slice`, an array or a field with a limited range | Keep these in a struct, and put only numbers in the `enum`. |

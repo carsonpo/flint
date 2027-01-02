@@ -146,6 +146,32 @@ If a struct owns memory, declare it as `linear struct`. Refer to [Memory](MEMORY
 
 Nested field reads and writes work directly (`a.b.c`, `items[i].span.file`), and you can call `inout self` methods or pass `inout` arguments directly on `Buf<T>` elements (`items[i].bump()`).
 
+### Size in memory
+
+A struct has the same layout as in C. Each field uses only the bytes that its type needs, and the fields stay in the order of the source. `size_of::<T>()` gives the distance in bytes between two elements of a `Buf<T>`.
+
+```flint
+struct Token { kind: u8, flags: u8, width: u16, offset: u32 }
+
+test "the size of a token" {
+  check size_of::<Token>() == 8
+  check size_of::<bool>() == 1
+}
+```
+
+| Type | Bytes |
+|---|---|
+| `bool`, `u8`, `i8` | 1 |
+| `u16`, `i16` | 2 |
+| `u32`, `i32`, `f32` | 4 |
+| `u64`, `i64`, `usize`, `isize`, `f64`, `Box<T>` | 8 |
+| `u128`, `i128`, `Slice<T>`, `str` | 16 |
+| `Buf<T>` | 24, and the elements are on the heap |
+| `[N]T` | `N` elements |
+| `enum` | 8 for the variant, and then the largest set of values. Each value starts at a multiple of 8 bytes. |
+
+To make a struct small, put its largest fields first. A proof cannot use `size_of`.
+
 ## Fixed-size arrays
 
 An array `[N]T` can be initialized with a repeat value (`[0; 16]`) or a list literal (`[1, 2, 3, 4]`), stored inside a struct, returned by value, or declared as a read-only `const` table packed directly into read-only data (`.rodata` / `__const` / WASM data segment) with zero startup code:
@@ -166,6 +192,8 @@ fn sum_weights() -> u32 {
   total
 }
 ```
+
+To change an element, declare the array with `let mut` or `inout`. `a.swap(i, j)` exchanges two elements, as for a [buffer](MEMORY.md#buffer-operations).
 
 ## Enums and match
 

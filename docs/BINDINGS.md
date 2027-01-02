@@ -68,7 +68,7 @@ rustc --edition 2024 -O -L . -l static=dot main.rs -o main
 | `h: Hist` | `const Hist* h` |
 | `move h: Hist` | `Hist* h`. Do not use the value after the call. |
 
-Use the generated header. Some struct fields have padding, and the header includes it.
+Use the generated header. A Flint struct has the same layout as the C struct in the header: a `u8` field is a `uint8_t`, and a `[3]u16` field is a `uint16_t[3]`. Thus you can also give an array of structs to a `Slice<T>` parameter with no copy.
 
 ## Shared libraries and other targets
 
