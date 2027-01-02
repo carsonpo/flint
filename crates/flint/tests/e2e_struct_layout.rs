@@ -21,8 +21,10 @@ fn flint(args: &[&str]) {
 
 #[test]
 fn fields_of_each_size_keep_their_values() {
-    flint(&["test", "tests/layout/fields.fl", "--target", "arm64"]);
-    flint(&["test", "tests/layout/fields.fl", "--target", "wasm32"]);
+    for file in ["tests/layout/fields.fl", "tests/layout/size_of.fl"] {
+        flint(&["test", file, "--target", "arm64"]);
+        flint(&["test", file, "--target", "wasm32"]);
+    }
     if has_x86_host() {
         flint(&["test", "tests/layout/fields.fl", "--target", "x86_64-linux"]);
     }

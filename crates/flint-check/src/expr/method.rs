@@ -17,6 +17,7 @@ fn methods_for_ty(ty: &Ty) -> &'static [&'static str] {
             "pop",
             "clear",
             "fill",
+            "swap",
             "resize",
             "extend_slice",
             "as_slice",
@@ -34,12 +35,14 @@ fn methods_for_ty(ty: &Ty) -> &'static [&'static str] {
             "pop_move",
             "clear",
             "fill",
+            "swap",
             "resize",
             "extend_slice",
             "as_slice",
             "slice",
             "free",
         ],
+        Ty::Array(_, _) => &["swap"],
         Ty::Box(_) => &["get", "as_ref", "set", "unbox", "free"],
         Ty::SliceU8 => &["load_u64_le", "load_u32_le"],
         Ty::Str => &["as_bytes", "load_u64_le", "load_u32_le"],
@@ -93,6 +96,10 @@ impl<'a> Checker<'a> {
         let ctx = MethodCallCtx { receiver, method, args, arg_tys: &arg_tys, span };
         if let Some(ty) = self.check_simd_method(&rty, &ctx, env) {
             return ty;
+        }
+        if method == "swap" && matches!(rty, Ty::Buf(_) | Ty::Array(_, _)) {
+            self.check_swap_method(&rty, &ctx, env);
+            return Ty::Void;
         }
         if let Ty::Buf(elem) = &rty {
             if let Some(ty) = self.check_buf_method(elem, &ctx, env) {

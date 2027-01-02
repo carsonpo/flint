@@ -504,6 +504,59 @@ impl<'a> Checker<'a> {
         Some(ty)
     }
 
+    /// `b.swap(i, j)` on a buffer or an array. Both elements stay in the container, so that this is
+    /// also safe for elements that cannot be copied.
+    pub(super) fn check_swap_method(&mut self, rty: &Ty, ctx: &MethodCallCtx, env: &Env) {
+        let &MethodCallCtx { receiver, args, arg_tys, span, .. } = ctx;
+        if args.len() != 2 {
+            self.diags.push(Diag::error("F201", span, "`swap` expects 2 indexes"));
+            return;
+        }
+        for (arg, ty) in args.iter().zip(arg_tys) {
+            if !ty.is_error() && !ty.is_int() {
+                let msg = format!("an index must be an integer, got `{ty}`");
+                self.diags.push(Diag::error("F201", arg.expr.span, msg));
+                return;
+            }
+        }
+        let Some(root) = expr_root_var(receiver).filter(|_| is_place(receiver)) else {
+            let msg = "`swap` needs a variable, a field or an element";
+            self.diags.push(Diag::error("F220", receiver.span, msg));
+            return;
+        };
+        if env.in_spawn && env.spawn_outer_vars.contains(&root) {
+            let msg = format!("cannot call `swap` on outer variable `{root}` inside `spawn`");
+            self.diags.push(Diag::error("F221", span, msg));
+        }
+        match env.vars.get(&root) {
+            Some(var) if var.is_mut => {}
+            Some(var) => {
+                let msg = format!("cannot call `swap` on immutable `{root}`");
+                self.diags.push(
+                    Diag::error("F220", span, msg)
+                        .with_secondary_label(var.decl_span, format!("`{root}` declared immutable here"))
+                        .with_help(format!("declare `{root}` as `let mut` or `inout`")),
+                );
+            }
+            None => {
+                let msg = format!("cannot call `swap` on constant `{root}`");
+                self.diags.push(Diag::error("F220", span, msg));
+            }
+        }
+        for (arg, ty) in args.iter().zip(arg_tys) {
+            if ty.is_error() {
+                continue;
+            }
+            match rty {
+                Ty::Array(_, len) => {
+                    let label = format_expr_brief(receiver);
+                    self.check_array_len_bounds(&label, *len, &arg.expr, arg.expr.span, env);
+                }
+                _ => self.check_slice_index_bounds(receiver, &arg.expr, 1, arg.expr.span, env),
+            }
+        }
+    }
+
     pub(crate) fn check_buf_mut_and_alloc(
         &mut self,
         receiver: &Expr,
@@ -634,5 +687,15 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
+    }
+}
+
+/// A variable, or a field or an element of one. A call makes a new value, so a change to it is lost.
+fn is_place(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var(_) => true,
+        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => is_place(base),
+        ExprKind::Deref(inner) => is_place(inner),
+        _ => false,
     }
 }

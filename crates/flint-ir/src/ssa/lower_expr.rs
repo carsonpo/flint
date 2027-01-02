@@ -1048,6 +1048,10 @@ impl<'a> FnBuilder<'a> {
                             self.lower_buf_method(hdr, &elem_ty, method, args)
                         }
                     }
+                    "swap" if matches!(self.infer_expr_ty(receiver), Ty::Buf(_) | Ty::Array(_, _)) => {
+                        self.lower_swap(receiver, &args[0].expr, &args[1].expr)?;
+                        Ok(None)
+                    }
                     "push" | "pop" | "clear" | "fill" | "resize" | "extend_slice" => {
                         let (base_ptr, base_word, elem_ty) = self.lower_buf_loc(receiver)?;
                         let hdr = self.lower_buf_hdr_ptr(base_ptr, base_word);
@@ -1368,6 +1372,13 @@ impl<'a> FnBuilder<'a> {
                     let k0 = self.lower_expr_scalar(&args[1].expr)?.ok_or("sip k0 void")?;
                     let k1 = self.lower_expr_scalar(&args[2].expr)?.ok_or("sip k1 void")?;
                     Ok(Some(self.lower_sip_hash(&args[0].expr, k0, k1)?))
+                }
+                "size_of" => {
+                    let ty = type_args
+                        .first()
+                        .and_then(|te| resolve_type_expr_ssa(te, self.checked))
+                        .ok_or("`size_of` needs a type")?;
+                    Ok(Some(self.const_i64(self.buf_elem_bytes(&ty))))
                 }
                 "Box::new" => {
                     let inner_ty = type_args

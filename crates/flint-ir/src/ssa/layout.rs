@@ -212,6 +212,19 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Exchanges `n` bytes. The two places can be the same.
+    pub(super) fn emit_swap_bytes(&mut self, a: ValId, b: ValId, n: u64) {
+        let mut off = 0;
+        while off < n {
+            let size = [8, 4, 2, 1].into_iter().find(|s| off + s <= n).unwrap();
+            let from_a = self.emit_load_bytes(a, off, size);
+            let from_b = self.emit_load_bytes(b, off, size);
+            self.emit_store_bytes(a, off, size, from_b);
+            self.emit_store_bytes(b, off, size, from_a);
+            off += size;
+        }
+    }
+
     /// Sets exactly `n` bytes to zero.
     pub(super) fn emit_zero_bytes(&mut self, dst: ValId, n: u64) {
         let z = self.const_i64(0);

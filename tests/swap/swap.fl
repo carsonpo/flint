@@ -1,0 +1,118 @@
+struct Rgb { r: u8, g: u8, b: u8 }
+struct Big { id: u32, xs: [9]u16, on: bool }
+struct Deck { cards: [5]u8, grid: [2][3]u16 }
+
+fn reverse(inout b: Buf<u32>) {
+  let n = b.len
+  let mut i: usize = 0
+  while i < n / 2 {
+    let j = n - 1 - i
+    if i < b.len && j < b.len {
+      b.swap(i, j)
+    }
+    i = i + 1
+  }
+}
+
+fn grow(inout b: Buf<u8>) -> usize with { Alloc } {
+  for i in 0..5000 {
+    b.push(9)
+  }
+  1
+}
+
+test "scalars of each size" {
+  let mut a: [3]u8 = [1, 2, 255]
+  a.swap(0, 2)
+  check a[0] == 255 && a[1] == 2 && a[2] == 1
+  let mut w: [3]i16 = [-1, 2, -3]
+  w.swap(2, 0)
+  check w[0] == -3 && w[1] == 2 && w[2] == -1
+  let mut f: [2]f32 = [1.5, -2.5]
+  f.swap(0, 1)
+  check f[0] == -2.5 && f[1] == 1.5
+  let mut d: [2]f64 = [1.5, -2.5]
+  d.swap(0, 1)
+  check d[0] == -2.5 && d[1] == 1.5
+  let mut o: [2]bool = [true, false]
+  o.swap(0, 1)
+  check !o[0] && o[1]
+  let mut q: [2]i128 = [-5, 7]
+  q.swap(0, 1)
+  check q[0] == 7 && q[1] == -5
+  a.swap(1, 1)
+  check a[1] == 2
+}
+
+test "structs and nested places" {
+  let p = Rgb { r: 1, g: 2, b: 3 }
+  let mut r = [p, Rgb { r: 4, g: 5, b: 6 }, p]
+  r.swap(0, 1)
+  check r[0].r == 4 && r[0].b == 6 && r[1].g == 2 && r[2].r == 1
+  let mut k = Deck { cards: [1, 2, 3, 4, 5], grid: [[1, 2, 3], [4, 5, 6]] }
+  k.cards.swap(0, 4)
+  check k.cards[0] == 5 && k.cards[4] == 1 && k.cards[1] == 2
+  k.grid.swap(0, 1)
+  check k.grid[0][0] == 4 && k.grid[1][2] == 3
+  k.grid[1].swap(0, 2)
+  check k.grid[1][0] == 3 && k.grid[1][2] == 1 && k.grid[0][2] == 6
+}
+
+test "buffers" {
+  provide { Alloc } {
+    let mut b: Buf<u32> = Buf::new()
+    for i in 0..101 {
+      b.push(i as u32)
+    }
+    reverse(inout b)
+    let mut bad: u64 = 0
+    for i in 0..b.len {
+      if b[i] != 100 - (i as u32) {
+        bad = bad + 1
+      }
+    }
+    check bad == 0
+    b.free()
+    let mut s: Buf<Big> = Buf::new()
+    s.push(Big { id: 1, xs: [1, 2, 3, 4, 5, 6, 7, 8, 9], on: true })
+    s.push(Big { id: 2, xs: [0, 0, 0, 0, 0, 0, 0, 0, 65535], on: false })
+    if s.len == 2 {
+      s.swap(0, 1)
+      check s[0].id == 2 && s[0].xs[8] == 65535 && !s[0].on
+      check s[1].id == 1 && s[1].xs[0] == 1 && s[1].xs[8] == 9 && s[1].on
+    }
+    s.free()
+  }
+}
+
+test "a buffer that moved in memory" {
+  provide { Alloc } {
+    let mut b: Buf<u8> = Buf::new()
+    b.push(7)
+    b.push(8)
+    let k = grow(inout b)
+    if k < b.len && b.len > 0 {
+      b.swap(0, k)
+      check b[0] == 8 && b[k] == 7
+    }
+    b.free()
+  }
+}
+
+test "elements that cannot be copied" {
+  provide { Alloc } {
+    let mut x: Buf<u8> = Buf::new()
+    x.push(1)
+    let mut y: Buf<u8> = Buf::new()
+    y.push(2)
+    y.push(3)
+    let mut all: Buf<Buf<u8>> = Buf::new()
+    all.push(move x)
+    all.push(move y)
+    if all.len == 2 {
+      all.swap(0, 1)
+      check all[0].len == 2 && all[1].len == 1
+    }
+    all.free()
+  }
+}

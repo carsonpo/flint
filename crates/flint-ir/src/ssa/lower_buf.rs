@@ -290,6 +290,26 @@ impl<'a> FnBuilder<'a> {
         Some((sptr, word_off, (**inner).clone(), *len))
     }
 
+    /// `base.swap(i, j)`. Evaluates `i`, then `j`, and then finds the elements one time, because an
+    /// index can contain a call that moves the buffer in memory.
+    pub(super) fn lower_swap(&mut self, base: &Expr, i: &Expr, j: &Expr) -> Result<(), String> {
+        let i_val = self.lower_expr_scalar(i)?.ok_or("index void")?;
+        let i_slot = self.new_slot(SsaTy::I64);
+        self.emit(SsaInst::SlotStore { slot: i_slot, val: i_val });
+        let j_val = self.lower_expr_scalar(j)?.ok_or("index void")?;
+        let j_slot = self.new_slot(SsaTy::I64);
+        self.emit(SsaInst::SlotStore { slot: j_slot, val: j_val });
+        let first = Expr { kind: ExprKind::Int(0), span: base.span };
+        let (data, elem_ty) = self.lower_index_elem_ptr(base, &first)?;
+        let at = [i_slot, j_slot].map(|slot| {
+            let idx = self.new_val();
+            self.emit(SsaInst::SlotLoad { dst: idx, slot, ty: SsaTy::I64 });
+            self.emit_elem_ptr(data, idx, &elem_ty)
+        });
+        self.emit_swap_bytes(at[0], at[1], self.buf_elem_bytes(&elem_ty));
+        Ok(())
+    }
+
     /// For `a[i]` whose elements are arrays: the address of that inner array, and the type of its
     /// elements. Without this, `a[i][j] = v` would write to a copy of the inner array.
     pub(super) fn lower_inner_array_ptr(&mut self, e: &Expr) -> Result<Option<(ValId, Ty)>, String> {

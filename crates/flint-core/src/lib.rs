@@ -77,6 +77,7 @@ pub const BUILTIN_FREE_FN_NAMES: &[&str] = &[
     "fast_hash_of",
     "hash_of",
     "sip_hash_of",
+    "size_of",
     // Raw memory & pointer intrinsics
     "__mem_alloc",
     "__mem_free",

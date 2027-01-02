@@ -53,6 +53,7 @@ const RESERVED_BUILTIN_FNS: &[&str] = &[
     "fast_hash_of",
     "hash_of",
     "sip_hash_of",
+    "size_of",
     "__mem_alloc",
     "__mem_free",
     "__mem_load_u8",

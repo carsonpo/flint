@@ -3734,6 +3734,7 @@ const BUF_METHODS: &[(&str, &str, &str)] = &[
     ("pop", "() -> T", "Remove and return the last element."),
     ("clear", "()", "Reset buffer length to 0 while keeping allocated capacity."),
     ("fill", "(val: T)", "Fill every element in `0..self.len` with `val`."),
+    ("swap", "(i: usize, j: usize)", "Exchange two elements (requires Tier-1 proof `i < len` and `j < len`)."),
     ("resize", "(new_len: usize, val: T) with { Alloc }", "Resize buffer to `new_len`, filling new slots with `val`."),
     ("extend_slice", "(s: Slice<T>) with { Alloc }", "Append all elements from `s` onto the buffer."),
     ("as_slice", "() -> Slice<T>", "Borrow the entire buffer as a read-only `Slice<T>`."),

@@ -1850,6 +1850,7 @@ fn is_len_preserving_builtin_method(method: &str) -> bool {
             | "rotate_left"
             | "rotate_right"
             | "swap_bytes"
+            | "swap"
     )
 }
 

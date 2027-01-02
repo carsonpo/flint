@@ -22,6 +22,7 @@ pub(super) const BUILTIN_FN_NAMES: &[&str] = &[
     "fast_hash_of",
     "hash_of",
     "sip_hash_of",
+    "size_of",
     "Box::new",
     "f32_to_bits",
     "f32_from_bits",
@@ -299,6 +300,32 @@ impl<'a> Checker<'a> {
                             format!("`trailing_zeros` expects an integer argument, got `{t}`"),
                         ));
                     }
+                }
+                Some(Ty::Usize)
+            }
+            "size_of" => {
+                let [te] = type_args else {
+                    let d = Diag::error("F201", span, "`size_of` takes 1 type and no values");
+                    self.diags.push(d.with_help("write `size_of::<T>()`"));
+                    return Some(Ty::Error);
+                };
+                if !args.is_empty() {
+                    let d = Diag::error("F201", span, "`size_of` takes 1 type and no values");
+                    self.diags.push(d.with_help("write `size_of::<T>()`"));
+                }
+                match resolve_ty(te, self.structs, self.enums, self.target) {
+                    None => {
+                        let msg = format!("unknown type `{}`", format_type_expr(te));
+                        self.diags.push(Diag::error("F201", span, msg));
+                    }
+                    Some(
+                        ty @ (Ty::Void | Ty::U8x16 | Ty::U8x32 | Ty::U8x64 | Ty::U8x16Mask | Ty::I16x8
+                        | Ty::F32x4 | Ty::F32x8 | Ty::F32x16 | Ty::F64x2 | Ty::F64x4 | Ty::F64x8),
+                    ) => {
+                        let msg = format!("`{ty}` is not a type for memory");
+                        self.diags.push(Diag::error("F201", span, msg));
+                    }
+                    Some(_) => {}
                 }
                 Some(Ty::Usize)
             }

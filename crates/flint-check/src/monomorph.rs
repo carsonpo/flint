@@ -1646,6 +1646,13 @@ impl MonoCtx {
                     return;
                 }
 
+                if callee == "size_of" {
+                    for ta in type_args.iter_mut() {
+                        *ta = self.concretize_type(ta, span);
+                    }
+                    return;
+                }
+
                 // 3. `Box::new(val)` / `Box::<T>::new(val)`
                 if callee == "Box::new" {
                     let mut elem_ty = type_args.first().map(|t| self.concretize_type(t, span));
@@ -2164,6 +2171,7 @@ impl MonoCtx {
                     }
                     "eq" => return Some(TypeExpr::Named("bool".to_string())),
                     "cmp_ord" => return Some(TypeExpr::Named("i32".to_string())),
+                    "size_of" => return Some(TypeExpr::Named("usize".to_string())),
                     "fast_hash_of" | "hash_of" | "sip_hash_of" => {
                         return Some(TypeExpr::Named("u64".to_string()));
                     }

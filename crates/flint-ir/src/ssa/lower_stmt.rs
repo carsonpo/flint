@@ -3531,7 +3531,7 @@ impl<'a> FnBuilder<'a> {
                         .unwrap_or(Ty::U8);
                     Ty::Buf(Box::new(et))
                 }
-                "u8xN::lanes" | "f32xN::lanes" | "f64xN::lanes" | "trailing_zeros" => Ty::Usize,
+                "u8xN::lanes" | "f32xN::lanes" | "f64xN::lanes" | "trailing_zeros" | "size_of" => Ty::Usize,
                 "u8x16::splat" | "u8x16::load" | "u8x16::swizzle" | "u8x16::alignr" => Ty::U8x16,
                 "i16x8::splat" | "i16x8::load" => Ty::I16x8,
                 "AtomicU32::new" => Ty::AtomicU32,
